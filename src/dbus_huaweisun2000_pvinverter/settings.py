@@ -135,6 +135,13 @@ class HuaweiSUN2000Settings(object):
                 100.0,
                 0,
             ],
+            "smart_meter": [
+                "/Settings/HuaweiSUN2000/SmartMeter",
+                config.DEFAULT_SMART_METER,
+                0,
+                1,
+                0,
+            ],
             # "HuaweiSUN2000" is our unique id for the moment. This needs some more
             # thought if more than one inverter shall be supported.
             # Unfortunately we can't use the serial number, because we need the config

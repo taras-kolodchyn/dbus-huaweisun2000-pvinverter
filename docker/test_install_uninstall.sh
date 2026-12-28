@@ -36,6 +36,7 @@ case "$4" in
       /Settings/HuaweiSUN2000/Position) echo "2" ;;
       /Settings/HuaweiSUN2000/UpdateTimeMS) echo "1000" ;;
       /Settings/HuaweiSUN2000/PowerCorrectionFactor) echo "1.0" ;;
+      /Settings/HuaweiSUN2000/SmartMeter) echo "1" ;;
       /Settings/Devices/HuaweiSUN2000/ClassAndVrmInstance) echo "'pvinverter:20'" ;;
       *) echo "0" ;;
     esac
@@ -85,6 +86,15 @@ grep -q "/Settings/HuaweiSUN2000/PhaseTypeOverride SetValue three-phase" /tmp/db
 grep -q "/Settings/HuaweiSUN2000/UpdateTimeMS SetValue 1000" /tmp/dbus.log
 grep -q "/Settings/HuaweiSUN2000/PowerCorrectionFactor SetValue 1.0" /tmp/dbus.log
 grep -q "/Settings/Devices/HuaweiSUN2000/ClassAndVrmInstance SetValue pvinverter:20" /tmp/dbus.log
+bash configure.sh --smart-meter 1 >/tmp/configure.log
+grep -q "/Settings/HuaweiSUN2000/SmartMeter SetValue 1" /tmp/dbus.log
+grep -q "Smart Meter monitoring: 1" /tmp/configure.log
+bash configure.sh --smart-meter 0 >/dev/null
+grep -q "/Settings/HuaweiSUN2000/SmartMeter SetValue 0" /tmp/dbus.log
+if bash configure.sh --smart-meter 2; then
+    echo "Invalid Smart Meter setting accepted" >&2
+    exit 1
+fi
 
 bash install.sh
 

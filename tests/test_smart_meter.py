@@ -1,0 +1,157 @@
+"""Synthetic meter data in wire order, independent of the driver's register table."""
+
+import struct
+from unittest.mock import Mock
+
+import pytest
+
+from dbus_huaweisun2000_pvinverter.smart_meter import SmartMeterMonitor, decode_meter
+
+
+def meter_block(address=None, raw=None):
+    payload = bytearray(
+        struct.pack(
+            ">H8i2h3iH6iH",
+            1,
+            2301,
+            2312,
+            2293,
+            -210,
+            0,
+            123,
+            -201,
+            14,
+            -876,
+            5002,
+            1234567,
+            7654321,
+            -152,
+            1,
+            4001,
+            3982,
+            3993,
+            -480,
+            -1,
+            280,
+            1,
+        )
+    )
+    if address is not None:
+        offset = (address - 37100) * 2
+        payload[offset : offset + len(raw)] = raw
+    return bytes(payload)
+
+
+def test_three_phase_register_order_units_and_direction():
+    assert decode_meter(meter_block()) == {
+        "State": "online",
+        "Status": 1,
+        "Type": 1,
+        "ModelDetection": 1,
+        "Power": -201,
+        "ReactivePower": 14,
+        "PowerFactor": -0.876,
+        "Frequency": 50.02,
+        "Energy/Export": 12345.67,
+        "Energy/Import": 76543.21,
+        "Energy/Reactive": -1.52,
+        "L1/Voltage": 230.1,
+        "L2/Voltage": 231.2,
+        "L3/Voltage": 229.3,
+        "L1/Current": -2.1,
+        "L2/Current": 0,
+        "L3/Current": 1.23,
+        "L1/Power": -480,
+        "L2/Power": -1,
+        "L3/Power": 280,
+        "L1L2/Voltage": 400.1,
+        "L2L3/Voltage": 398.2,
+        "L3L1/Voltage": 399.3,
+    }
+
+
+@pytest.mark.parametrize(
+    "address,raw,state",
+    [
+        (37100, 0, "offline"),
+        (37100, 65535, "unavailable"),
+        (37125, 99, "unavailable"),
+        (37138, 0, "identifying"),
+        (37138, 2, "mismatch"),
+        (37138, 65535, "unavailable"),
+    ],
+)
+def test_unreliable_meter_suppresses_measurements(address, raw, state):
+    data = decode_meter(meter_block(address, struct.pack(">H", raw)))
+    assert data["State"] == state
+    for key in data.keys() - {"Status", "Type", "ModelDetection", "State"}:
+        assert data[key] is None
+
+
+def test_single_phase_suppresses_unused_channels():
+    data = decode_meter(meter_block(37125, b"\0\0"))
+    assert data["State"] == "online"
+    assert data["L1/Current"] == -2.1
+    assert data["L2/Current"] is data["L3/Power"] is data["L1L2/Voltage"] is None
+
+
+@pytest.mark.parametrize("watts", [0, -1, 1000])
+def test_power_preserves_native_sign_and_zero(watts):
+    data = decode_meter(meter_block(37113, struct.pack(">i", watts)))
+    assert data["Power"] == watts
+
+
+def test_offline_meter_clears_readings_and_retries_slowly():
+    clock = Mock(return_value=0)
+    read = Mock(side_effect=[meter_block(37100, b"\0\0"), meter_block()])
+    monitor = SmartMeterMonitor(read, clock=clock)
+    data = monitor.poll()
+    assert data["Status"] == 0
+    assert data["LastUpdateTimestamp"] is data["Power"] is None
+    clock.return_value = 59
+    assert monitor.poll() is None
+    clock.return_value = 60
+    assert monitor.poll()["State"] == "online"
+    assert read.call_count == 2
+
+
+@pytest.mark.parametrize(
+    "address,raw,key",
+    [
+        (37101, "7fffffff", "L1/Voltage"),
+        (37107, "80000000", "L1/Current"),
+        (37117, "7fff", "PowerFactor"),
+        (37117, "03e9", "PowerFactor"),
+        (37118, "8000", "Frequency"),
+        (37121, "7fffffff", "Energy/Import"),
+    ],
+)
+def test_bad_field_does_not_corrupt_other_values(address, raw, key):
+    data = decode_meter(meter_block(address, bytes.fromhex(raw)))
+    assert data["State"] == "partial"
+    assert data[key] is None
+    assert data["Power"] == -201
+    assert data["L2/Power"] == -1
+
+
+@pytest.mark.parametrize("failure", [TimeoutError(), b"", bytes(77), bytes(80)])
+def test_one_read_per_sample_backoff_and_recovery(failure):
+    clock = Mock(return_value=0)
+    read = Mock(side_effect=[meter_block(), failure, meter_block()])
+    monitor = SmartMeterMonitor(read, clock=clock)
+    data = monitor.poll()
+    read.assert_called_once_with(37100, quantity=39, retries=1, retry_delay=0)
+    assert data["Power"] == -201
+    assert data["LastUpdateTimestamp"] > 0
+    clock.return_value = 4.9
+    assert monitor.poll() is None
+    clock.return_value = 5
+    data = monitor.poll()
+    assert data["State"] == "read-error"
+    assert data["Power"] is data["LastUpdateTimestamp"] is None
+    clock.return_value = 64
+    assert monitor.poll() is None
+    assert read.call_count == 2
+    clock.return_value = 65
+    assert monitor.poll()["Power"] == -201
+    assert read.call_count == 3

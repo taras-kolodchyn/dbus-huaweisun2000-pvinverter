@@ -2,4 +2,5 @@ services:
   venus:
     environment:
       - DBUS_HUAWEISUN2000_USE_INSTALL_SH=1
+      - DBUS_HUAWEISUN2000_SMART_METER=1
       - DBUS_HUAWEISUN2000_ONESHOT=15000

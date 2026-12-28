@@ -32,6 +32,7 @@ The driver reads inverter data over Modbus TCP, publishes it on D-Bus as a `pvin
 - Install, restart, configure, and uninstall scripts
 - Auto reconnect, range batching, and adaptive polling
 - Live inverter status from Huawei register `32089`
+- Optional [Huawei Smart Meter monitoring](#huawei-smart-meter-monitoring) on read-only D-Bus diagnostics
 - Containerized smoke and integration tests
 
 ---
@@ -135,6 +136,31 @@ sh /data/dbus-huaweisun2000-pvinverter/configure.sh --show
 - Dev-mode Modbus overrides are available via `DBUS_HUAWEISUN2000_MODBUS_HOST`, `DBUS_HUAWEISUN2000_MODBUS_PORT`, and `DBUS_HUAWEISUN2000_MODBUS_UNIT`.
 - Runtime defaults are host `255.255.255.255`, port `502`, and unit `0`.
 - If your inverter model naming is unusual, set `DBUS_HUAWEISUN2000_PHASE_TYPE` to `single-phase` or `three-phase` to override auto detection.
+
+### Huawei Smart Meter monitoring
+
+Monitoring is **off by default**. Enable it only if the SUN2000 exposes a meter through the same Modbus unit. The setting persists at `/Settings/HuaweiSUN2000/SmartMeter` and changing it restarts the driver. Use `--smart-meter 0` to disable it.
+
+```bash
+sh /data/dbus-huaweisun2000-pvinverter/configure.sh --smart-meter 1
+```
+
+Open `com.victronenergy.pvinverter.sun2000` in `dbus-spy` and inspect `/Diagnostics/SmartMeter`. These read-only paths are local diagnostics. The driver creates no `grid` or `acload` service, changes no ESS settings and sends no Modbus writes. PV power, yield and inverter status keep their original sources. This feature adds no separate meter tile in the GX UI or VRM.
+
+The table lists paths relative to `/Diagnostics/SmartMeter/`. Active power follows [Huawei's meter convention](https://www.photovoltaikforum.com/core/file-download/318530/#page=77) at the meter location. **Positive means export and negative means import.** Meter values are independent of the PV power correction factor and inverter phase override.
+
+| Path | Meaning |
+| --- | --- |
+| `State`, `LastUpdateTimestamp` | Driver state and Unix time in seconds of the current sample |
+| `Status`, `Type`, `ModelDetection` | Huawei codes for offline/online (0/1), single/three-phase (0/1) and identifying/match/mismatch (0/1/2) |
+| `Power`, `ReactivePower`, `PowerFactor`, `Frequency` | Total W, var, signed power factor and Hz |
+| `L1/Voltage`, `L1/Current`, `L1/Power` | V, A and W for L1, with equivalent paths for L2 and L3 on three-phase meters |
+| `L1L2/Voltage`, `L2L3/Voltage`, `L3L1/Voltage` | Line-to-line voltages in V |
+| `Energy/Export`, `Energy/Import`, `Energy/Reactive` | Cumulative exported and imported energy in kWh and reactive energy in kvarh |
+
+After a successful PV poll, the driver reads all 39 registers from `37100` through `37138` in one FC03 request on the existing connection. It polls at most once every five seconds during normal operation. Slower inverter polling also slows meter updates. A timeout on the shared connection can delay the next PV poll.
+
+`State` starts at `waiting`. Check for `online` or `partial` before using measurements. A partial sample leaves invalid fields empty. The driver clears measurements and the timestamp on `offline`, `identifying`, `mismatch`, `unavailable` or `read-error`, then waits 60 seconds to retry. Firmware that rejects the full block reports `read-error`. Loss of the inverter connection clears all meter values and sets `inverter-offline` until the next successful PV poll.
 
 ---
 
@@ -284,8 +310,9 @@ docker compose -f docker-compose.dev.yml -f docker-compose.install-test.yml down
 
 The playground pins the simulator to Modbus unit `1` explicitly, while the real driver default remains `0` until configured.
 
-The install integration test requires a successful Modbus poll and checks the
-published D-Bus power readings against the simulator (AC: 5800 W, DC: 6200 W).
+The install integration test enables Smart Meter monitoring in the test container.
+It checks that D-Bus reports 5800 W AC and 6200 W DC from the inverter alongside
+−1050 W from the simulated meter, including phase power and energy counters.
 CI also runs a separate TCP compatibility test with the installed PyModbus library,
 outside the pytest process that uses unit-test stubs. It checks client creation,
 register reads, scaling, range reads, and Modbus exception handling against a

@@ -96,6 +96,7 @@ def test_runtime_modbus_defaults_are_shared():
     assert settings.get("modbus_host") == config.DEFAULT_MODBUS_HOST
     assert settings.get("modbus_port") == config.DEFAULT_MODBUS_PORT
     assert settings.get("modbus_unit") == config.DEFAULT_MODBUS_UNIT
+    assert settings.get("smart_meter") == config.DEFAULT_SMART_METER == 0
 
     assert connector_params["host"].default == config.DEFAULT_MODBUS_HOST
     assert connector_params["port"].default == config.DEFAULT_MODBUS_PORT
@@ -146,3 +147,5 @@ def test_connection_settings_still_request_restart(monkeypatch):
 
     with pytest.raises(SystemExit):
         settings.set("modbus_host", "192.0.2.20")
+    with pytest.raises(SystemExit):
+        settings.set("smart_meter", 1)

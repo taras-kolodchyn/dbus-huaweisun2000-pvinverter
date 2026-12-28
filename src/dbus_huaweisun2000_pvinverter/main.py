@@ -26,6 +26,7 @@ from dbus.mainloop.glib import DBusGMainLoop
 from .connector_modbus import ModbusDataCollector2000Delux
 from .metrics import SERVICE_METRICS
 from .settings import HuaweiSUN2000Settings
+from .smart_meter import FIELDS as METER_FIELDS, SmartMeterMonitor, empty_snapshot
 from . import config
 
 try:  # Prefer the environment-provided vedbus, but fall back to Venus OS path.
@@ -46,6 +47,7 @@ except ModuleNotFoundError:  # pragma: no cover - exercised only on target hardw
         ) from err
 
 LOG = logging.getLogger(__name__)
+SMART_METER_ROOT = "/Diagnostics/SmartMeter/"
 
 
 class _RuntimeNoiseFilter(logging.Filter):
@@ -182,6 +184,16 @@ class DbusSun2000Service:
         self._dbusservice.add_path("/Diagnostics/LatencyAverage", None)
         self._dbusservice.add_path("/Diagnostics/LastUpdateTimestamp", None)
         self._dbusservice.add_path("/Diagnostics/DeviceStatus", None)
+        self._smart_meter = None
+        if settings.get("smart_meter") == 1:
+            self._smart_meter = SmartMeterMonitor(data_connector.invSun2000.read_range)
+            for name, value in empty_snapshot("waiting").items():
+                self._dbusservice.add_path(
+                    SMART_METER_ROOT + name,
+                    value,
+                    writeable=False,
+                    gettextcallback=_format_smart_meter,
+                )
         self._dbusservice.add_path("/Role", "pvinverter")
         self._dbusservice.add_path(
             "/Position",
@@ -364,8 +376,19 @@ class DbusSun2000Service:
                 )
                 LOG.debug("Update traceback for %s", self._service_name, exc_info=e)
 
+        # Commit and schedule PV first. GLib runs these calls serially, so the
+        # meter can use the same socket during the normal polling interval.
         self._schedule_next_update(next_delay_ms)
+        if self._smart_meter is not None:
+            self._update_smart_meter()
         return False
+
+    def _update_smart_meter(self):
+        snapshot = self._smart_meter.poll(inverter_connected=self._failure_count == 0)
+        if snapshot is not None:
+            with self._dbusservice as s:
+                for name, value in snapshot.items():
+                    s[SMART_METER_ROOT + name] = value
 
     def _handlechangedvalue(self, path, value):
         if path == "/Position":
@@ -395,6 +418,18 @@ class DbusSun2000Service:
 
 def exit_mainloop(mainloop):
     mainloop.quit()
+
+
+def _format_smart_meter(path, value):
+    if value is None:
+        return "---"
+    field = METER_FIELDS.get(path.removeprefix(SMART_METER_ROOT))
+    if field is not None:
+        if field.value.mapping:
+            return field.value.mapping.get(value, str(value))
+        if field.value.unit:
+            return f"{value} {field.value.unit}"
+    return str(value)
 
 
 def _format_kwh(p, v):

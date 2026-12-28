@@ -10,6 +10,7 @@ import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "src"))
 
+from dbus_huaweisun2000_pvinverter.smart_meter import SmartMeterMonitor  # noqa: E402
 from dbus_huaweisun2000_pvinverter.sun2000_modbus.inverter import (  # noqa: E402
     InvalidResponseError,
     Sun2000,
@@ -20,6 +21,8 @@ from dbus_huaweisun2000_pvinverter.sun2000_modbus.registers import (  # noqa: E4
 )
 
 REGISTERS = {32069: 2300, 32080: 0, 32081: 5800}
+REGISTERS.update(dict.fromkeys(range(37100, 37139), 0))
+REGISTERS.update({37100: 1, 37113: 65535, 37114: 65036, 37125: 1, 37138: 1})
 
 
 class RegisterServer(socketserver.BaseRequestHandler):
@@ -98,6 +101,11 @@ class RealPymodbusTest(unittest.TestCase):
                 )
                 self.assertEqual(
                     driver.read_range(32080, quantity=2), b"\x00\x00\x16\xa8"
+                )
+                meter = SmartMeterMonitor(driver.read_range)
+                self.assertEqual(meter.poll()["Power"], -500)
+                self.assertEqual(
+                    driver.read(InverterEquipmentRegister.ActivePower), 5800
                 )
                 with self.assertRaises(UnsupportedRegisterError):
                     driver.read_range(40562, quantity=2)

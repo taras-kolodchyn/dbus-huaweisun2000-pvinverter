@@ -1017,7 +1017,7 @@ class MeterEquipmentRegister(Enum):
         37121, 2, datatypes.DataType.INT32_BE, 100, "kWh", AccessType.RO, None
     )
     AccumulatedReactivePower = Register(
-        37123, 2, datatypes.DataType.INT32_BE, 100, "kvar", AccessType.RO, None
+        37123, 2, datatypes.DataType.INT32_BE, 100, "kvarh", AccessType.RO, None
     )
     ABLineVoltage = Register(
         37126, 2, datatypes.DataType.INT32_BE, 10, "V", AccessType.RO, None

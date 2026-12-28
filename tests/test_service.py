@@ -6,6 +6,7 @@ import pathlib
 import importlib.util
 import types
 import logging
+from unittest.mock import Mock
 
 # ---- Stubs so the module imports without system deps (dbus/GLib/vedbus/etc) ----
 # dbus + mainloop
@@ -268,6 +269,93 @@ def test_register_called_and_timeout_scheduled():
     assert spy.called == 1
     assert spy.ms == 1000
     assert callable(spy.func) and spy.func == svc._update
+
+
+def test_meter_disabled_needs_no_extra_connection_or_paths():
+    svc, connector = build_service()
+    # This connector has no Modbus client. Even accessing it would fail.
+    svc._update()
+    assert connector.calls == 1
+    assert not any("SmartMeter" in path for path in svc._dbusservice.paths)
+
+
+def test_meter_is_read_only_isolated_and_invalidated_on_disconnect():
+    root = "/Diagnostics/SmartMeter/"
+    payload = bytearray(78)
+    payload[1] = payload[51] = payload[77] = 1
+    payload[26:30] = (-350).to_bytes(4, "big", signed=True)
+    read = Mock(side_effect=[payload, TimeoutError(), payload])
+    connector = FakeConnectorWithStatus()
+    connector.invSun2000 = types.SimpleNamespace(read_range=read)
+    settings = FakeSettingsForService()
+    settings.set("smart_meter", 1)
+    spy = SpyTimeout()
+    svc = m.DbusSun2000Service(
+        "test.service",
+        settings,
+        m._build_dbus_paths(),
+        connector,
+        service_factory=FakeService,
+        timeout_add=spy.add,
+    )
+    paths = svc._dbusservice.paths
+    settings.set = Mock()
+    baseline = m.DbusSun2000Service(
+        "test.service",
+        FakeSettingsForService(),
+        m._build_dbus_paths(),
+        connector,
+        service_factory=FakeService,
+        timeout_add=spy.add,
+    )
+    added = paths.keys() - baseline._dbusservice.paths.keys()
+    assert len(added) == 24
+    for path in added:
+        assert path.startswith(root)
+        assert svc._dbusservice.meta[path]["writeable"] is False
+        assert svc._dbusservice.meta[path]["onchangecallback"] is None
+    assert paths[root + "State"] == "waiting"
+    assert paths[root + "Power"] is None
+    format_meter = svc._dbusservice.meta[root + "Power"]["gettextcallback"]
+    assert format_meter(root + "Power", None) == "---"
+    assert format_meter(root + "Power", -350) == "-350 W"
+    assert format_meter(root + "Energy/Reactive", 1.23) == "1.23 kvarh"
+    assert format_meter(root + "Type", 1) == "three-phase"
+    assert format_meter(root + "State", "offline") == "offline"
+    clock = Mock(return_value=0)
+    svc._smart_meter._clock = clock
+    svc._update()
+    assert paths[root + "Power"] == -350
+    assert paths["/Ac/Power"] == 42
+    assert paths["/Role"] == "pvinverter"
+    svc._update()
+    assert paths[root + "Power"] == -350
+    assert read.call_count == 1
+
+    clock.return_value = 5
+    svc._update()
+    assert paths[root + "State"] == "read-error"
+    assert paths[root + "Power"] is None
+    assert paths["/Ac/Power"] == 42
+    assert paths["/Status"] == "All good"
+    assert paths["/Connected"] == 1
+    assert paths["/Diagnostics/FailureCount"] == 0
+    assert paths["/Diagnostics/SuccessCount"] == 3
+    # Three samples at 42 W still put the inverter into idle polling,
+    # independently of the much higher absolute meter power.
+    assert paths["/Diagnostics/PollingMode"] == "idle"
+    assert spy.ms == 5000
+
+    clock.return_value = 65
+    svc._update()
+    assert paths[root + "Power"] == -350
+    connector.getData = Mock(return_value=None)
+    svc._update()
+    assert paths["/Connected"] == 0
+    assert paths[root + "State"] == "inverter-offline"
+    assert all(paths[path] is None for path in added - {root + "State"})
+    assert read.call_count == 3
+    settings.set.assert_not_called()
 
 
 def test_mgmt_and_info_paths_exist():

@@ -194,8 +194,9 @@ from dbus_huaweisun2000_pvinverter.settings import HuaweiSUN2000Settings
 host = os.getenv("DBUS_HUAWEISUN2000_MODBUS_HOST")
 port = os.getenv("DBUS_HUAWEISUN2000_MODBUS_PORT")
 unit = os.getenv("DBUS_HUAWEISUN2000_MODBUS_UNIT")
+meter = os.getenv("DBUS_HUAWEISUN2000_SMART_METER")
 
-if any([host, port, unit]):
+if any([host, port, unit, meter]):
     DBusGMainLoop(set_as_default=True)
     settings = HuaweiSUN2000Settings()
     if host:
@@ -204,6 +205,8 @@ if any([host, port, unit]):
         settings.set("modbus_port", int(port))
     if unit:
         settings.set("modbus_unit", int(unit))
+    if meter:
+        settings.set("smart_meter", int(meter))
 PY
 
 if [ "$USE_INSTALL_SH" = "1" ]; then

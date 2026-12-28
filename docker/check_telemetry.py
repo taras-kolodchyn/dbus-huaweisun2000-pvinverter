@@ -8,8 +8,18 @@ EXPECTED_VALUES = {
     "/Dc/Power": 6200.0,
     "/StatusCode": 7,
     "/Diagnostics/DeviceStatus": 512,
+    "/Diagnostics/SmartMeter/Status": 1,
+    "/Diagnostics/SmartMeter/Power": -1050,
+    "/Diagnostics/SmartMeter/L3/Power": 250,
+    "/Diagnostics/SmartMeter/Energy/Export": 123.45,
+    "/Diagnostics/SmartMeter/Energy/Import": 678.90,
 }
-PATHS = ("/Diagnostics/SuccessCount", "/Connected", *EXPECTED_VALUES)
+PATHS = (
+    "/Diagnostics/SuccessCount",
+    "/Connected",
+    "/Diagnostics/SmartMeter/State",
+    *EXPECTED_VALUES,
+)
 
 
 def validate_snapshot(snapshot):
@@ -17,6 +27,8 @@ def validate_snapshot(snapshot):
         raise ValueError("No successful Modbus poll")
     if snapshot.get("/Connected") != 1:
         raise ValueError("Driver is disconnected")
+    if snapshot.get("/Diagnostics/SmartMeter/State") != "online":
+        raise ValueError("Smart Meter is unavailable or incomplete")
     for path, expected in EXPECTED_VALUES.items():
         try:
             matches = math.isclose(float(snapshot[path]), expected, abs_tol=0.1)
