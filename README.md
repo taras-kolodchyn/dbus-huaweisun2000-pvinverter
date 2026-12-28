@@ -178,6 +178,35 @@ rm -r /data/dbus-huaweisun2000-pvinverter/
 
 ---
 
+## Read-only power limit check
+
+Run this optional Python 3 tool from the repository on a host with authorized
+Modbus TCP access. Replace the example address and unit ID with the ones used
+by your inverter. The default port is 502.
+
+```bash
+python3 tools/read_power_limits.py --host 192.0.2.10 --unit 1
+```
+
+The tool opens one connection and uses only Read Holding Registers (FC03).
+It checks for a SUN2000 model at 30000, then reads each limit separately.
+
+| Address | Words | Reported value |
+| --- | --- | --- |
+| 40125 | 1 | Active power limit in percent, scaled by 0.1 |
+| 40126 | 2 | Active power limit in watts, high word first |
+
+Exit code `0` means both values were decoded. Code `1` means a connection,
+model or protocol check failed. A busy dongle or a restriction on client IPs
+can prevent a second client from reading. A reset or timeout leaves register
+support unknown. Code `2` indicates a Modbus exception or unusable value
+for at least one limit, or invalid command-line arguments.
+
+The tool does not change the driver or inverter. A successful read does not
+establish write access or show which limit is active.
+
+---
+
 ## Development
 
 ### Project layout
