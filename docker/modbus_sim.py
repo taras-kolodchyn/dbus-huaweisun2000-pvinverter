@@ -36,6 +36,7 @@ block.setValues(32076, encode_s32(11500))
 block.setValues(32080, encode_s32(5800))
 block.setValues(32084, [encode_u16(950)])
 block.setValues(32085, [encode_u16(5000)])
+block.setValues(32089, [encode_u16(0x0200)])  # On-grid
 block.setValues(32106, encode_u32(123450))
 block.setValues(30075, encode_u32(10000))
 block.setValues(32064, encode_s32(6200))

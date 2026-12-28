@@ -181,6 +181,7 @@ class DbusSun2000Service:
         self._dbusservice.add_path("/Diagnostics/ConsecutiveFailures", 0)
         self._dbusservice.add_path("/Diagnostics/LatencyAverage", None)
         self._dbusservice.add_path("/Diagnostics/LastUpdateTimestamp", None)
+        self._dbusservice.add_path("/Diagnostics/DeviceStatus", None)
         self._dbusservice.add_path("/Role", "pvinverter")
         self._dbusservice.add_path(
             "/Position",
@@ -192,15 +193,14 @@ class DbusSun2000Service:
         self._dbusservice.add_path("/Part", partnumber)
         self._dbusservice.add_path("/ErrorCode", 0)
         self._dbusservice.add_path("/UpdateIndex", 0)
-        # set path StatusCode to 7=Running so VRM detects a working PV-Inverter
-        self._dbusservice.add_path("/StatusCode", 7)
+        self._dbusservice.add_path("/StatusCode", None)
 
         for _path, _settings in paths.items():
             self._dbusservice.add_path(
                 _path,
                 _settings["initial"],
                 gettextcallback=_settings.get("textformat", lambda p, v: v),
-                writeable=True,
+                writeable=_path not in ("/Ac/StatusCode", "/Status"),
                 onchangecallback=self._handlechangedvalue,
             )
 
@@ -306,6 +306,8 @@ class DbusSun2000Service:
                 self._successful_update_count += 1
                 s["/Latency"] = latency_ms
                 s["/Connected"] = 1
+                if "/Ac/StatusCode" in s:
+                    s["/Ac/StatusCode"] = meter_data.get("/StatusCode")
                 status_message = meter_data.get("status_message")
                 if status_message:
                     s["/Status"] = status_message
@@ -347,6 +349,10 @@ class DbusSun2000Service:
                 self._set_polling_mode("offline", next_delay_ms)
                 backoff_seconds = next_delay_ms / 1000.0
                 s["/Connected"] = 0
+                s["/StatusCode"] = None
+                s["/Diagnostics/DeviceStatus"] = None
+                if "/Ac/StatusCode" in s:
+                    s["/Ac/StatusCode"] = None
                 s["/Status"] = f"Update failed: {e}"[:80]
                 self._update_diagnostics(s)
                 LOG.warning(

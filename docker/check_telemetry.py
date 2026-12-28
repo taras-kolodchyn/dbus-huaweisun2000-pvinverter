@@ -3,8 +3,13 @@
 import math
 import time
 
-EXPECTED_POWER = {"/Ac/Power": 5800.0, "/Dc/Power": 6200.0}
-PATHS = ("/Diagnostics/SuccessCount", "/Connected", *EXPECTED_POWER)
+EXPECTED_VALUES = {
+    "/Ac/Power": 5800.0,
+    "/Dc/Power": 6200.0,
+    "/StatusCode": 7,
+    "/Diagnostics/DeviceStatus": 512,
+}
+PATHS = ("/Diagnostics/SuccessCount", "/Connected", *EXPECTED_VALUES)
 
 
 def validate_snapshot(snapshot):
@@ -12,7 +17,7 @@ def validate_snapshot(snapshot):
         raise ValueError("No successful Modbus poll")
     if snapshot.get("/Connected") != 1:
         raise ValueError("Driver is disconnected")
-    for path, expected in EXPECTED_POWER.items():
+    for path, expected in EXPECTED_VALUES.items():
         try:
             matches = math.isclose(float(snapshot[path]), expected, abs_tol=0.1)
         except (KeyError, TypeError, ValueError):

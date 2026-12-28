@@ -298,11 +298,56 @@ def test_basic_required_paths_and_defaults():
     svc, _ = build_service()
     p = svc._dbusservice.paths
     assert p["/Role"] == "pvinverter"
-    assert p["/StatusCode"] == 7
+    assert p["/StatusCode"] is None
     assert p["/Connected"] == 1
     assert p["/ProductId"] == 0
     assert p["/Position"] == 1
     assert p["/UpdateIndex"] == 0
+
+
+def test_status_is_invalid_until_a_sample_and_cleared_on_disconnect():
+    class Connector:
+        def getData(self):
+            return self.sample
+
+    connector = Connector()
+    service = m.DbusSun2000Service(
+        servicename="test.service",
+        settings=FakeSettingsForService(),
+        paths=m._build_dbus_paths(),
+        data_connector=connector,
+        service_factory=FakeService,
+        timeout_add=lambda ms, func: True,
+    )
+    dbus = service._dbusservice
+    paths = dbus.paths
+    status_paths = ("/StatusCode", "/Ac/StatusCode", "/Diagnostics/DeviceStatus")
+    for path in status_paths:
+        assert paths[path] is None
+        assert dbus.meta[path]["writeable"] is False
+    connector.sample = {
+        "/StatusCode": 7,
+        "/Diagnostics/DeviceStatus": 513,
+        "status_message": "Grid connection: power limited",
+    }
+    service._update()
+    assert paths["/StatusCode"] == paths["/Ac/StatusCode"] == 7
+    assert paths["/Diagnostics/DeviceStatus"] == 513
+    assert paths["/Status"] == "Grid connection: power limited"
+    connector.sample = None
+    service._update()
+    assert paths["/Connected"] == 0
+    assert paths["/Status"].startswith("Update failed")
+    assert all(paths[path] is None for path in status_paths)
+    connector.sample = {
+        "/StatusCode": 8,
+        "/Diagnostics/DeviceStatus": 0xA000,
+        "status_message": "Standby: no irradiation",
+    }
+    service._update()
+    assert paths["/Connected"] == 1
+    assert paths["/StatusCode"] == paths["/Ac/StatusCode"] == 8
+    assert paths["/Status"] == "Standby: no irradiation"
 
 
 def test_diagnostics_paths_exist_with_initial_defaults():

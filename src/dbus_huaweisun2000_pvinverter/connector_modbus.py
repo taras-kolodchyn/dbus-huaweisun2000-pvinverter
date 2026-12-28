@@ -40,7 +40,7 @@ def _build_pv_string_specs():
 
 
 _PV_STRING_SPECS, _PV_RANGE_REGISTERS = _build_pv_string_specs()
-_MAIN_DATA_RANGE = {
+_LEGACY_MAIN_DATA_RANGE = {
     "start": 32064,
     "end": 32085,
     "registers": {
@@ -54,6 +54,15 @@ _MAIN_DATA_RANGE = {
         "/Ac/Power": registers.InverterEquipmentRegister.ActivePower,
         "_power_factor": registers.InverterEquipmentRegister.PowerFactor,
         "_grid_frequency": registers.InverterEquipmentRegister.GridFrequency,
+    },
+}
+_DEVICE_STATUS = registers.InverterEquipmentRegister.DeviceStatus
+_MAIN_DATA_RANGE = {
+    "start": _LEGACY_MAIN_DATA_RANGE["start"],
+    "end": _DEVICE_STATUS.value.address,
+    "registers": {
+        **_LEGACY_MAIN_DATA_RANGE["registers"],
+        "_device_status": _DEVICE_STATUS,
     },
 }
 _PV_INPUT_DATA_RANGE = {
@@ -225,6 +234,8 @@ def _clean_static_string(value, default):
 def _decode_range_register(payload, start_address, register):
     offset = (register.value.address - start_address) * 2
     length = register.value.quantity * 2
+    if offset < 0 or offset + length > len(payload):
+        raise ValueError("register outside returned range")
     raw_value = datatypes.decode(
         payload[offset : offset + length],
         register.value.data_type,
@@ -232,6 +243,21 @@ def _decode_range_register(payload, start_address, register):
     if register.value.gain is None:
         return raw_value
     return raw_value / register.value.gain
+
+
+def _victron_status_code(status):
+    """Map Huawei 32089 to the Victron pvinverter /StatusCode enum."""
+    if status == 0x0100:
+        return 0  # Starting
+    if status in (0x0200, 0x0201, 0x0202, 0x0203, 0x0A00):
+        return 7  # Running, including power limiting and off-grid operation
+    if status in (0x0300, 0x0302, 0x0303, 0x0307):
+        return 10  # Fault, OVGR, communication shutdown or rapid cutoff
+    if status in (0x0000, 0x0001, 0x0002, 0x0003, 0xA000):
+        return 8  # Standby
+    if status in (0x0301, 0x0304, 0x0305, 0x0306, 0x0308):
+        return 8  # Stopped by command, power limitation, DC switches or low input
+    return 99  # No equivalent Victron state, including test and inspection modes
 
 
 state1Readable = {
@@ -286,6 +312,8 @@ class ModbusDataCollector2000Delux:
         self._phase_divisor = 3  # default to three-phase; may be updated later
         self._phase_type: Optional[str] = None
         self._disabled_optional_keys = set()
+        self._main_range = _MAIN_DATA_RANGE
+        self._rejected_combined_ends = set()
         self._auxiliary_group_cache = {}
         self._auxiliary_group_updated_at = {}
         self._time_fn = time_fn
@@ -321,6 +349,10 @@ class ModbusDataCollector2000Delux:
                 end_address=group["end"],
                 **read_kwargs,
             )
+        except inverter.InvalidResponseError:
+            # The connection is no longer in sync. A cached sample must not
+            # conceal the failure from the service's offline handling.
+            raise
         except inverter.UnsupportedRegisterError as err:
             if optional_key is not None:
                 self._disable_optional_key(optional_key, group, err)
@@ -393,10 +425,10 @@ class ModbusDataCollector2000Delux:
         pv_cached_values = self._auxiliary_group_cache.get(
             self._group_cache_key(_PV_INPUT_DATA_RANGE)
         )
-        if _PV_INPUT_DATA_RANGE[
-            "optional_key"
-        ] not in self._disabled_optional_keys and not self._can_reuse_cached_group(
-            _PV_INPUT_DATA_RANGE, pv_cached_values
+        if (
+            self._main_range["end"] not in self._rejected_combined_ends
+            and _PV_INPUT_DATA_RANGE["optional_key"] not in self._disabled_optional_keys
+            and not self._can_reuse_cached_group(_PV_INPUT_DATA_RANGE, pv_cached_values)
         ):
             combined_kwargs = self._build_group_read_kwargs(
                 _PV_INPUT_DATA_RANGE,
@@ -405,20 +437,24 @@ class ModbusDataCollector2000Delux:
             try:
                 payload = self.invSun2000.read_range(
                     _LIVE_COMBINED_DATA_RANGE["start"],
-                    end_address=_LIVE_COMBINED_DATA_RANGE["end"],
+                    end_address=self._main_range["end"],
                     **combined_kwargs,
                 )
+            except inverter.InvalidResponseError:
+                raise
+            except inverter.UnsupportedRegisterError:
+                self._rejected_combined_ends.add(self._main_range["end"])
             except Exception as err:
                 LOG.debug(
                     "Combined live read %s-%s unavailable, "
                     "falling back to separate reads: %s",
                     _LIVE_COMBINED_DATA_RANGE["start"],
-                    _LIVE_COMBINED_DATA_RANGE["end"],
+                    self._main_range["end"],
                     err,
                 )
             else:
                 batch_values = self._decode_group_payload(
-                    _MAIN_DATA_RANGE,
+                    self._main_range,
                     payload,
                     payload_start=_LIVE_COMBINED_DATA_RANGE["start"],
                 )
@@ -431,9 +467,37 @@ class ModbusDataCollector2000Delux:
                 batch_values.update(pv_values)
                 return batch_values
 
-        batch_values = self._read_range_group(_MAIN_DATA_RANGE)
+        try:
+            batch_values = self._read_range_group(self._main_range)
+        except inverter.UnsupportedRegisterError:
+            if self._main_range is _LEGACY_MAIN_DATA_RANGE:
+                raise
+            # A gap before 32089 may reject the extended block even when the
+            # device supports the status word. Keep the original power block.
+            self._main_range = _LEGACY_MAIN_DATA_RANGE
+            batch_values = self._read_range_group(self._main_range)
         batch_values.update(self._read_range_group(_PV_INPUT_DATA_RANGE))
         return batch_values
+
+    def _read_device_status(self, batch_values):
+        key = "_device_status"
+        if key in self._disabled_optional_keys:
+            return None
+        value = batch_values.get(key)
+        if value is None:
+            try:
+                value = self.invSun2000.read(_DEVICE_STATUS, retries=1)
+            except inverter.InvalidResponseError:
+                raise
+            except inverter.UnsupportedRegisterError as err:
+                address = _DEVICE_STATUS.value.address
+                self._disable_optional_key(key, {"start": address, "end": address}, err)
+                return None
+            except Exception as err:
+                LOG.debug("Device status unavailable: %s", err)
+                return None
+        # The common decoder divides by gain even for the U16 enum (gain 1).
+        return int(value) if value is not None else None
 
     def _disable_optional_key(self, optional_key, group, err):
         if optional_key in self._disabled_optional_keys:
@@ -473,6 +537,8 @@ class ModbusDataCollector2000Delux:
                     err,
                 )
                 last_error = err
+            except inverter.InvalidResponseError:
+                raise
             except Exception as err:  # pragma: no cover - depends on hardware
                 last_error = err
 
@@ -482,6 +548,8 @@ class ModbusDataCollector2000Delux:
                 registers.InverterEquipmentRegister.DailyEnergyYield,
                 batch_values,
             )
+        except inverter.InvalidResponseError:
+            raise
         except Exception as err:  # pragma: no cover - depends on hardware
             return None, err if last_error is None else last_error
 
@@ -510,6 +578,8 @@ class ModbusDataCollector2000Delux:
                     ),
                     None,
                 )
+            except inverter.InvalidResponseError:
+                raise
             except Exception:
                 voltage = None
 
@@ -522,6 +592,8 @@ class ModbusDataCollector2000Delux:
                     ),
                     None,
                 )
+            except inverter.InvalidResponseError:
+                raise
             except Exception:
                 current = None
 
@@ -697,19 +769,20 @@ class ModbusDataCollector2000Delux:
             raw = self._read_register_value(path, spec["register"], batch_values)
             data[path] = safe_float(raw, spec["initial"])
 
-        # state1 is read but not used
-        # state1 = self.invSun2000.read(registers.InverterEquipmentRegister.State1)
-        # state1_int = safe_int(state1)
-        # state1_string = ";".join(
-        #     [val for key, val in state1Readable.items() if state1_int & key > 0]
-        # )
-
-        # data['/Ac/StatusCode'] = statuscode
-
         self._populate_energy_metrics(data, batch_values)
         self._populate_ac_summary_metrics(data, batch_values)
         self._derive_pv_metrics(data, batch_values)
 
+        status = self._read_device_status(batch_values)
+        data["/Diagnostics/DeviceStatus"] = status
+        data["/StatusCode"] = _victron_status_code(status)
+        data["status_message"] = (
+            "Device status unavailable"
+            if status is None
+            else _DEVICE_STATUS.value.mapping.get(
+                status, f"Unknown status 0x{status:04X}"
+            )
+        )
         return data
 
     def getStaticData(self, phase_type_override=None):
@@ -732,6 +805,8 @@ class ModbusDataCollector2000Delux:
                     if formatted
                     else self.invSun2000.read(register)
                 )
+            except inverter.InvalidResponseError:
+                raise
             except Exception as e:
                 LOG.warning("Could not read %s: %s", name, e)
                 return default
@@ -740,13 +815,18 @@ class ModbusDataCollector2000Delux:
                 return _clean_static_string(value, default)
             return value
 
-        for spec in _STATIC_DATA_SPECS:
-            data[spec["name"]] = safe_read(
-                spec["register"],
-                spec["name"],
-                spec["default"],
-                formatted=spec.get("formatted", False),
-            )
+        try:
+            for spec in _STATIC_DATA_SPECS:
+                data[spec["name"]] = safe_read(
+                    spec["register"],
+                    spec["name"],
+                    spec["default"],
+                    formatted=spec.get("formatted", False),
+                )
+        except inverter.InvalidResponseError as exc:
+            # The socket was dropped. Let startup retry the entire discovery.
+            LOG.warning("Discarding partial inverter identity: %s", exc)
+            return None
 
         data["PhaseType"] = infer_phase_type(
             data["Model"], override=phase_type_override

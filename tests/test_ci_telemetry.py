@@ -14,6 +14,8 @@ def test_accepts_successful_simulator_measurements():
         {
             "/Diagnostics/SuccessCount": 1,
             "/Connected": 1,
+            "/StatusCode": 7,
+            "/Diagnostics/DeviceStatus": 512,
             "/Ac/Power": 5800.0,
             "/Dc/Power": 6200.0,
         }
@@ -25,6 +27,8 @@ def test_accepts_successful_simulator_measurements():
     [
         ("/Diagnostics/SuccessCount", 0),
         ("/Connected", 0),
+        ("/StatusCode", 8),
+        ("/Diagnostics/DeviceStatus", None),
         ("/Ac/Power", 0),
         ("/Dc/Power", None),
         ("/Ac/Power", float("nan")),
@@ -34,6 +38,8 @@ def test_rejects_startup_only_disconnected_or_incorrect_measurements(path, value
     snapshot = {
         "/Diagnostics/SuccessCount": 1,
         "/Connected": 1,
+        "/StatusCode": 7,
+        "/Diagnostics/DeviceStatus": 512,
         "/Ac/Power": 5800,
         "/Dc/Power": 6200,
     }
