@@ -11,6 +11,7 @@ import unittest
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "src"))
 
 from dbus_huaweisun2000_pvinverter.sun2000_modbus.inverter import (  # noqa: E402
+    InvalidResponseError,
     Sun2000,
     UnsupportedRegisterError,
 )
@@ -42,7 +43,7 @@ class RegisterServer(socketserver.BaseRequestHandler):
             if payload is None:
                 return
             function, address, count = struct.unpack(">BHH", payload)
-            if protocol != 0 or unit != 7 or function != 3:
+            if protocol != 0 or unit not in (0, 7) or function != 3:
                 response = bytes([function | 0x80, 3])
             elif any(address + i not in REGISTERS for i in range(count)):
                 response = bytes([function | 0x80, 2])
@@ -50,8 +51,23 @@ class RegisterServer(socketserver.BaseRequestHandler):
                 response = bytes([function, count * 2]) + b"".join(
                     struct.pack(">H", REGISTERS[address + i]) for i in range(count)
                 )
+            fault = getattr(self.server, "fault", None)
+            if fault == "late":
+                transaction = (transaction - 1) & 0xFFFF
+            elif fault == "protocol":
+                protocol = 1
+            elif fault == "wrong_unit":
+                unit = 7
+            elif fault == "short":
+                response = bytes([function, 2, 0, 1])
+            elif fault == "wrong_function":
+                response = bytes([4]) + response[1:]
+            elif fault == "foreign_error":
+                transaction = (transaction + 1) & 0xFFFF
+                response = bytes([0x83, 2])
             self.request.sendall(
-                struct.pack(">HHHB", transaction, 0, len(response) + 1, unit) + response
+                struct.pack(">HHHB", transaction, protocol, len(response) + 1, unit)
+                + response
             )
 
 
@@ -85,6 +101,27 @@ class RealPymodbusTest(unittest.TestCase):
                 )
                 with self.assertRaises(UnsupportedRegisterError):
                     driver.read_range(40562, quantity=2)
+                for fault in (
+                    "late",
+                    "short",
+                    "wrong_function",
+                    "foreign_error",
+                    "wrong_unit",
+                    "protocol",
+                ):
+                    with self.subTest(fault=fault):
+                        # PyModbus accepts other unit IDs for unit 0. Our
+                        # default unit must also require an exact match.
+                        driver.modbus_unit = 0 if fault == "wrong_unit" else 7
+                        server.fault = fault
+                        with self.assertRaises(InvalidResponseError):
+                            driver.read_range(32080, quantity=2)
+                        self.assertFalse(driver.isConnected())
+                        server.fault = None
+                        self.assertTrue(driver.connect())
+                        self.assertEqual(
+                            driver.read(InverterEquipmentRegister.ActivePower), 5800
+                        )
             finally:
                 if driver is not None:
                     driver.disconnect()
