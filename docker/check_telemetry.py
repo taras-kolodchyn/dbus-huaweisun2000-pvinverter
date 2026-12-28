@@ -20,6 +20,7 @@ PATHS = (
     "/Diagnostics/SmartMeter/State",
     *EXPECTED_VALUES,
 )
+INDICATOR_SERVICE = "com.victronenergy.switch.huawei_smart_meter"
 
 
 def validate_snapshot(snapshot):
@@ -40,6 +41,31 @@ def validate_snapshot(snapshot):
             )
 
 
+def validate_indicators(values):
+    if any(
+        p.startswith(("/Ac/", "/Dc/", "/SwitchableOutput/", "/Role")) for p in values
+    ):
+        raise ValueError("Unexpected power or output path on indicator service")
+    expected = {
+        "/CustomName": "Huawei Smart Meter",
+        "/Connected": 1,
+        "/ProductId": 0xC069,
+    }
+    for index, value in enumerate((1, -1050, -800, -500, 250, 678.9, 123.45, 50.01)):
+        path = f"/GenericInput/{index}/"
+        expected[path + "Value"] = value
+        expected[path + "Status"] = 0
+        expected[path + "Settings/Group"] = "Huawei Smart Meter"
+        expected[path + "Settings/ShowUIInput"] = 6
+        expected[path + "Settings/Type"] = int(index != 0)
+    for path, value in expected.items():
+        if values.get(path) != value:
+            raise ValueError(f"Unexpected indicator {path}: {values.get(path)}")
+    labels = values.get("/GenericInput/0/Settings/Labels")
+    if not isinstance(labels, list) or len(labels) < 2 or labels[1] != "Online":
+        raise ValueError(f"Invalid meter status labels: {labels}")
+
+
 def main():
     import dbus
 
@@ -57,11 +83,32 @@ def main():
                     "GetValue", "com.victronenergy.BusItem"
                 )(timeout=2)
             validate_snapshot(snapshot)
+            display = bus.get_object(INDICATOR_SERVICE, "/", introspect=False)
+            items = display.get_dbus_method("GetItems", "com.victronenergy.BusItem")(
+                timeout=2
+            )
+            values = {path: item["Value"] for path, item in items.items()}
+            validate_indicators(values)
+            assignment = bus.get_object(
+                "com.victronenergy.settings",
+                "/Settings/Devices/HuaweiSUN2000Meter/ClassAndVrmInstance",
+                introspect=False,
+            ).get_dbus_method("GetValue", "com.victronenergy.BusItem")(timeout=2)
+            if assignment == "switch:100":
+                raise ValueError(
+                    "Indicator service reused the simulator switch instance"
+                )
+            if assignment != f"switch:{values.get('/DeviceInstance')}":
+                raise ValueError("Indicator instance differs from LocalSettings")
         except (dbus.DBusException, ValueError) as error:
             last_error = str(error)
             time.sleep(0.5)
         else:
             print(f"Verified simulator telemetry: {snapshot}", flush=True)
+            print(
+                f"Verified eight Huawei Smart Meter indicators on {assignment}",
+                flush=True,
+            )
             return
     raise SystemExit(f"Telemetry check timed out: {last_error}")
 

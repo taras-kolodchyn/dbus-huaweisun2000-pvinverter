@@ -53,6 +53,10 @@ except ModuleNotFoundError:  # pragma: no cover - allows imports on dev systems
                 else:
                     self._values[key] = value
 
+        def addSettings(self, settings):
+            for key, spec in settings.items():
+                self._values.setdefault(key, spec[1])
+
         def __getitem__(self, item):
             return self._values[item]
 
@@ -139,7 +143,7 @@ class HuaweiSUN2000Settings(object):
                 "/Settings/HuaweiSUN2000/SmartMeter",
                 config.DEFAULT_SMART_METER,
                 0,
-                1,
+                config.SMART_METER_INDICATORS,
                 0,
             ],
             # "HuaweiSUN2000" is our unique id for the moment. This needs some more
@@ -194,3 +198,21 @@ class HuaweiSUN2000Settings(object):
 
     def get_vrm_instance(self):
         return int(self.settings["vrm_instance"].split(":")[1])
+
+    def get_indicator_instance(self):
+        # LocalSettings assigns the next free switch instance if 100 is taken.
+        self.settings.addSettings(
+            {
+                "indicator_instance": [
+                    "/Settings/Devices/HuaweiSUN2000Meter/ClassAndVrmInstance",
+                    "switch:100",
+                    "",
+                    "",
+                    0,
+                ]
+            }
+        )
+        role, _, number = self.settings["indicator_instance"].partition(":")
+        if role != "switch" or not number.isdecimal() or int(number) > 32767:
+            raise ValueError("Invalid Smart Meter indicator instance")
+        return int(number)

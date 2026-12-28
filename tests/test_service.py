@@ -35,8 +35,9 @@ sys.modules["gi.repository.GLib"] = _GLib
 
 # vedbus
 class FakeService:
-    def __init__(self, servicename, register=False):
+    def __init__(self, servicename, register=False, bus=None):
         self.servicename = servicename
+        self.bus = bus
         self.registered = False
         self.paths = {}
         self.meta = {}
@@ -114,6 +115,7 @@ config = types.SimpleNamespace(
     DEFAULT_POSITION=0,
     DEFAULT_UPDATE_TIME_MS=1000,
     DEFAULT_POWER_CORRECTION_FACTOR=1.0,
+    SMART_METER_INDICATORS=2,
     ADAPTIVE_POLLING_IDLE_POWER_THRESHOLD_W=50.0,
     ADAPTIVE_POLLING_IDLE_CONFIRM_CYCLES=3,
     ADAPTIVE_POLLING_IDLE_INTERVAL_MULTIPLIER=5,
@@ -279,6 +281,103 @@ def test_meter_disabled_needs_no_extra_connection_or_paths():
     assert not any("SmartMeter" in path for path in svc._dbusservice.paths)
 
 
+def test_indicator_service_reuses_samples_and_has_only_read_only_inputs():
+    settings = FakeSettingsForService()
+    settings.set("smart_meter", 2)
+    settings.get_indicator_instance = Mock(return_value=107)
+    settings.dbus_conn = object()
+    services = {}
+
+    def create_service(name, **kwargs):
+        assert kwargs["register"] is False
+        services[name] = FakeService(name, **kwargs)
+        return services[name]
+
+    payload = bytearray(78)
+    payload[1] = payload[51] = payload[77] = 1
+    payload[26:30] = (-350).to_bytes(4, "big", signed=True)
+    read = Mock(side_effect=[payload, TimeoutError(), payload])
+    connector = FakeConnectorWithStatus()
+    connector.invSun2000 = types.SimpleNamespace(read_range=read)
+    pv_name = "com.victronenergy.pvinverter.sun2000"
+    ui_name = "com.victronenergy.switch.huawei_smart_meter"
+    svc = m.DbusSun2000Service(
+        pv_name,
+        settings,
+        m._build_dbus_paths(),
+        connector,
+        service_factory=create_service,
+        timeout_add=SpyTimeout().add,
+    )
+    assert set(services) == {pv_name, ui_name}
+    ui = services[ui_name]
+    assert ui.registered and ui.bus is settings.dbus_conn
+    assert ui.bus is not services[pv_name].bus
+    assert ui.paths["/DeviceInstance"] == 107
+    assert services[pv_name].paths["/DeviceInstance"] == 123
+    assert ui.paths["/ProductId"] == 0xC069
+    assert ui.paths["/CustomName"] == "Huawei Smart Meter"
+    for path, meta in ui.meta.items():
+        assert not path.startswith(
+            ("/Ac", "/Dc", "/SwitchableOutput", "/Role", "/Settings")
+        )
+        assert not meta["writeable"] and meta["onchangecallback"] is None
+    assert not any(key.startswith("/GenericInput") for key in services[pv_name].paths)
+    state = "/GenericInput/0/"
+    total = "/GenericInput/1/"
+    labels = ui.paths[state + "Settings/Labels"]
+    assert labels[ui.paths[state + "Value"]] == "Waiting"
+    assert ui.paths[total + "Value"] is None
+    clock = Mock(return_value=0)
+    svc._smart_meter._clock = clock
+    svc._update()
+    svc._update()
+    read.assert_called_once_with(37100, quantity=39, retries=1, retry_delay=0)
+    assert labels[ui.paths[state + "Value"]] == "Online"
+    assert ui.paths[total + "Value"] == -350
+    assert services[pv_name].paths["/Ac/Power"] == 42
+    clock.return_value = 5
+    svc._update()
+    assert labels[ui.paths[state + "Value"]] == "Read error"
+    assert ui.paths[total + "Value"] is None
+    assert ui.paths[total + "Status"] == 1
+    assert services[pv_name].paths["/Connected"] == 1
+    clock.return_value = 65
+    svc._update()
+    assert ui.paths[total + "Value"] == -350
+    assert ui.paths[total + "Status"] == 0
+    connector.getData = Mock(return_value=None)
+    svc._update()
+    assert labels[ui.paths[state + "Value"]] == "Inverter offline"
+    assert ui.paths[total + "Value"] is None
+    assert read.call_count == 3
+
+
+def test_indicator_registration_failure_keeps_pv_and_meter_diagnostics(caplog):
+    settings = FakeSettingsForService()
+    settings.set("smart_meter", 2)
+    settings.get_indicator_instance = Mock(side_effect=RuntimeError("Unavailable"))
+    connector = FakeConnectorWithStatus()
+    payload = bytearray(78)
+    payload[1] = payload[51] = payload[77] = 1
+    connector.invSun2000 = types.SimpleNamespace(read_range=Mock(return_value=payload))
+    svc = m.DbusSun2000Service(
+        "test.service",
+        settings,
+        m._build_dbus_paths(),
+        connector,
+        service_factory=FakeService,
+        timeout_add=SpyTimeout().add,
+    )
+    assert "Smart Meter indicators unavailable" in caplog.text
+    svc._update()
+    paths = svc._dbusservice.paths
+    assert paths["/Connected"] == 1
+    assert paths["/Ac/Power"] == 42
+    assert paths["/Diagnostics/SmartMeter/State"] == "online"
+    assert paths["/Diagnostics/SmartMeter/Power"] == 0
+
+
 def test_meter_is_read_only_isolated_and_invalidated_on_disconnect():
     root = "/Diagnostics/SmartMeter/"
     payload = bytearray(78)
@@ -289,6 +388,7 @@ def test_meter_is_read_only_isolated_and_invalidated_on_disconnect():
     connector.invSun2000 = types.SimpleNamespace(read_range=read)
     settings = FakeSettingsForService()
     settings.set("smart_meter", 1)
+    settings.get_indicator_instance = Mock()
     spy = SpyTimeout()
     svc = m.DbusSun2000Service(
         "test.service",
@@ -299,6 +399,7 @@ def test_meter_is_read_only_isolated_and_invalidated_on_disconnect():
         timeout_add=spy.add,
     )
     paths = svc._dbusservice.paths
+    settings.get_indicator_instance.assert_not_called()
     settings.set = Mock()
     baseline = m.DbusSun2000Service(
         "test.service",

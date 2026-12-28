@@ -24,6 +24,7 @@ from gi.repository import GLib
 from dbus.mainloop.glib import DBusGMainLoop
 
 from .connector_modbus import ModbusDataCollector2000Delux
+from . import meter_indicators
 from .metrics import SERVICE_METRICS
 from .settings import HuaweiSUN2000Settings
 from .smart_meter import FIELDS as METER_FIELDS, SmartMeterMonitor, empty_snapshot
@@ -185,7 +186,9 @@ class DbusSun2000Service:
         self._dbusservice.add_path("/Diagnostics/LastUpdateTimestamp", None)
         self._dbusservice.add_path("/Diagnostics/DeviceStatus", None)
         self._smart_meter = None
-        if settings.get("smart_meter") == 1:
+        self._indicators = None
+        meter_mode = settings.get("smart_meter")
+        if meter_mode in (1, config.SMART_METER_INDICATORS):
             self._smart_meter = SmartMeterMonitor(data_connector.invSun2000.read_range)
             for name, value in empty_snapshot("waiting").items():
                 self._dbusservice.add_path(
@@ -217,6 +220,20 @@ class DbusSun2000Service:
             )
 
         self._dbusservice.register()
+
+        if meter_mode == config.SMART_METER_INDICATORS:
+            try:
+                instance = settings.get_indicator_instance()
+                # The PV service already exports "/" on the default bus.
+                # Settings uses a private connection on the same D-Bus.
+                service = service_factory(
+                    meter_indicators.SERVICE_NAME,
+                    bus=settings.dbus_conn,
+                    register=False,
+                )
+                self._indicators = meter_indicators.MeterIndicators(service, instance)
+            except Exception:
+                LOG.exception("Smart Meter indicators unavailable, keeping diagnostics")
 
         self._schedule_next_update(self._update_interval_ms)
 
@@ -389,6 +406,11 @@ class DbusSun2000Service:
             with self._dbusservice as s:
                 for name, value in snapshot.items():
                     s[SMART_METER_ROOT + name] = value
+            if self._indicators is not None:
+                try:
+                    self._indicators.publish(snapshot)
+                except Exception:
+                    LOG.exception("Could not update Smart Meter indicators")
 
     def _handlechangedvalue(self, path, value):
         if path == "/Position":

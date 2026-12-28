@@ -32,7 +32,7 @@ The driver reads inverter data over Modbus TCP, publishes it on D-Bus as a `pvin
 - Install, restart, configure, and uninstall scripts
 - Auto reconnect, range batching, and adaptive polling
 - Live inverter status from Huawei register `32089`
-- Optional [Huawei Smart Meter monitoring](#huawei-smart-meter-monitoring) on read-only D-Bus diagnostics
+- Optional [Huawei Smart Meter indicators](#huawei-smart-meter-monitoring) on the GX and VRM Switches panes
 - Containerized smoke and integration tests
 
 ---
@@ -139,13 +139,25 @@ sh /data/dbus-huaweisun2000-pvinverter/configure.sh --show
 
 ### Huawei Smart Meter monitoring
 
-Monitoring is **off by default**. Enable it only if the SUN2000 exposes a meter through the same Modbus unit. The setting persists at `/Settings/HuaweiSUN2000/SmartMeter` and changing it restarts the driver. Use `--smart-meter 0` to disable it.
+Monitoring is **off by default**. Enable it only if the SUN2000 exposes a meter through the same Modbus unit. To display live readings on a GX device with GUI-v2 and in VRM, use Venus OS 3.80 or later and run this command on the GX device.
 
 ```bash
-sh /data/dbus-huaweisun2000-pvinverter/configure.sh --smart-meter 1
+sh /data/dbus-huaweisun2000-pvinverter/configure.sh --smart-meter indicators
 ```
 
-Open `com.victronenergy.pvinverter.sun2000` in `dbus-spy` and inspect `/Diagnostics/SmartMeter`. These read-only paths are local diagnostics. The driver creates no `grid` or `acload` service, changes no ESS settings and sends no Modbus writes. PV power, yield and inverter status keep their original sources. This feature adds no separate meter tile in the GX UI or VRM.
+Open **Switches → Huawei Smart Meter** on the GX screen or Remote Console. In VRM, open the live dashboard's **Switches** pane. The group shows meter status, total and per-phase power (W), imported and exported energy (kWh) and frequency (Hz). Unavailable measurements disappear until valid data returns. The status stays visible while the driver is running. These indicators provide live readings only. They do not add a grid tile or historical charts in VRM Advanced.
+
+| `--smart-meter` | What the driver publishes |
+| --- | --- |
+| `0` (default) | No meter requests or meter paths |
+| `1` | Read-only diagnostics on the PV inverter service |
+| `indicators` (stored as `2`) | Diagnostics and live indicators using the same readings |
+
+The mode persists at `/Settings/HuaweiSUN2000/SmartMeter`. Changing it restarts the driver. Returning to mode `1` removes the indicators and keeps diagnostics available.
+
+The driver implements Victron's [Generic Input API](https://github.com/victronenergy/venus/wiki/dbus#generic-input-api) directly. In indicator mode it registers `com.victronenergy.switch.huawei_smart_meter` with eight read-only inputs and no switchable outputs. LocalSettings assigns it a separate `switch` device instance. No Node-RED flow or GUI patch is required. The driver creates no `grid` or `acload` service, changes no ESS settings and sends no Modbus writes. PV power, yield and inverter status keep their original sources.
+
+For diagnostics, open `com.victronenergy.pvinverter.sun2000` in `dbus-spy` and inspect `/Diagnostics/SmartMeter`. If meter values are available there but the group is missing, check the selected mode with `configure.sh --show` and look for the `switch` service and its `/GenericInput/0` status channel.
 
 The table lists paths relative to `/Diagnostics/SmartMeter/`. Active power follows [Huawei's meter convention](https://www.photovoltaikforum.com/core/file-download/318530/#page=77) at the meter location. **Positive means export and negative means import.** Meter values are independent of the PV power correction factor and inverter phase override.
 
@@ -310,9 +322,11 @@ docker compose -f docker-compose.dev.yml -f docker-compose.install-test.yml down
 
 The playground pins the simulator to Modbus unit `1` explicitly, while the real driver default remains `0` until configured.
 
-The install integration test enables Smart Meter monitoring in the test container.
+The install integration test enables Smart Meter indicators in the test container.
 It checks that D-Bus reports 5800 W AC and 6200 W DC from the inverter alongside
 −1050 W from the simulated meter, including phase power and energy counters.
+It checks all eight input values, their visibility flags and the assigned switch
+instance on D-Bus. Visual acceptance on a GX display and VRM requires a live installation.
 CI also runs a separate TCP compatibility test with the installed PyModbus library,
 outside the pytest process that uses unit-test stubs. It checks client creation,
 register reads, scaling, range reads, and Modbus exception handling against a

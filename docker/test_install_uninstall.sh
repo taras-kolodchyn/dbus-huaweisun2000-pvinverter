@@ -91,7 +91,9 @@ grep -q "/Settings/HuaweiSUN2000/SmartMeter SetValue 1" /tmp/dbus.log
 grep -q "Smart Meter monitoring: 1" /tmp/configure.log
 bash configure.sh --smart-meter 0 >/dev/null
 grep -q "/Settings/HuaweiSUN2000/SmartMeter SetValue 0" /tmp/dbus.log
-if bash configure.sh --smart-meter 2; then
+bash configure.sh --smart-meter indicators >/dev/null
+grep -q "/Settings/HuaweiSUN2000/SmartMeter SetValue 2" /tmp/dbus.log
+if bash configure.sh --smart-meter 3; then
     echo "Invalid Smart Meter setting accepted" >&2
     exit 1
 fi

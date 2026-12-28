@@ -1,11 +1,12 @@
 """Synthetic meter data in wire order, independent of the driver's register table."""
 
 import struct
-from unittest.mock import Mock
+from unittest.mock import MagicMock, Mock
 
 import pytest
 
 from dbus_huaweisun2000_pvinverter.smart_meter import SmartMeterMonitor, decode_meter
+from dbus_huaweisun2000_pvinverter.meter_indicators import MeterIndicators
 
 
 def meter_block(address=None, raw=None):
@@ -113,6 +114,65 @@ def test_offline_meter_clears_readings_and_retries_slowly():
     clock.return_value = 60
     assert monitor.poll()["State"] == "online"
     assert read.call_count == 2
+
+
+def test_indicator_channels_preserve_units_signs_and_valid_zero():
+    service = MagicMock()
+    paths = {}
+    service.add_path.side_effect = lambda key, value, **kwargs: paths.update(
+        {key: value}
+    )
+    service.__enter__.return_value = paths
+    ui = MeterIndicators(service, 109)
+    ui.publish(decode_meter(meter_block()))
+    assert paths["/GenericInput/0/Settings/Type"] == 0
+    assert paths["/GenericInput/0/Settings/ValidTypes"] == 1
+    for index, (value, unit, decimals) in enumerate(
+        [
+            (-201, "W", 0),
+            (-480, "W", 0),
+            (-1, "W", 0),
+            (280, "W", 0),
+            (76543.21, "kWh", 2),
+            (12345.67, "kWh", 2),
+            (50.02, "Hz", 2),
+        ],
+        start=1,
+    ):
+        root = f"/GenericInput/{index}/"
+        assert paths[root + "Value"] == value
+        assert paths[root + "Status"] == 0
+        assert paths[root + "Settings/Group"] == "Huawei Smart Meter"
+        assert paths[root + "Settings/Unit"] == unit
+        assert paths[root + "Settings/Decimals"] == decimals
+        assert paths[root + "Settings/Type"] == 1
+        assert paths[root + "Settings/ValidTypes"] == 2
+        assert paths[root + "Settings/ShowUIInput"] == 6
+    ui.publish(decode_meter(meter_block(37113, bytes(4))))
+    assert paths["/GenericInput/1/Value"] == 0
+    assert paths["/GenericInput/1/Settings/ShowUIInput"] == 6
+
+
+def test_indicator_visibility_follows_available_measurements():
+    service = MagicMock()
+    paths = {}
+    service.__enter__.return_value = paths
+    ui = MeterIndicators(service, 101)
+    ui.publish(decode_meter(meter_block(37125, bytes(2))))
+    assert paths["/GenericInput/2/Value"] == -480
+    assert paths["/GenericInput/3/Settings/ShowUIInput"] == 0
+    assert paths["/GenericInput/4/Value"] is None
+    ui.publish(decode_meter(meter_block(37113, bytes.fromhex("7fffffff"))))
+    assert paths["/GenericInput/1/Value"] is None
+    assert paths["/GenericInput/1/Status"] == 1
+    assert paths["/GenericInput/1/Settings/ShowUIInput"] == 0
+    assert paths["/GenericInput/3/Settings/ShowUIInput"] == 6
+    assert paths["/GenericInput/4/Value"] == 280
+    ui.publish(decode_meter(meter_block(37138, b"\0\2")))
+    for index in range(1, 8):
+        root = f"/GenericInput/{index}/"
+        assert paths[root + "Value"] is None
+        assert paths[root + "Settings/ShowUIInput"] == 0
 
 
 @pytest.mark.parametrize(

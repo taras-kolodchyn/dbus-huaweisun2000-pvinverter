@@ -123,6 +123,25 @@ def test_docker_playground_documents_explicit_simulator_override():
     assert "The playground pins the simulator to Modbus unit" in readme
 
 
+def test_indicator_instance_is_allocated_separately_and_on_demand():
+    settings = HuaweiSUN2000Settings()
+    with pytest.raises(KeyError):
+        settings.get("indicator_instance")
+    assert settings.get_indicator_instance() == 100
+    assert settings.get("indicator_instance") == "switch:100"
+    assert settings.get_vrm_instance() == 1
+
+
+@pytest.mark.parametrize(
+    "assignment", ["grid:100", "switch", "switch:-1", "switch:32768"]
+)
+def test_reject_invalid_indicator_instance(assignment):
+    settings = HuaweiSUN2000Settings()
+    settings.settings._values["indicator_instance"] = assignment
+    with pytest.raises(ValueError):
+        settings.get_indicator_instance()
+
+
 def test_runtime_mutable_settings_do_not_request_restart(monkeypatch):
     settings = HuaweiSUN2000Settings()
     exit_calls = []

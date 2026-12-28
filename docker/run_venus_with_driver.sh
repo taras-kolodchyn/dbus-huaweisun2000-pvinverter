@@ -199,6 +199,14 @@ meter = os.getenv("DBUS_HUAWEISUN2000_SMART_METER")
 if any([host, port, unit, meter]):
     DBusGMainLoop(set_as_default=True)
     settings = HuaweiSUN2000Settings()
+    if meter == "2" and os.getenv("DBUS_HUAWEISUN2000_USE_INSTALL_SH") == "1":
+        # Reserve the preferred switch instance before the driver starts.
+        settings.settings.addSettings({
+            "other_switch": [
+                "/Settings/Devices/SimulatorSwitch/ClassAndVrmInstance",
+                "switch:100", "", "", 0,
+            ]
+        })
     if host:
         settings.set("modbus_host", host)
     if port:
