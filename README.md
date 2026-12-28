@@ -31,6 +31,7 @@ The driver reads inverter data over Modbus TCP, publishes it on D-Bus as a `pvin
 - Clean D-Bus service for native Victron consumers
 - Install, restart, configure, and uninstall scripts
 - Auto reconnect, range batching, and adaptive polling
+- Live inverter status from Huawei register `32089`
 - Containerized smoke and integration tests
 
 ---
@@ -169,6 +170,26 @@ rm -r /data/dbus-huaweisun2000-pvinverter/
 
 ---
 
+## Inverter status and communication
+
+The driver reads [Huawei device status](https://www.photovoltaikforum.com/core/file-download/318530/#page=21) with the live measurements. If the extended block is unsupported, it tries the original power range and a separate status read. The driver exposes the raw value at `/Diagnostics/DeviceStatus` and a description at `/Status`.
+
+The following mapping to [Victron PV inverter codes](https://github.com/victronenergy/venus/wiki/dbus#pv-inverters) is a driver convention. Both `/StatusCode` and the existing `/Ac/StatusCode` use it.
+
+| Huawei state | Victron code |
+| --- | --- |
+| Starting | 0 |
+| Running, including limited output and self-derating | 7 |
+| Standby or a non-fault shutdown | 8 |
+| Fault, OVGR, communication shutdown or rapid cutoff | 10 |
+| Unavailable register, unknown state or no equivalent | 99 |
+
+Before the first successful poll and after a connection failure the numeric status paths are invalid. Check `/Connected` to distinguish a lost GX connection from a reported inverter shutdown. For example, both normal on-grid operation (512) and power-limited operation (513) map to 7.
+
+The client checks the transaction, protocol, unit ID, function and decoded payload size on holding-register reads. Mismatched replies invalidate the session. Configure the unit ID actually returned by the inverter, including when using unit 0.
+
+---
+
 ## Troubleshooting
 
 - No data in VRM: verify Modbus host, port `502`, unit ID, and network reachability from the GX device.
@@ -179,6 +200,36 @@ rm -r /data/dbus-huaweisun2000-pvinverter/
 ---
 
 ## Development
+
+### Simulate ESS power limits offline
+
+Run the built-in 30 kW example from the repository root with Python 3.12 or later.
+
+```bash
+python3 tools/simulate_power_limit.py --step-watts 300
+```
+
+The simulator has no D-Bus or Modbus connection. The driver remains read-only toward the inverter and does not advertise `/Ac/PowerLimit`. The output describes proposed limits only. Actual inverter response, register expiry, write frequency and grid export require separate testing.
+
+To replay your own events, save a CSV file such as `trace.csv` with strictly increasing whole seconds. An empty request is silence, a repeated value renews the request, and zero requests zero watts. An empty ceiling keeps the previous external limit.
+
+```csv
+second,request_watts,ceiling_watts
+0,5401,
+5,3000,
+10,6500,
+30,6500,
+45,,5100
+50,6500,
+60,,9000
+```
+
+```bash
+python3 tools/simulate_power_limit.py trace.csv --max-watts 30000 --step-watts 300 \
+  --hold-seconds 30 --timeout-seconds 60 --fallback-watts 30000
+```
+
+The model rounds down to the configured step (default 1 W), applies reductions immediately and holds increases for 30 seconds by default. It returns to the simulated fallback after 60 seconds of silence at most, always respecting the external ceiling. In this example, the first request produces 5,400 W and the final fallback at second 110 is capped at 9,000 W. The CSV output includes each input event, intervening changes and expiry. `changed=1` marks a change in the proposed setpoint.
 
 ### Project layout
 
