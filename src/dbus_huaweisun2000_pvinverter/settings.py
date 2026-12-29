@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 
 import dbus
+from datetime import UTC, datetime, timedelta
 import logging
 import os
 import sys
@@ -75,6 +76,27 @@ class SystemBus(dbus.bus.BusConnection):
 class SessionBus(dbus.bus.BusConnection):
     def __new__(cls):
         return dbus.bus.BusConnection.__new__(cls, dbus.bus.BusConnection.TYPE_SESSION)
+
+
+class _GLibZone:
+    """Use the GX timezone database on Venus images without Python zoneinfo."""
+
+    def __init__(self, name):
+        from gi.repository import GLib
+
+        self._zone = GLib.TimeZone.new_identifier(name)
+        if self._zone is None:
+            raise ValueError(f"Unknown time zone {name}")
+        self._universal = GLib.TimeType.UNIVERSAL
+
+    def __str__(self):
+        return self._zone.get_identifier()
+
+    def fromtimestamp(self, stamp):
+        interval = self._zone.find_interval(self._universal, stamp)
+        offset = self._zone.get_offset(interval)
+        utc = datetime.fromtimestamp(stamp, UTC).replace(tzinfo=None)
+        return utc + timedelta(seconds=offset)
 
 
 class HuaweiSUN2000Settings(object):
@@ -202,15 +224,20 @@ class HuaweiSUN2000Settings(object):
     def get_meter_timezone(self):
         # Read the GX setting without creating or changing a global setting.
         try:
-            from zoneinfo import ZoneInfo
-
             item = self.dbus_conn.get_object(
                 "com.victronenergy.settings",
                 "/Settings/System/TimeZone",
                 introspect=False,
             )
-            name = item.GetValue(dbus_interface="com.victronenergy.BusItem", timeout=2)
-            return ZoneInfo(str(name))
+            name = str(
+                item.GetValue(dbus_interface="com.victronenergy.BusItem", timeout=2)
+            )
+            try:
+                from zoneinfo import ZoneInfo
+
+                return ZoneInfo(name)
+            except (ImportError, KeyError):
+                return _GLibZone(name)
         except Exception as exc:
             logging.warning("Using OS local time for Smart Meter periods: %s", exc)
             return None

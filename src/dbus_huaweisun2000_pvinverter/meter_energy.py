@@ -59,6 +59,8 @@ class MeterEnergy:
             self._load()
 
     def _local(self, point):
+        if hasattr(self._zone, "fromtimestamp"):
+            return self._zone.fromtimestamp(point.timestamp)
         return datetime.fromtimestamp(point.timestamp, self._zone)
 
     def _late(self, point):

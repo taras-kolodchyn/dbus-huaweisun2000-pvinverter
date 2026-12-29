@@ -1,3 +1,4 @@
+from datetime import UTC, datetime
 import inspect
 import logging
 import pathlib
@@ -146,6 +147,45 @@ def test_periods_read_the_gx_time_zone_without_changing_settings(caplog):
     assert settings.get_meter_timezone() is None
     assert "Using OS local time" in caplog.text
     item.SetValue.assert_not_called()
+
+
+def test_gx_glib_zone_tracks_summer_and_winter_midnight_without_zoneinfo(monkeypatch):
+    from dbus_huaweisun2000_pvinverter.meter_energy import MeterEnergy
+
+    settings = HuaweiSUN2000Settings()
+    settings.dbus_conn = Mock()
+    settings.dbus_conn.get_object.return_value.GetValue.return_value = "Europe/Kiev"
+    monkeypatch.setitem(sys.modules, "zoneinfo", None)
+    glib = Mock()
+    monkeypatch.setitem(sys.modules, "gi.repository", types.SimpleNamespace(GLib=glib))
+    zone = glib.TimeZone.new_identifier.return_value
+    zone.get_identifier.return_value = "Europe/Kiev"
+
+    def interval(kind, stamp):
+        assert kind == glib.TimeType.UNIVERSAL
+        return int(datetime.fromtimestamp(stamp, UTC).month == 6)
+
+    zone.find_interval.side_effect = interval
+    zone.get_offset.side_effect = (7200, 10800).__getitem__
+    local = settings.get_meter_timezone()
+    glib.TimeZone.new_identifier.assert_called_once_with("Europe/Kiev")
+    assert str(local) == "Europe/Kiev"
+    for midnight in ("2026-06-28T21:00Z", "2026-12-28T22:00Z"):
+        energy = MeterEnergy(zone=local)
+        stamp = datetime.fromisoformat(midnight).timestamp()
+        for delta, imported in [(-1000, 1), (0, 6), (1000, 10)]:
+            energy.observe(
+                {
+                    "State": "online",
+                    "LastUpdateTimestamp": stamp + delta,
+                    "Energy/Import": imported,
+                    "Energy/Export": 1,
+                }
+            )
+        assert energy.reading().balance == 4 and not energy.reading().partial
+        assert energy.select(1) and energy.reading().balance == 5
+    glib.TimeZone.new_identifier.return_value = None
+    assert settings.get_meter_timezone() is None
 
 
 @pytest.mark.parametrize(

@@ -150,12 +150,25 @@ def test_indicator_channels_preserve_units_signs_and_valid_zero():
         assert paths[root + "Settings/Decimals"] == decimals
         assert paths[root + "Settings/Type"] == 1
         assert paths[root + "Settings/ValidTypes"] == 2
-        assert paths[root + "Settings/ShowUIInput"] == 6
+        if index in (1, 2, 3, 4, 8):
+            remote = f"/GenericInput/{index + 10}/"
+            assert paths[remote + "Value"] == value
+            assert paths[remote + "Settings/ShowUIInput"] == 4
+            assert paths[root + "Settings/ShowUIInput"] == 2
+        else:
+            assert paths[root + "Settings/ShowUIInput"] == 6
         if unit == "W":
-            assert paths[root + "Settings/PrimaryLabel"] == "+Imp / -Exp"
+            marker = "🟢 " if value < 0 else ""
+            assert paths[remote + "Settings/PrimaryLabel"] == marker + "+Imp / -Exp"
+            expected = (
+                '<font color="#69c65e">+Imp / -Exp</font>'
+                if value < 0
+                else "+Imp / -Exp"
+            )
+            assert paths[root + "Settings/PrimaryLabel"] == expected
     ui.publish(decode_meter(meter_block(37113, bytes(4))))
     assert paths["/GenericInput/1/Value"] == 0
-    assert paths["/GenericInput/1/Settings/ShowUIInput"] == 6
+    assert paths["/GenericInput/1/Settings/ShowUIInput"] == 2
 
 
 def test_indicator_visibility_follows_available_measurements():
@@ -171,10 +184,10 @@ def test_indicator_visibility_follows_available_measurements():
     assert paths["/GenericInput/1/Value"] is None
     assert paths["/GenericInput/1/Status"] == 1
     assert paths["/GenericInput/1/Settings/ShowUIInput"] == 0
-    assert paths["/GenericInput/3/Settings/ShowUIInput"] == 6
+    assert paths["/GenericInput/3/Settings/ShowUIInput"] == 2
     assert paths["/GenericInput/4/Value"] == -280
     ui.publish(decode_meter(meter_block(37138, b"\0\2")))
-    for index in range(1, 10):
+    for index in (*range(1, 10), 11, 12, 13, 14, 18):
         root = f"/GenericInput/{index}/"
         assert paths[root + "Value"] is None
         assert paths[root + "Settings/ShowUIInput"] == 0
@@ -201,13 +214,23 @@ def test_victron_signs_on_display_keep_raw_sample_and_independent_energy_totals(
     assert paths["/GenericInput/5/Value"] == 0.23
     assert paths["/GenericInput/6/Value"] == 1.23
     assert paths["/GenericInput/8/Value"] == -1
-    assert paths["/GenericInput/8/Settings/PrimaryLabel"] == "Today (partial)"
+    assert (
+        paths["/GenericInput/8/Settings/PrimaryLabel"]
+        == '<font color="#69c65e">Today (partial)</font>'
+    )
+    assert paths["/GenericInput/18/Settings/PrimaryLabel"] == "🟢 Today (partial)"
+    assert paths["/GenericInput/11/Settings/PrimaryLabel"] == "🟢 +Imp / -Exp"
     assert ui._change_period("/SwitchableOutput/output_1/Dimming", 5)
     assert paths["/GenericInput/1/Value"] == -1400
     assert paths["/GenericInput/5/Value"] == 76543.44
     assert paths["/GenericInput/6/Value"] == 12346.90
     assert paths["/GenericInput/8/Value"] == 64196.54
     assert paths["/GenericInput/8/Settings/PrimaryLabel"] == "All time"
+    assert paths["/GenericInput/18/Settings/PrimaryLabel"] == "All time"
+    ui.publish({**second, "Power": 0})
+    for index in (1, 11):
+        assert paths[f"/GenericInput/{index}/Value"] == 0
+        assert paths[f"/GenericInput/{index}/Settings/PrimaryLabel"] == "+Imp / -Exp"
 
 
 @pytest.mark.parametrize(

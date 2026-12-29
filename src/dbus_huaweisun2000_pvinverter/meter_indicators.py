@@ -7,7 +7,10 @@ SERVICE_NAME = "com.victronenergy.switch.huawei_smart_meter"
 GROUP = "Huawei Smart Meter"
 # Victron virtual switch product and ShowUIInput flags for local and remote UIs.
 PRODUCT_ID = 0xC069
-LOCAL_AND_REMOTE = 0x02 | 0x04
+LOCAL, REMOTE = 0x02, 0x04
+LOCAL_AND_REMOTE = LOCAL | REMOTE
+REMOTE_OFFSET = 10
+SIGNED = (1, 2, 3, 4, 8)
 SELECTOR = "/SwitchableOutput/output_1/"
 DROPDOWN = 6
 
@@ -105,6 +108,10 @@ class MeterIndicators:
     def _add_input(
         self, index, name, label, value=None, *, unit=None, decimals=0, labels=None
     ):
+        if index in SIGNED:
+            self._add_input(
+                index + REMOTE_OFFSET, name, label, unit=unit, decimals=decimals
+            )
         kind = int(labels is None)  # Discrete or numeric without a range
         root = f"/GenericInput/{index}/"
         if labels is not None:
@@ -128,13 +135,27 @@ class MeterIndicators:
             self._service.add_path(root + suffix, initial, writeable=False)
 
     @staticmethod
-    def _show(paths, index, value):
+    def _show(paths, index, value, visibility=LOCAL_AND_REMOTE):
         root = f"/GenericInput/{index}/"
         paths[root + "Value"] = value
         paths[root + "Status"] = int(value is None)
-        paths[root + "Settings/ShowUIInput"] = (
-            LOCAL_AND_REMOTE if value is not None else 0
-        )
+        paths[root + "Settings/ShowUIInput"] = visibility if value is not None else 0
+
+    def _measurement(self, paths, index, label, value):
+        # GUI-v2 and VRM render labels differently. Keep numeric values identical.
+        if index in SIGNED:
+            remote = index + REMOTE_OFFSET
+            exporting = value is not None and value < 0
+            paths[f"/GenericInput/{remote}/Settings/PrimaryLabel"] = (
+                f"🟢 {label}" if exporting else label
+            )
+            self._show(paths, remote, value, REMOTE)
+            if exporting:
+                label = f'<font color="#69c65e">{label}</font>'
+            self._show(paths, index, value, LOCAL)
+        else:
+            self._show(paths, index, value)
+        paths[f"/GenericInput/{index}/Settings/PrimaryLabel"] = label
 
     def _publish_energy(self, paths):
         reading = self._energy.reading()
@@ -146,8 +167,7 @@ class MeterIndicators:
             (6, reading.exported),
             (8, reading.balance),
         ):
-            paths[f"/GenericInput/{index}/Settings/PrimaryLabel"] = label
-            self._show(paths, index, value)
+            self._measurement(paths, index, label, value)
         online = self._snapshot["State"] in ("online", "partial")
         paths["/GenericInput/9/Settings/PrimaryLabel"] = label
         self._show(paths, 9, 0 if online and reading.balance is None else None)
@@ -160,9 +180,9 @@ class MeterIndicators:
             paths["/GenericInput/0/Value"] = STATE_CODES.get(
                 state, STATE_CODES["unavailable"]
             )
-            for index, field, *_ in MEASUREMENTS:
+            for index, field, _, label, *_ in MEASUREMENTS:
                 value = snapshot[field] if state in ("online", "partial") else None
-                if value is not None and field.endswith("Power"):
-                    value = -value
-                self._show(paths, index, value)
+                if field.endswith("Power"):
+                    value = -value if value is not None else None
+                self._measurement(paths, index, label, value)
             self._publish_energy(paths)

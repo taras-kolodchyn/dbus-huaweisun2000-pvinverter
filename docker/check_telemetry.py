@@ -70,9 +70,15 @@ def validate_indicators(values, period=0):
         expected[path + "Status"] = 0
         expected[path + "Settings/Group"] = "Huawei Smart Meter"
         expected[path + "Settings/ShowUIInput"] = 6
+        if index in (1, 2, 3, 4, 8):
+            remote = f"/GenericInput/{index+10}/"
+            expected[path + "Settings/ShowUIInput"] = 2
+            expected[remote + "Settings/ShowUIInput"] = 4
+            expected[remote + "Value"] = value
         expected[path + "Settings/Type"] = int(index != 0)
         if 1 <= index <= 4:
-            expected[path + "Settings/PrimaryLabel"] = "+Imp / -Exp"
+            marker = "🟢 " if value < 0 else ""
+            expected[remote + "Settings/PrimaryLabel"] = marker + "+Imp / -Exp"
     for path, value in expected.items():
         if values.get(path) != value:
             raise ValueError(f"Unexpected indicator {path}: {values.get(path)}")
