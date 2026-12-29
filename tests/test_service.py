@@ -359,13 +359,17 @@ def test_indicator_service_reuses_samples_and_only_period_is_writable(
     dim = selector + "Dimming"
     change = ui.meta[dim]["onchangecallback"]
     assert change(dim, 1)
-    assert ui.paths["/GenericInput/5/Value"] is None
+    assert ui.paths["/GenericInput/5/Status"] == 1
     assert ui.paths["/GenericInput/9/Value"] == 0
     assert ui.paths["/GenericInput/9/Settings/ShowUIInput"] == 6
+    for index in (0, 1, 2, 3, 4, 5, 6, 7, 8, 11, 12, 13, 14, 18):
+        assert ui.paths[f"/GenericInput/{index}/Settings/ShowUIInput"] == 0
     assert not change(dim, 6)
     assert change(dim, 5)
     assert ui.paths["/GenericInput/5/Settings/PrimaryLabel"] == "All time"
     assert ui.paths["/GenericInput/9/Settings/ShowUIInput"] == 0
+    assert ui.paths[total + "Value"] is None
+    assert change(dim, 0)
     assert ui.paths[total + "Value"] == 350
     assert read.call_count == 1
     clock.return_value = 5

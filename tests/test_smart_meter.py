@@ -171,6 +171,50 @@ def test_indicator_channels_preserve_units_signs_and_valid_zero():
     assert paths["/GenericInput/1/Settings/ShowUIInput"] == 2
 
 
+def test_vrm_keeps_channel_metadata_through_missing_history_and_recovery():
+    service = MagicMock()
+    paths = {}
+    service.add_path.side_effect = lambda key, value, **kwargs: paths.update(
+        {key: value}
+    )
+    service.__enter__.return_value = paths
+    ui = MeterIndicators(service, 101, MeterEnergy(zone=UTC))
+    sample = {**decode_meter(meter_block()), "LastUpdateTimestamp": 1777777777}
+    selector = "/SwitchableOutput/output_1/Dimming"
+    remote = {0, 5, 6, 7, 9, 11, 12, 13, 14, 18}
+    today = remote - {9}
+
+    def check(expected):
+        shown = set()
+        for i in remote:
+            root = f"/GenericInput/{i}/"
+            # A null Value makes the VRM dashboard forget the channel metadata.
+            assert paths[root + "Value"] is not None
+            visible = paths[root + "Settings/ShowUIInput"] & 4
+            assert paths[root + "Status"] == int(not visible)
+            if visible:
+                shown.add(i)
+        assert shown == expected
+
+    check({0})
+    ui.publish(sample)
+    check(today)
+    assert ui._change_period(selector, 1)
+    check({9})
+    assert paths["/GenericInput/9/Settings/Labels"] == ["No data"]
+    assert paths["/GenericInput/9/Settings/PrimaryLabel"] == "Yesterday"
+    assert ui._change_period(selector, 5)
+    check({5, 6, 18})
+    assert paths["/GenericInput/18/Value"] == 64197.54
+    assert ui._change_period(selector, 0)
+    check(today)
+    ui.publish({"State": "read-error"})
+    check({0})
+    ui.publish(sample)
+    check(today)
+    assert paths["/GenericInput/14/Value"] == -280
+
+
 def test_indicator_visibility_follows_available_measurements():
     service = MagicMock()
     paths = {}
@@ -189,7 +233,8 @@ def test_indicator_visibility_follows_available_measurements():
     ui.publish(decode_meter(meter_block(37138, b"\0\2")))
     for index in (*range(1, 10), 11, 12, 13, 14, 18):
         root = f"/GenericInput/{index}/"
-        assert paths[root + "Value"] is None
+        assert paths[root + "Status"] == 1
+        assert paths[root + "Value"] == (None if index in (1, 2, 3, 4, 8) else 0)
         assert paths[root + "Settings/ShowUIInput"] == 0
 
 
@@ -221,16 +266,56 @@ def test_victron_signs_on_display_keep_raw_sample_and_independent_energy_totals(
     assert paths["/GenericInput/18/Settings/PrimaryLabel"] == "🟢 Today (partial)"
     assert paths["/GenericInput/11/Settings/PrimaryLabel"] == "🟢 +Imp / -Exp"
     assert ui._change_period("/SwitchableOutput/output_1/Dimming", 5)
-    assert paths["/GenericInput/1/Value"] == -1400
+    assert paths["/GenericInput/1/Value"] is None
     assert paths["/GenericInput/5/Value"] == 76543.44
     assert paths["/GenericInput/6/Value"] == 12346.90
     assert paths["/GenericInput/8/Value"] == 64196.54
     assert paths["/GenericInput/8/Settings/PrimaryLabel"] == "All time"
     assert paths["/GenericInput/18/Settings/PrimaryLabel"] == "All time"
     ui.publish({**second, "Power": 0})
+    assert ui._change_period("/SwitchableOutput/output_1/Dimming", 0)
     for index in (1, 11):
         assert paths[f"/GenericInput/{index}/Value"] == 0
         assert paths[f"/GenericInput/{index}/Settings/PrimaryLabel"] == "+Imp / -Exp"
+
+
+@pytest.mark.parametrize("period", range(1, 6))
+def test_history_hides_live_channels_until_today_is_selected(period):
+    service = MagicMock()
+    paths = {}
+    service.__enter__.return_value = paths
+    ui = MeterIndicators(service, 101, MeterEnergy(zone=UTC))
+    midnight = datetime(2026, 2, 7, tzinfo=UTC).timestamp()
+    sample = {**decode_meter(meter_block()), "LastUpdateTimestamp": midnight}
+    ui.publish(sample)
+    ui.publish(
+        {**sample, "LastUpdateTimestamp": midnight + 86400, "Energy/Import": 76545.21}
+    )
+    selector = "/SwitchableOutput/output_1/Dimming"
+    assert ui._change_period(selector, period)
+    for step in range(2):
+        for index in (0, 1, 2, 3, 4, 7, 11, 12, 13, 14):
+            root = f"/GenericInput/{index}/"
+            assert paths[root + "Settings/ShowUIInput"] == 0
+            assert paths[root + "Status"] == 1
+        for index in (5, 6, 8, 18):
+            assert paths[f"/GenericInput/{index}/Settings/ShowUIInput"]
+        if period == 1:
+            assert paths["/GenericInput/5/Value"] == 2
+            assert paths["/GenericInput/18/Value"] == 2
+        ui.publish(
+            {
+                **sample,
+                "LastUpdateTimestamp": midnight + 86500 + step,
+                "Power": 456,
+                "Energy/Import": 76546.21,
+            }
+        )
+    assert ui._change_period(selector, 0)
+    assert paths["/GenericInput/1/Value"] == paths["/GenericInput/11/Value"] == -456
+    assert paths["/GenericInput/0/Settings/ShowUIInput"] == 6
+    assert paths["/GenericInput/7/Settings/ShowUIInput"] == 6
+    assert paths["/GenericInput/5/Value"] == 1
 
 
 @pytest.mark.parametrize(

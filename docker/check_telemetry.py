@@ -60,12 +60,26 @@ def validate_indicators(values, period=0):
         SELECTOR + "Settings/Labels": PERIODS,
         SELECTOR + "Settings/ShowUIControl": 6,
         SELECTOR + "Dimming": period,
+        "/GenericInput/9/Settings/ShowUIInput": 6 if period == 1 else 0,
+        "/GenericInput/9/Settings/Labels": ["No data"],
+        "/GenericInput/9/Value": 0,
+        "/GenericInput/9/Status": int(period != 1),
     }
     imported, exported, balance = (678.9, 123.45, 555.45) if period == 5 else (0, 0, 0)
     for index, value in enumerate(
         (1, 1050, 800, 500, -250, imported, exported, 50.01, balance)
     ):
         path = f"/GenericInput/{index}/"
+        if period == 1 or (period and index not in (5, 6, 8)):
+            expected[path + "Settings/ShowUIInput"] = 0
+            expected[path + "Status"] = 1
+            if index in (1, 2, 3, 4, 8):
+                path = f"/GenericInput/{index+10}/"
+                expected[path + "Settings/ShowUIInput"] = 0
+                expected[path + "Status"] = 1
+            # A null Value removes the input from VRM's live channel map.
+            expected[path + "Value"] = 0
+            continue
         expected[path + "Value"] = value
         expected[path + "Status"] = 0
         expected[path + "Settings/Group"] = "Huawei Smart Meter"
@@ -95,18 +109,12 @@ def check_periods(bus, display):
     items = display.get_dbus_method("GetItems", "com.victronenergy.BusItem")
     if write(6, timeout=3) == 0:
         raise ValueError("Dropdown accepted an out-of-range period")
-    for period in (5, 1, 2, 3, 4, 0):
+    for period in (1, 5, 0, 2, 3, 4, 0):
         if write(period, timeout=3) != 0:
             raise ValueError(f"Dropdown rejected {PERIODS[period]}")
         values = {p: item["Value"] for p, item in items(timeout=3).items()}
-        if period == 1:
-            if values["/GenericInput/9/Settings/ShowUIInput"] != 6 or any(
-                values[f"/GenericInput/{i}/Settings/ShowUIInput"] for i in (5, 6, 8)
-            ):
-                raise ValueError("Missing yesterday was not reported")
-        else:
-            validate_indicators(values, period)
-        for index in (5, 6, 8):
+        validate_indicators(values, period)
+        for index in (5, 6, 8, 9, 18):
             label = values[f"/GenericInput/{index}/Settings/PrimaryLabel"]
             if not label.startswith(PERIODS[period]):
                 raise ValueError(f"Stale period label {label}")

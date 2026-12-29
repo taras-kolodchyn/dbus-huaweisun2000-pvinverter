@@ -145,9 +145,16 @@ Monitoring is **off by default**. Enable it only if the SUN2000 exposes a meter 
 sh /data/dbus-huaweisun2000-pvinverter/configure.sh --smart-meter indicators
 ```
 
-Open **Switches → Huawei Smart Meter → Energy period** on the GX display or Remote Console, or on the VRM live dashboard's **Switches** pane. Choose **Today** (initial default), **Yesterday**, **This week**, **This month**, **This year** or **All time**. Both displays share one selection. Changing it updates import, export and balance immediately from the existing meter sample. Power (W), frequency (Hz) and meter status stay live.
+Open **Switches → Huawei Smart Meter → Energy period** on the GX display, in Remote Console or on the VRM dashboard. All three share the same selection.
 
-If the VRM app keeps showing **Today** after you choose another period, open **VRM → Remote Console → Switches → Huawei Smart Meter → Energy period**. Select the period there and check the updated selection on the dashboard. This worked on Venus OS 3.87 with the VRM app on macOS.
+| Energy period | What the panel shows |
+| --- | --- |
+| **Today** (initial default) | Today's import, export and balance in kWh, plus live total and phase power in W, grid frequency in Hz and meter status |
+| **Yesterday** | Import, export and balance for the previous local calendar day, or **No data** if the required readings are missing |
+| **This week**, **This month**, **This year** | Import, export and balance from the start of the period through the latest sample |
+| **All time** | The meter's cumulative import, export and balance |
+
+Only **Today** shows instantaneous measurements. Switching back restores the latest values without an extra meter request. The meter supplies energy counters for the whole site. The driver does not record historical energy per phase.
 
 **On both displays, positive power means import and negative power means export.** This applies to the total and each phase. Imported and exported energy are separate non-negative amounts in kWh. **Balance = import − export**. A balance of +3 kWh means net import of 3 kWh. A balance of −3 kWh means net export of 3 kWh.
 
@@ -155,7 +162,7 @@ If the VRM app keeps showing **Today** after you choose another period, open **V
 - Calendar periods use the GX time zone at driver startup. The driver uses GLib on Venus images without Python's `zoneinfo` and falls back to OS local time if neither can resolve the configured zone. Weeks begin on Monday. The driver subtracts the first paired counter reading at the start of a period from the latest reading. **All time** uses the meter's cumulative counters directly.
 - An opening reading within two minutes of local midnight counts as the day boundary. A later start or missing opening date marks the available interval **(partial)**. **Yesterday** needs both a reading from yesterday and a timely midnight reading today. **No data** means no usable readings for that period. The driver never estimates missing history from instantaneous power.
 - The driver saves the selected period and up to 370 daily opening readings in `/data/dbus-huaweisun2000-meter.json` outside the installation directory. It writes when a new day starts, the selection changes or a counter reset is confirmed. If storage fails, monitoring continues in memory. A change of source or time zone starts a new history.
-- Unavailable measurements disappear until valid data returns. Meter status stays visible while the driver runs. These indicators do not add a grid tile or historical charts in VRM Advanced.
+- Unavailable measurements disappear until valid data returns. Meter status stays visible in **Today** even during a loss of communication. These indicators do not add a grid tile or historical charts in VRM Advanced.
 
 | `--smart-meter` | What the driver publishes |
 | --- | --- |
@@ -167,7 +174,9 @@ The mode persists at `/Settings/HuaweiSUN2000/SmartMeter`. Changing it restarts 
 
 In indicator mode the driver registers `com.victronenergy.switch.huawei_smart_meter` with read-only [Generic Inputs](https://github.com/victronenergy/venus/wiki/dbus#generic-input-api) and one [dropdown](https://www.victronenergy.com/media/pg/Cerbo_GX/en/the-user-interface.html). The only writable path on this service is `/SwitchableOutput/output_1/Dimming`, the zero-based period index (0–5) in the order above. It changes only the display period. LocalSettings assigns a separate `switch` device instance. No Node-RED flow or GUI patch is required. The driver creates no `grid` or `acload` service, changes no ESS settings and sends no Modbus writes. PV power, yield and inverter status keep their original sources.
 
-For diagnostics, open `com.victronenergy.pvinverter.sun2000` in `dbus-spy` and inspect `/Diagnostics/SmartMeter`. If meter values are available there but the group is missing, check the selected mode with `configure.sh --show` and look for the `switch` service and its `/GenericInput/0` status channel. Signed channels 1–4 and 8 have remote display copies 11–14 and 18 for the different label formats. Each interface shows one copy. If VRM still shows old labels after an upgrade, reopen the installation dashboard.
+For diagnostics, open `com.victronenergy.pvinverter.sun2000` in `dbus-spy` and inspect `/Diagnostics/SmartMeter`. If meter values are available there but the group is missing, check the selected mode with `configure.sh --show` and look for the `switch` service and its `/GenericInput/0` status channel. If the VRM app shows stale or missing rows after a driver upgrade, open **Device list → Dashboard → Switches** to refresh the panel.
+
+Signed channels 1–4 and 8 have remote display copies 11–14 and 18 for the different label formats. Each interface shows one copy. VRM discards channel metadata when a value becomes null. Hidden inputs used by VRM therefore have `Settings/ShowUIInput = 0`, `Status = 1` and a numeric placeholder of zero. Ignore these hidden values. Use the diagnostic paths below for automated monitoring.
 
 The table lists paths relative to `/Diagnostics/SmartMeter/`. These diagnostic paths retain [Huawei's original convention](https://www.photovoltaikforum.com/core/file-download/318530/#page=77) for existing consumers. **In diagnostics only, positive power means export and negative means import.** The diagnostic counters stay cumulative for every period. Meter values are independent of the PV power correction factor and inverter phase override.
 

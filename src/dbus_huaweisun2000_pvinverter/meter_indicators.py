@@ -40,12 +40,21 @@ MEASUREMENTS = (
 ENERGY = {5: "Imported energy", 6: "Exported energy", 8: "Balance (+Imp / -Exp)"}
 
 
+def _input_value(index, value):
+    # The VRM dashboard drops the entire channel on a null Value. Its name,
+    # type and units won't be sent again on a period change. Keep a numeric
+    # placeholder only on hidden, invalid VRM inputs. SIGNED is local-only.
+    if value is None and index not in SIGNED:
+        return 0
+    return value
+
+
 class MeterIndicators:
     def __init__(self, service, instance, energy=None):
         self._service = service
         self._energy = energy if energy is not None else MeterEnergy()
-        self._snapshot = None
-        # The virtual display stays available to report loss of the meter.
+        self._snapshot = {"State": "waiting"}
+        # Keep the selector available even when the meter is offline.
         for path, value in {
             "/Mgmt/ProcessName": __file__,
             "/Mgmt/ProcessVersion": __version__,
@@ -64,7 +73,11 @@ class MeterIndicators:
 
         self._add_selector()
         self._add_input(
-            0, "Meter", "Status", STATE_CODES["waiting"], labels=list(STATES.values())
+            0,
+            "Meter",
+            "Status",
+            STATE_CODES["waiting"] if self._energy.period == 0 else None,
+            labels=list(STATES.values()),
         )
         for index, _, name, label, unit, decimals in MEASUREMENTS:
             self._add_input(index, name, label, unit=unit, decimals=decimals)
@@ -100,9 +113,7 @@ class MeterIndicators:
     def _change_period(self, path, value):
         if not self._energy.select(value):
             return False
-        if self._snapshot is not None:
-            with self._service as paths:
-                self._publish_energy(paths)
+        self._refresh()
         return True
 
     def _add_input(
@@ -129,7 +140,7 @@ class MeterIndicators:
             "Settings/Type": kind,
             "Settings/ValidTypes": 1 << kind,
             "Settings/ShowUIInput": LOCAL_AND_REMOTE if value is not None else 0,
-            "Value": value,
+            "Value": _input_value(index, value),
             "Status": int(value is None),
         }.items():
             self._service.add_path(root + suffix, initial, writeable=False)
@@ -137,9 +148,12 @@ class MeterIndicators:
     @staticmethod
     def _show(paths, index, value, visibility=LOCAL_AND_REMOTE):
         root = f"/GenericInput/{index}/"
-        paths[root + "Value"] = value
+        if value is None:
+            paths[root + "Settings/ShowUIInput"] = 0
         paths[root + "Status"] = int(value is None)
-        paths[root + "Settings/ShowUIInput"] = visibility if value is not None else 0
+        paths[root + "Value"] = _input_value(index, value)
+        if value is not None:
+            paths[root + "Settings/ShowUIInput"] = visibility
 
     def _measurement(self, paths, index, label, value):
         # GUI-v2 and VRM render labels differently. Keep numeric values identical.
@@ -170,18 +184,26 @@ class MeterIndicators:
             self._measurement(paths, index, label, value)
         online = self._snapshot["State"] in ("online", "partial")
         paths["/GenericInput/9/Settings/PrimaryLabel"] = label
-        self._show(paths, 9, 0 if online and reading.balance is None else None)
+        missing = reading.balance is None and (online or self._energy.period != 0)
+        self._show(paths, 9, 0 if missing else None)
 
     def publish(self, snapshot):
         self._snapshot = snapshot
         self._energy.observe(snapshot)
+        self._refresh()
+
+    def _refresh(self):
+        # Only Today includes instantaneous readings. Repaint both interfaces
+        # on a selection change without sampling the meter a second time.
+        snapshot = self._snapshot
         state = snapshot["State"]
+        live = self._energy.period == 0
+        available = live and state in ("online", "partial")
         with self._service as paths:
-            paths["/GenericInput/0/Value"] = STATE_CODES.get(
-                state, STATE_CODES["unavailable"]
-            )
+            code = STATE_CODES.get(state, STATE_CODES["unavailable"])
+            self._show(paths, 0, code if live else None)
             for index, field, _, label, *_ in MEASUREMENTS:
-                value = snapshot[field] if state in ("online", "partial") else None
+                value = snapshot[field] if available else None
                 if field.endswith("Power"):
                     value = -value if value is not None else None
                 self._measurement(paths, index, label, value)
