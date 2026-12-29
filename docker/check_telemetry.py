@@ -1,6 +1,7 @@
 """Require real simulator measurements from the running driver's D-Bus service."""
 
 import math
+import re
 import time
 
 EXPECTED_VALUES = {
@@ -50,6 +51,20 @@ def validate_indicators(values, period=0):
         for p in values
     ):
         raise ValueError("Unexpected power or output path on indicator service")
+    history = "/GenericInput/9/"
+    # A fresh simulator usually starts partway through the day. A run started
+    # within the midnight grace period can also have a complete period.
+    partial = period not in (1, 5) and values.get(history + "Value") == 1
+    visible = period == 1 or partial
+    label = values.get(history + "Settings/PrimaryLabel", "")
+    if partial and not re.fullmatch(
+        r"(?:Since \d{1,2} [A-Z][a-z]{2} \d\d:\d\d|"
+        r"\d{1,2} [A-Z][a-z]{2} \d\d:\d\d–\d\d:\d\d)",
+        label,
+    ):
+        raise ValueError(f"Missing coverage times: {label}")
+    if period == 1 and not re.fullmatch(r"\d{1,2} [A-Z][a-z]{2}", label):
+        raise ValueError(f"Missing local date for yesterday: {label}")
     expected = {
         "/CustomName": "Huawei Smart Meter",
         "/Connected": 1,
@@ -60,10 +75,10 @@ def validate_indicators(values, period=0):
         SELECTOR + "Settings/Labels": PERIODS,
         SELECTOR + "Settings/ShowUIControl": 6,
         SELECTOR + "Dimming": period,
-        "/GenericInput/9/Settings/ShowUIInput": 6 if period == 1 else 0,
-        "/GenericInput/9/Settings/Labels": ["No data"],
-        "/GenericInput/9/Value": 0,
-        "/GenericInput/9/Status": int(period != 1),
+        history + "Settings/ShowUIInput": 6 if visible else 0,
+        history + "Settings/Labels": ["No data", "Partial"],
+        history + "Value": int(partial),
+        history + "Status": int(not visible),
     }
     imported, exported, balance = (678.9, 123.45, 555.45) if period == 5 else (0, 0, 0)
     for index, value in enumerate(
@@ -83,7 +98,9 @@ def validate_indicators(values, period=0):
         expected[path + "Value"] = value
         expected[path + "Status"] = 0
         expected[path + "Settings/Group"] = "Huawei Smart Meter"
-        expected[path + "Settings/ShowUIInput"] = 6
+        expected[path + "Settings/ShowUIInput"] = 0 if index == 0 else 6
+        if index == 7:
+            expected[path + "Settings/PrimaryLabel"] = "Meter online"
         if index in (1, 2, 3, 4, 8):
             remote = f"/GenericInput/{index+10}/"
             expected[path + "Settings/ShowUIInput"] = 2
@@ -91,14 +108,26 @@ def validate_indicators(values, period=0):
             expected[remote + "Value"] = value
         expected[path + "Settings/Type"] = int(index != 0)
         if 1 <= index <= 4:
-            marker = "🟢 " if value < 0 else ""
-            expected[remote + "Settings/PrimaryLabel"] = marker + "+Imp / -Exp"
+            expected[path + "Settings/PrimaryLabel"] = (
+                '<font color="#69c65e">• Export</font>' if value < 0 else "Import"
+            )
+            expected[remote + "Settings/PrimaryLabel"] = (
+                "✳️ Export" if value < 0 else "Import"
+            )
     for path, value in expected.items():
         if values.get(path) != value:
             raise ValueError(f"Unexpected indicator {path}: {values.get(path)}")
     labels = values.get("/GenericInput/0/Settings/Labels")
     if not isinstance(labels, list) or len(labels) < 2 or labels[1] != "Online":
         raise ValueError(f"Invalid meter status labels: {labels}")
+    for flag in (2, 4):
+        cards = sum(
+            bool(value & flag)
+            for path, value in values.items()
+            if path.endswith(("/Settings/ShowUIInput", "/Settings/ShowUIControl"))
+        )
+        if cards > 10:
+            raise ValueError(f"Too many cards for two GX columns: {cards}")
 
 
 def check_periods(bus, display):
@@ -114,9 +143,9 @@ def check_periods(bus, display):
             raise ValueError(f"Dropdown rejected {PERIODS[period]}")
         values = {p: item["Value"] for p, item in items(timeout=3).items()}
         validate_indicators(values, period)
-        for index in (5, 6, 8, 9, 18):
+        for index in (5, 6, 8, 18):
             label = values[f"/GenericInput/{index}/Settings/PrimaryLabel"]
-            if not label.startswith(PERIODS[period]):
+            if label != PERIODS[period]:
                 raise ValueError(f"Stale period label {label}")
 
 

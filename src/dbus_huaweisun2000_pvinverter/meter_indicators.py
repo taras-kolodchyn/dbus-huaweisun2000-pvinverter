@@ -27,17 +27,36 @@ STATES = {
     "unavailable": "Unavailable",
 }
 STATE_CODES = {key: index for index, key in enumerate(STATES)}
+HISTORY_LABELS = ["No data", "Partial"]
+MONTHS = "Jan Feb Mar Apr May Jun Jul Aug Sep Oct Nov Dec".split()
 
 # The meter diagnostics keep Huawei's native signs. Match Victron on the displays.
 # Index, snapshot field, display name, primary label, unit, decimal places.
 MEASUREMENTS = (
-    (1, "Power", "Total power", "+Imp / -Exp", "W", 0),
-    (2, "L1/Power", "L1 power", "+Imp / -Exp", "W", 0),
-    (3, "L2/Power", "L2 power", "+Imp / -Exp", "W", 0),
-    (4, "L3/Power", "L3 power", "+Imp / -Exp", "W", 0),
+    (1, "Power", "Total power", "Grid", "W", 0),
+    (2, "L1/Power", "L1 power", "Grid", "W", 0),
+    (3, "L2/Power", "L2 power", "Grid", "W", 0),
+    (4, "L3/Power", "L3 power", "Grid", "W", 0),
     (7, "Frequency", "Grid frequency", "AC", "Hz", 2),
 )
 ENERGY = {5: "Imported energy", 6: "Exported energy", 8: "Balance (+Imp / -Exp)"}
+
+
+def _day(stamp):
+    return f"{stamp.day} {MONTHS[stamp.month - 1]}"
+
+
+def _coverage(first, last, period):
+    # Fit the GX column beside the discrete value. Yesterday ends at the
+    # local midnight boundary, never at today's latest observation.
+    start = f"{_day(first)} {first:%H:%M}"
+    if period == "Yesterday":
+        return f"{start}–24:00"
+    if first.date() != last.date():
+        return f"{start}–{_day(last)}"
+    if (last.hour, last.minute) <= (first.hour, first.minute):
+        return f"Since {start}"
+    return f"{start}–{last:%H:%M}"
 
 
 def _input_value(index, value):
@@ -85,7 +104,7 @@ class MeterIndicators:
             self._add_input(
                 index, name, PERIODS[self._energy.period], unit="kWh", decimals=2
             )
-        self._add_input(9, "Energy history", "Period", labels=["No data"])
+        self._add_input(9, "Energy history", "Period", labels=HISTORY_LABELS)
         service.register()
 
     def _add_selector(self):
@@ -160,22 +179,23 @@ class MeterIndicators:
         if index in SIGNED:
             remote = index + REMOTE_OFFSET
             exporting = value is not None and value < 0
+            # VRM shows markup literally. The star renders green on macOS
+            # and has a text glyph in Remote Console, unlike the green circle.
             paths[f"/GenericInput/{remote}/Settings/PrimaryLabel"] = (
-                f"🟢 {label}" if exporting else label
+                f"✳️ {label}" if exporting else label
             )
             self._show(paths, remote, value, REMOTE)
             if exporting:
-                label = f'<font color="#69c65e">{label}</font>'
+                label = f'<font color="#69c65e">• {label}</font>'
             self._show(paths, index, value, LOCAL)
         else:
             self._show(paths, index, value)
         paths[f"/GenericInput/{index}/Settings/PrimaryLabel"] = label
 
     def _publish_energy(self, paths):
-        reading = self._energy.reading()
+        summary = self._energy.summary()
+        reading = summary.reading
         label = PERIODS[self._energy.period]
-        if reading.partial:
-            label += " (partial)"
         for index, value in (
             (5, reading.imported),
             (6, reading.exported),
@@ -183,9 +203,16 @@ class MeterIndicators:
         ):
             self._measurement(paths, index, label, value)
         online = self._snapshot["State"] in ("online", "partial")
+        history = None
+        if reading.partial:
+            history = 1
+            label = _coverage(summary.first, summary.last, label)
+        elif reading.balance is None and (online or self._energy.period != 0):
+            history = 0
+            if summary.missing_day:
+                label = _day(summary.missing_day)
         paths["/GenericInput/9/Settings/PrimaryLabel"] = label
-        missing = reading.balance is None and (online or self._energy.period != 0)
-        self._show(paths, 9, 0 if missing else None)
+        self._show(paths, 9, history)
 
     def publish(self, snapshot):
         self._snapshot = snapshot
@@ -199,12 +226,22 @@ class MeterIndicators:
         state = snapshot["State"]
         live = self._energy.period == 0
         available = live and state in ("online", "partial")
+        # Two columns of five must include the selector and partial history.
+        # Keep the status channel valid even when its text shares the Hz card.
+        combined = available and snapshot["Frequency"] is not None
         with self._service as paths:
             code = STATE_CODES.get(state, STATE_CODES["unavailable"])
-            self._show(paths, 0, code if live else None)
+            self._show(
+                paths, 0, code if live else None, 0 if combined else LOCAL_AND_REMOTE
+            )
             for index, field, _, label, *_ in MEASUREMENTS:
                 value = snapshot[field] if available else None
-                if field.endswith("Power"):
-                    value = -value if value is not None else None
+                if field == "Frequency" and combined:
+                    label = f"Meter {state}"
+                if field.endswith("Power") and value is not None:
+                    value = -value
+                    label = "Import" if value > 0 else "Export"
+                    if value == 0:
+                        label = "No net flow"
                 self._measurement(paths, index, label, value)
             self._publish_energy(paths)

@@ -158,11 +158,24 @@ Only **Today** shows instantaneous measurements. Switching back restores the lat
 
 **On both displays, positive power means import and negative power means export.** This applies to the total and each phase. Imported and exported energy are separate non-negative amounts in kWh. **Balance = import − export**. A balance of +3 kWh means net import of 3 kWh. A balance of −3 kWh means net export of 3 kWh.
 
-- Negative total power, individual phase power and net energy balance have a green label in the local GX GUI-v2 and a 🟢 marker on the VRM dashboard. The numbers keep their original units and signs. The marker depends on emoji support and may appear as an empty square in VRM Remote Console. A negative balance describes the selected period, even when the site is importing power right now.
+- Each live power row shows its own direction, **Import**, **Export** or **No net flow** at zero watts. A phase can export while the site imports overall.
+- A negative total, phase power or net energy balance has a green bullet and green text on the local GX display. VRM Switches shows a star (✳️), green on macOS. VRM Remote Console uses the same remote label and renders the star in its normal text color. A negative balance describes the selected period, even when the site is importing power right now.
+- In **Today**, **Grid frequency** shows the meter status beside the Hz reading. If frequency is unavailable, the **Meter** row shows the status on its own. This keeps the group within two columns of five on the landscape GX layout, including **Energy period** and **Energy history**.
 - Calendar periods use the GX time zone at driver startup. The driver uses GLib on Venus images without Python's `zoneinfo` and falls back to OS local time if neither can resolve the configured zone. Weeks begin on Monday. The driver subtracts the first paired counter reading at the start of a period from the latest reading. **All time** uses the meter's cumulative counters directly.
-- An opening reading within two minutes of local midnight counts as the day boundary. A later start or missing opening date marks the available interval **(partial)**. **Yesterday** needs both a reading from yesterday and a timely midnight reading today. **No data** means no usable readings for that period. The driver never estimates missing history from instantaneous power.
 - The driver saves the selected period and up to 370 daily opening readings in `/data/dbus-huaweisun2000-meter.json` outside the installation directory. It writes when a new day starts, the selection changes or a counter reset is confirmed. If storage fails, monitoring continues in memory. A change of source or time zone starts a new history.
 - Unavailable measurements disappear until valid data returns. Meter status stays visible in **Today** even during a loss of communication. These indicators do not add a grid tile or historical charts in VRM Advanced.
+
+**Energy history** appears once for the three energy totals when the selected period is incomplete or unavailable. Times use the GX clock, rounded down to the minute. The first reading within two minutes of midnight counts as the day boundary. A later start or a missing opening date shortens the period. The driver never fills gaps by estimating energy from instantaneous power.
+
+| Example on the panel | What the totals cover |
+| --- | --- |
+| **Since 29 Dec 08:57** · Partial | The first minute of recording, or a repeated clock hour where the end time would look earlier than the start |
+| **29 Dec 08:57–11:11** · Partial | The first available reading through the latest one on the same day |
+| **29 Dec 08:57–31 Dec** · Partial | The first available reading through the latest reading on 31 December |
+| **29 Dec 08:57–24:00** · Partial | Yesterday's readings from 08:57 to the midnight boundary |
+| **28 Dec** · No data | Yesterday's opening reading or the following midnight reading is missing. The energy rows stay hidden. |
+
+When there is no valid current sample, the panel uses the period name in place of a date. Complete periods and **All time** need no extra history row.
 
 | `--smart-meter` | What the driver publishes |
 | --- | --- |
@@ -344,8 +357,8 @@ The playground pins the simulator to Modbus unit `1` explicitly, while the real 
 The install integration test enables Smart Meter indicators in the test container.
 It checks that D-Bus reports 5800 W AC and 6200 W DC from the inverter alongside
 −1050 W in Huawei diagnostics and +1050 W on the meter display. It switches
-through all six periods over D-Bus, checks phase signs, import, export, balance,
-missing history and the assigned switch instance, and rejects an invalid index.
+through all six periods over D-Bus, checks power directions, import, export, balance,
+history labels and the assigned switch instance, and rejects an invalid index.
 Visual acceptance on a GX display and VRM requires a live installation.
 CI also runs a separate TCP compatibility test with the installed PyModbus library,
 outside the pytest process that uses unit-test stubs. It checks client creation,

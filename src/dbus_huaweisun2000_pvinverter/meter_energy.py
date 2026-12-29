@@ -4,7 +4,7 @@ import json
 import logging
 import math
 import os
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 from typing import NamedTuple
@@ -27,6 +27,15 @@ class Reading(NamedTuple):
         if self.imported is None or self.exported is None:
             return None
         return round(self.imported - self.exported, 2)
+
+
+class PeriodSummary(NamedTuple):
+    """Totals and the GX-local boundaries used to compute them."""
+
+    reading: Reading
+    first: datetime | None = None
+    last: datetime | None = None
+    missing_day: date | None = None
 
 
 class Point(NamedTuple):
@@ -156,19 +165,22 @@ class MeterEnergy:
             self._save()
 
     def reading(self):
+        return self.summary().reading
+
+    def summary(self):
         end = self._current
         if end is None:
-            return Reading()
+            return PeriodSummary(Reading())
         today = self._local(end).date()
         match PERIODS[self.period]:
             case "All time":
-                return Reading(end.imported / 100, end.exported / 100)
+                return PeriodSummary(Reading(end.imported / 100, end.exported / 100))
             case "Yesterday":
                 start = today - timedelta(days=1)
                 end = self._days[today]
                 # A delayed first sample would include some of today's energy.
                 if self._late(end) or start not in self._days:
-                    return Reading()
+                    return PeriodSummary(Reading(), missing_day=start)
             case "This week":
                 start = today - timedelta(days=today.weekday())
             case "This month":
@@ -180,8 +192,9 @@ class MeterEnergy:
 
         first_day = next(day for day in self._days if day >= start)
         first = self._days[first_day]
-        return Reading(
+        reading = Reading(
             (end.imported - first.imported) / 100,
             (end.exported - first.exported) / 100,
             first_day != start or self._late(first),
         )
+        return PeriodSummary(reading, self._local(first), self._local(end))

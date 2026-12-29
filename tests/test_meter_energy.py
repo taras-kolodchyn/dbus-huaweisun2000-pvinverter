@@ -94,6 +94,7 @@ def test_missed_midnight_does_not_credit_todays_import_to_yesterday():
     energy.observe(sample("2026-12-31", 12, 20))
     energy.observe(sample("2027-01-01T01:30", 18, 21))
     assert energy.select(1) and energy.reading() == Reading()
+    assert energy.summary().missing_day.isoformat() == "2026-12-31"
     energy.observe(sample("2027-01-01T02:30", 20, 23))
     for period in (0, 3, 4):
         assert energy.select(period) and energy.reading() == Reading(2, 2, True)
@@ -101,6 +102,22 @@ def test_missed_midnight_does_not_credit_todays_import_to_yesterday():
     energy.observe(sample("2027-01-04", 27, 30))
     assert energy.reading() == Reading(0, 0)
     assert energy.select(1) and energy.reading() == Reading()
+
+
+def test_partial_week_spanning_new_year_uses_actual_first_and_last_readings():
+    zone = ZoneInfo("Europe/Kyiv")
+    energy = MeterEnergy(zone=zone)
+    energy.observe(sample("2026-12-29T08:57", 100, 50, zone=zone))
+    energy.observe(sample("2027-01-01T00:01", 112, 53, zone=zone))
+    energy.observe(sample("2027-01-01T11:35", 115, 54, zone=zone))
+    assert energy.select(2)
+    week = energy.summary()
+    assert week.reading == Reading(15, 4, True)
+    assert week.first.isoformat() == "2026-12-29T08:57:00+02:00"
+    assert week.last.isoformat() == "2027-01-01T11:35:00+02:00"
+    assert energy.select(4) and energy.reading() == Reading(3, 1)
+    assert energy.select(5)
+    assert energy.summary().first is None and energy.summary().last is None
 
 
 @pytest.mark.parametrize("invalid", [None, False, "0", [0], 1.8, -1, 6, float("nan")])
