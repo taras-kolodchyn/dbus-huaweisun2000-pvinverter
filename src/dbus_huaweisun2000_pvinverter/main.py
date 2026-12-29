@@ -25,6 +25,7 @@ from dbus.mainloop.glib import DBusGMainLoop
 
 from .connector_modbus import ModbusDataCollector2000Delux
 from . import meter_indicators
+from .meter_energy import MeterEnergy, STATE_FILE
 from .metrics import SERVICE_METRICS
 from .settings import HuaweiSUN2000Settings
 from .smart_meter import FIELDS as METER_FIELDS, SmartMeterMonitor, empty_snapshot
@@ -231,7 +232,20 @@ class DbusSun2000Service:
                     bus=settings.dbus_conn,
                     register=False,
                 )
-                self._indicators = meter_indicators.MeterIndicators(service, instance)
+                zone = settings.get_meter_timezone()
+                identity = (
+                    settings.get("modbus_host")
+                    if _is_missing_static_metadata(serialnumber)
+                    else serialnumber
+                )
+                energy = MeterEnergy(
+                    STATE_FILE,
+                    source=f"{identity}/{settings.get('modbus_unit')}/{zone}",
+                    zone=zone,
+                )
+                self._indicators = meter_indicators.MeterIndicators(
+                    service, instance, energy
+                )
             except Exception:
                 LOG.exception("Smart Meter indicators unavailable, keeping diagnostics")
 

@@ -3,6 +3,7 @@ import logging
 import pathlib
 import sys
 import types
+from unittest.mock import Mock
 import pytest
 
 
@@ -130,6 +131,21 @@ def test_indicator_instance_is_allocated_separately_and_on_demand():
     assert settings.get_indicator_instance() == 100
     assert settings.get("indicator_instance") == "switch:100"
     assert settings.get_vrm_instance() == 1
+
+
+def test_periods_read_the_gx_time_zone_without_changing_settings(caplog):
+    settings = HuaweiSUN2000Settings()
+    settings.dbus_conn = Mock()
+    item = settings.dbus_conn.get_object.return_value
+    item.GetValue.return_value = "Europe/Kyiv"
+    assert settings.get_meter_timezone().key == "Europe/Kyiv"
+    settings.dbus_conn.get_object.assert_called_once_with(
+        "com.victronenergy.settings", "/Settings/System/TimeZone", introspect=False
+    )
+    item.GetValue.return_value = "Unknown/Location"
+    assert settings.get_meter_timezone() is None
+    assert "Using OS local time" in caplog.text
+    item.SetValue.assert_not_called()
 
 
 @pytest.mark.parametrize(

@@ -145,7 +145,14 @@ Monitoring is **off by default**. Enable it only if the SUN2000 exposes a meter 
 sh /data/dbus-huaweisun2000-pvinverter/configure.sh --smart-meter indicators
 ```
 
-Open **Switches → Huawei Smart Meter** on the GX screen or Remote Console. In VRM, open the live dashboard's **Switches** pane. The group shows meter status, total and per-phase power (W), imported and exported energy (kWh) and frequency (Hz). Unavailable measurements disappear until valid data returns. The status stays visible while the driver is running. These indicators provide live readings only. They do not add a grid tile or historical charts in VRM Advanced.
+Open **Switches → Huawei Smart Meter → Energy period** on the GX display or Remote Console, or on the VRM live dashboard's **Switches** pane. Choose **Today** (initial default), **Yesterday**, **This week**, **This month**, **This year** or **All time**. Both displays share one selection. Changing it updates import, export and balance immediately from the existing meter sample. Power (W), frequency (Hz) and meter status stay live.
+
+**On both displays, positive power means import and negative power means export.** This applies to the total and each phase. Imported and exported energy are separate non-negative amounts in kWh. **Balance = import − export**. A balance of +3 kWh means net import of 3 kWh. A balance of −3 kWh means net export of 3 kWh.
+
+- Calendar periods use the GX time zone at driver startup, falling back to OS local time. Weeks begin on Monday. The driver subtracts the first paired counter reading at the start of a period from the latest reading. **All time** uses the meter's cumulative counters directly.
+- An opening reading within two minutes of local midnight counts as the day boundary. A later start or missing opening date marks the available interval **(partial)**. **Yesterday** needs both a reading from yesterday and a timely midnight reading today. **No data** means no usable readings for that period. The driver never estimates missing history from instantaneous power.
+- The driver saves the selected period and up to 370 daily opening readings in `/data/dbus-huaweisun2000-meter.json` outside the installation directory. It writes when a new day starts, the selection changes or a counter reset is confirmed. If storage fails, monitoring continues in memory. A change of source or time zone starts a new history.
+- Unavailable measurements disappear until valid data returns. Meter status stays visible while the driver runs. These indicators do not add a grid tile or historical charts in VRM Advanced.
 
 | `--smart-meter` | What the driver publishes |
 | --- | --- |
@@ -155,11 +162,11 @@ Open **Switches → Huawei Smart Meter** on the GX screen or Remote Console. In 
 
 The mode persists at `/Settings/HuaweiSUN2000/SmartMeter`. Changing it restarts the driver. Returning to mode `1` removes the indicators and keeps diagnostics available.
 
-The driver implements Victron's [Generic Input API](https://github.com/victronenergy/venus/wiki/dbus#generic-input-api) directly. In indicator mode it registers `com.victronenergy.switch.huawei_smart_meter` with eight read-only inputs and no switchable outputs. LocalSettings assigns it a separate `switch` device instance. No Node-RED flow or GUI patch is required. The driver creates no `grid` or `acload` service, changes no ESS settings and sends no Modbus writes. PV power, yield and inverter status keep their original sources.
+In indicator mode the driver registers `com.victronenergy.switch.huawei_smart_meter` with read-only [Generic Inputs](https://github.com/victronenergy/venus/wiki/dbus#generic-input-api) and one [dropdown](https://www.victronenergy.com/media/pg/Cerbo_GX/en/the-user-interface.html). The only writable path on this service is `/SwitchableOutput/output_1/Dimming`, the zero-based period index (0–5) in the order above. It changes only the display period. LocalSettings assigns a separate `switch` device instance. No Node-RED flow or GUI patch is required. The driver creates no `grid` or `acload` service, changes no ESS settings and sends no Modbus writes. PV power, yield and inverter status keep their original sources.
 
 For diagnostics, open `com.victronenergy.pvinverter.sun2000` in `dbus-spy` and inspect `/Diagnostics/SmartMeter`. If meter values are available there but the group is missing, check the selected mode with `configure.sh --show` and look for the `switch` service and its `/GenericInput/0` status channel.
 
-The table lists paths relative to `/Diagnostics/SmartMeter/`. Active power follows [Huawei's meter convention](https://www.photovoltaikforum.com/core/file-download/318530/#page=77) at the meter location. **Positive means export and negative means import.** Meter values are independent of the PV power correction factor and inverter phase override.
+The table lists paths relative to `/Diagnostics/SmartMeter/`. These diagnostic paths retain [Huawei's original convention](https://www.photovoltaikforum.com/core/file-download/318530/#page=77) for existing consumers. **In diagnostics only, positive power means export and negative means import.** The diagnostic counters stay cumulative for every period. Meter values are independent of the PV power correction factor and inverter phase override.
 
 | Path | Meaning |
 | --- | --- |
@@ -324,9 +331,10 @@ The playground pins the simulator to Modbus unit `1` explicitly, while the real 
 
 The install integration test enables Smart Meter indicators in the test container.
 It checks that D-Bus reports 5800 W AC and 6200 W DC from the inverter alongside
-−1050 W from the simulated meter, including phase power and energy counters.
-It checks all eight input values, their visibility flags and the assigned switch
-instance on D-Bus. Visual acceptance on a GX display and VRM requires a live installation.
+−1050 W in Huawei diagnostics and +1050 W on the meter display. It switches
+through all six periods over D-Bus, checks phase signs, import, export, balance,
+missing history and the assigned switch instance, and rejects an invalid index.
+Visual acceptance on a GX display and VRM requires a live installation.
 CI also runs a separate TCP compatibility test with the installed PyModbus library,
 outside the pytest process that uses unit-test stubs. It checks client creation,
 register reads, scaling, range reads, and Modbus exception handling against a

@@ -21,6 +21,8 @@ PATHS = (
     *EXPECTED_VALUES,
 )
 INDICATOR_SERVICE = "com.victronenergy.switch.huawei_smart_meter"
+SELECTOR = "/SwitchableOutput/output_1/"
+PERIODS = ["Today", "Yesterday", "This week", "This month", "This year", "All time"]
 
 
 def validate_snapshot(snapshot):
@@ -41,29 +43,67 @@ def validate_snapshot(snapshot):
             )
 
 
-def validate_indicators(values):
+def validate_indicators(values, period=0):
     if any(
-        p.startswith(("/Ac/", "/Dc/", "/SwitchableOutput/", "/Role")) for p in values
+        p.startswith(("/Ac/", "/Dc/", "/Role"))
+        or (p.startswith("/SwitchableOutput/") and not p.startswith(SELECTOR))
+        for p in values
     ):
         raise ValueError("Unexpected power or output path on indicator service")
     expected = {
         "/CustomName": "Huawei Smart Meter",
         "/Connected": 1,
         "/ProductId": 0xC069,
+        SELECTOR + "Settings/Group": "Huawei Smart Meter",
+        SELECTOR + "Settings/Type": 6,
+        SELECTOR + "Settings/ValidTypes": 64,
+        SELECTOR + "Settings/Labels": PERIODS,
+        SELECTOR + "Settings/ShowUIControl": 6,
+        SELECTOR + "Dimming": period,
     }
-    for index, value in enumerate((1, -1050, -800, -500, 250, 678.9, 123.45, 50.01)):
+    imported, exported, balance = (678.9, 123.45, 555.45) if period == 5 else (0, 0, 0)
+    for index, value in enumerate(
+        (1, 1050, 800, 500, -250, imported, exported, 50.01, balance)
+    ):
         path = f"/GenericInput/{index}/"
         expected[path + "Value"] = value
         expected[path + "Status"] = 0
         expected[path + "Settings/Group"] = "Huawei Smart Meter"
         expected[path + "Settings/ShowUIInput"] = 6
         expected[path + "Settings/Type"] = int(index != 0)
+        if 1 <= index <= 4:
+            expected[path + "Settings/PrimaryLabel"] = "+Imp / -Exp"
     for path, value in expected.items():
         if values.get(path) != value:
             raise ValueError(f"Unexpected indicator {path}: {values.get(path)}")
     labels = values.get("/GenericInput/0/Settings/Labels")
     if not isinstance(labels, list) or len(labels) < 2 or labels[1] != "Online":
         raise ValueError(f"Invalid meter status labels: {labels}")
+
+
+def check_periods(bus, display):
+    """Exercise the virtual dropdown only on the disposable simulator."""
+    write = bus.get_object(
+        INDICATOR_SERVICE, SELECTOR + "Dimming", introspect=False
+    ).get_dbus_method("SetValue", "com.victronenergy.BusItem")
+    items = display.get_dbus_method("GetItems", "com.victronenergy.BusItem")
+    if write(6, timeout=3) == 0:
+        raise ValueError("Dropdown accepted an out-of-range period")
+    for period in (5, 1, 2, 3, 4, 0):
+        if write(period, timeout=3) != 0:
+            raise ValueError(f"Dropdown rejected {PERIODS[period]}")
+        values = {p: item["Value"] for p, item in items(timeout=3).items()}
+        if period == 1:
+            if values["/GenericInput/9/Settings/ShowUIInput"] != 6 or any(
+                values[f"/GenericInput/{i}/Settings/ShowUIInput"] for i in (5, 6, 8)
+            ):
+                raise ValueError("Missing yesterday was not reported")
+        else:
+            validate_indicators(values, period)
+        for index in (5, 6, 8):
+            label = values[f"/GenericInput/{index}/Settings/PrimaryLabel"]
+            if not label.startswith(PERIODS[period]):
+                raise ValueError(f"Stale period label {label}")
 
 
 def main():
@@ -104,9 +144,10 @@ def main():
             last_error = str(error)
             time.sleep(0.5)
         else:
+            check_periods(bus, display)
             print(f"Verified simulator telemetry: {snapshot}", flush=True)
             print(
-                f"Verified eight Huawei Smart Meter indicators on {assignment}",
+                f"Verified six Huawei Smart Meter periods and balance on {assignment}",
                 flush=True,
             )
             return

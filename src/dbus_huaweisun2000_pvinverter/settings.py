@@ -199,6 +199,22 @@ class HuaweiSUN2000Settings(object):
     def get_vrm_instance(self):
         return int(self.settings["vrm_instance"].split(":")[1])
 
+    def get_meter_timezone(self):
+        # Read the GX setting without creating or changing a global setting.
+        try:
+            from zoneinfo import ZoneInfo
+
+            item = self.dbus_conn.get_object(
+                "com.victronenergy.settings",
+                "/Settings/System/TimeZone",
+                introspect=False,
+            )
+            name = item.GetValue(dbus_interface="com.victronenergy.BusItem", timeout=2)
+            return ZoneInfo(str(name))
+        except Exception as exc:
+            logging.warning("Using OS local time for Smart Meter periods: %s", exc)
+            return None
+
     def get_indicator_instance(self):
         # LocalSettings assigns the next free switch instance if 100 is taken.
         self.settings.addSettings(

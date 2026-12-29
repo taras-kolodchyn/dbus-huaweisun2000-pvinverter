@@ -281,10 +281,14 @@ def test_meter_disabled_needs_no_extra_connection_or_paths():
     assert not any("SmartMeter" in path for path in svc._dbusservice.paths)
 
 
-def test_indicator_service_reuses_samples_and_has_only_read_only_inputs():
+def test_indicator_service_reuses_samples_and_only_period_is_writable(
+    tmp_path, monkeypatch
+):
+    monkeypatch.setattr(m, "STATE_FILE", tmp_path / "meter.json")
     settings = FakeSettingsForService()
     settings.set("smart_meter", 2)
     settings.get_indicator_instance = Mock(return_value=107)
+    settings.get_meter_timezone = Mock(return_value=None)
     settings.dbus_conn = object()
     services = {}
 
@@ -317,11 +321,26 @@ def test_indicator_service_reuses_samples_and_has_only_read_only_inputs():
     assert services[pv_name].paths["/DeviceInstance"] == 123
     assert ui.paths["/ProductId"] == 0xC069
     assert ui.paths["/CustomName"] == "Huawei Smart Meter"
+    selector = "/SwitchableOutput/output_1/"
     for path, meta in ui.meta.items():
-        assert not path.startswith(
-            ("/Ac", "/Dc", "/SwitchableOutput", "/Role", "/Settings")
-        )
+        assert not path.startswith(("/Ac", "/Dc", "/Role", "/Settings"))
+        if path == selector + "Dimming":
+            assert meta["writeable"] and callable(meta["onchangecallback"])
+            continue
         assert not meta["writeable"] and meta["onchangecallback"] is None
+    assert ui.paths[selector + "Settings/Type"] == 6
+    assert ui.paths[selector + "Settings/ValidTypes"] == 64
+    assert ui.paths[selector + "Settings/Group"] == ui.paths["/CustomName"]
+    assert ui.paths[selector + "Settings/ShowUIControl"] == 6
+    assert ui.paths[selector + "Dimming"] == 0
+    assert ui.paths[selector + "Settings/Labels"] == [
+        "Today",
+        "Yesterday",
+        "This week",
+        "This month",
+        "This year",
+        "All time",
+    ]
     assert not any(key.startswith("/GenericInput") for key in services[pv_name].paths)
     state = "/GenericInput/0/"
     total = "/GenericInput/1/"
@@ -334,17 +353,33 @@ def test_indicator_service_reuses_samples_and_has_only_read_only_inputs():
     svc._update()
     read.assert_called_once_with(37100, quantity=39, retries=1, retry_delay=0)
     assert labels[ui.paths[state + "Value"]] == "Online"
-    assert ui.paths[total + "Value"] == -350
+    assert ui.paths[total + "Value"] == 350
+    assert services[pv_name].paths["/Diagnostics/SmartMeter/Power"] == -350
     assert services[pv_name].paths["/Ac/Power"] == 42
+    dim = selector + "Dimming"
+    change = ui.meta[dim]["onchangecallback"]
+    assert change(dim, 1)
+    assert ui.paths["/GenericInput/5/Value"] is None
+    assert ui.paths["/GenericInput/9/Value"] == 0
+    assert ui.paths["/GenericInput/9/Settings/ShowUIInput"] == 6
+    assert not change(dim, 6)
+    assert change(dim, 5)
+    assert ui.paths["/GenericInput/5/Settings/PrimaryLabel"] == "All time"
+    assert ui.paths["/GenericInput/9/Settings/ShowUIInput"] == 0
+    assert ui.paths[total + "Value"] == 350
+    assert read.call_count == 1
     clock.return_value = 5
     svc._update()
     assert labels[ui.paths[state + "Value"]] == "Read error"
     assert ui.paths[total + "Value"] is None
     assert ui.paths[total + "Status"] == 1
+    assert change(dim, 0)
+    assert ui.paths["/GenericInput/8/Value"] is None
+    assert ui.paths["/GenericInput/9/Settings/ShowUIInput"] == 0
     assert services[pv_name].paths["/Connected"] == 1
     clock.return_value = 65
     svc._update()
-    assert ui.paths[total + "Value"] == -350
+    assert ui.paths[total + "Value"] == 350
     assert ui.paths[total + "Status"] == 0
     connector.getData = Mock(return_value=None)
     svc._update()

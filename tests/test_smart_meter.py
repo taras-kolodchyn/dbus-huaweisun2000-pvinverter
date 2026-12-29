@@ -1,12 +1,14 @@
 """Synthetic meter data in wire order, independent of the driver's register table."""
 
 import struct
+from datetime import UTC, datetime
 from unittest.mock import MagicMock, Mock
 
 import pytest
 
 from dbus_huaweisun2000_pvinverter.smart_meter import SmartMeterMonitor, decode_meter
 from dbus_huaweisun2000_pvinverter.meter_indicators import MeterIndicators
+from dbus_huaweisun2000_pvinverter.meter_energy import MeterEnergy
 
 
 def meter_block(address=None, raw=None):
@@ -124,18 +126,19 @@ def test_indicator_channels_preserve_units_signs_and_valid_zero():
     )
     service.__enter__.return_value = paths
     ui = MeterIndicators(service, 109)
-    ui.publish(decode_meter(meter_block()))
+    ui.publish({**decode_meter(meter_block()), "LastUpdateTimestamp": 1777777777})
     assert paths["/GenericInput/0/Settings/Type"] == 0
     assert paths["/GenericInput/0/Settings/ValidTypes"] == 1
     for index, (value, unit, decimals) in enumerate(
         [
-            (-201, "W", 0),
-            (-480, "W", 0),
-            (-1, "W", 0),
-            (280, "W", 0),
-            (76543.21, "kWh", 2),
-            (12345.67, "kWh", 2),
+            (201, "W", 0),
+            (480, "W", 0),
+            (1, "W", 0),
+            (-280, "W", 0),
+            (0, "kWh", 2),
+            (0, "kWh", 2),
             (50.02, "Hz", 2),
+            (0, "kWh", 2),
         ],
         start=1,
     ):
@@ -148,6 +151,8 @@ def test_indicator_channels_preserve_units_signs_and_valid_zero():
         assert paths[root + "Settings/Type"] == 1
         assert paths[root + "Settings/ValidTypes"] == 2
         assert paths[root + "Settings/ShowUIInput"] == 6
+        if unit == "W":
+            assert paths[root + "Settings/PrimaryLabel"] == "+Imp / -Exp"
     ui.publish(decode_meter(meter_block(37113, bytes(4))))
     assert paths["/GenericInput/1/Value"] == 0
     assert paths["/GenericInput/1/Settings/ShowUIInput"] == 6
@@ -159,7 +164,7 @@ def test_indicator_visibility_follows_available_measurements():
     service.__enter__.return_value = paths
     ui = MeterIndicators(service, 101)
     ui.publish(decode_meter(meter_block(37125, bytes(2))))
-    assert paths["/GenericInput/2/Value"] == -480
+    assert paths["/GenericInput/2/Value"] == 480
     assert paths["/GenericInput/3/Settings/ShowUIInput"] == 0
     assert paths["/GenericInput/4/Value"] is None
     ui.publish(decode_meter(meter_block(37113, bytes.fromhex("7fffffff"))))
@@ -167,12 +172,42 @@ def test_indicator_visibility_follows_available_measurements():
     assert paths["/GenericInput/1/Status"] == 1
     assert paths["/GenericInput/1/Settings/ShowUIInput"] == 0
     assert paths["/GenericInput/3/Settings/ShowUIInput"] == 6
-    assert paths["/GenericInput/4/Value"] == 280
+    assert paths["/GenericInput/4/Value"] == -280
     ui.publish(decode_meter(meter_block(37138, b"\0\2")))
-    for index in range(1, 8):
+    for index in range(1, 10):
         root = f"/GenericInput/{index}/"
         assert paths[root + "Value"] is None
         assert paths[root + "Settings/ShowUIInput"] == 0
+
+
+def test_victron_signs_on_display_keep_raw_sample_and_independent_energy_totals():
+    service = MagicMock()
+    paths = {}
+    service.__enter__.return_value = paths
+    ui = MeterIndicators(service, 101, MeterEnergy(zone=UTC))
+    now = datetime(2026, 2, 7, 12, tzinfo=UTC).timestamp()
+    first = {**decode_meter(meter_block()), "LastUpdateTimestamp": now}
+    ui.publish(first)
+    second = {
+        **first,
+        "LastUpdateTimestamp": now + 3600,
+        "Power": 1400,
+        "Energy/Import": 76543.44,
+        "Energy/Export": 12346.90,
+    }
+    ui.publish(second)
+    assert second["Power"] == 1400
+    assert paths["/GenericInput/1/Value"] == -1400
+    assert paths["/GenericInput/5/Value"] == 0.23
+    assert paths["/GenericInput/6/Value"] == 1.23
+    assert paths["/GenericInput/8/Value"] == -1
+    assert paths["/GenericInput/8/Settings/PrimaryLabel"] == "Today (partial)"
+    assert ui._change_period("/SwitchableOutput/output_1/Dimming", 5)
+    assert paths["/GenericInput/1/Value"] == -1400
+    assert paths["/GenericInput/5/Value"] == 76543.44
+    assert paths["/GenericInput/6/Value"] == 12346.90
+    assert paths["/GenericInput/8/Value"] == 64196.54
+    assert paths["/GenericInput/8/Settings/PrimaryLabel"] == "All time"
 
 
 @pytest.mark.parametrize(

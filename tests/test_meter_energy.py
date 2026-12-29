@@ -1,0 +1,160 @@
+import json
+from datetime import UTC, datetime, timedelta
+from unittest.mock import Mock
+from zoneinfo import ZoneInfo
+
+import pytest
+
+from dbus_huaweisun2000_pvinverter.meter_energy import MeterEnergy, Reading
+
+
+def sample(when, imported, exported, *, zone=UTC, state="online"):
+    return {
+        "State": state,
+        "LastUpdateTimestamp": datetime.fromisoformat(when)
+        .replace(tzinfo=zone)
+        .timestamp(),
+        "Energy/Import": imported,
+        "Energy/Export": exported,
+    }
+
+
+def test_switching_periods_uses_same_counters_and_victron_balance_sign():
+    energy = MeterEnergy(zone=UTC)
+    assert energy.period == 0
+    assert energy.reading() == Reading()
+    for data in (
+        ("2026-01-01", 100, 200),
+        ("2026-12-01", 120, 300),
+        ("2026-12-28", 130, 380),  # Monday
+        ("2026-12-29", 170, 388),
+        ("2026-12-30T00:00:05", 200, 390),
+        ("2026-12-30T08:17:00", 201.11, 390.01),
+    ):
+        energy.observe(sample(*data))
+    assert energy.reading().balance == 1.10
+    for period, (imports, exports, balance) in enumerate(
+        [
+            (1.11, 0.01, 1.10),
+            (30, 2, 28),
+            (71.11, 10.01, 61.10),
+            (81.11, 90.01, -8.90),
+            (101.11, 190.01, -88.90),
+            (201.11, 390.01, -188.90),
+        ]
+    ):
+        assert energy.select(period)
+        assert energy.reading() == Reading(imports, exports)
+        assert energy.reading().balance == balance
+
+
+def test_persist_partial_first_day_and_selection_without_writing_each_poll(tmp_path):
+    path = tmp_path / "history.json"
+    energy = MeterEnergy(path, zone=UTC, source="A")
+    energy.observe(sample("2026-12-29T08:17", 100.46, 200.55))
+    assert energy.reading() == Reading(0, 0, True)
+    assert energy.select(1)
+    assert energy.reading().balance is None
+    restored = MeterEnergy(path, zone=UTC, source="A")
+    assert restored.period == 1 and restored.reading().balance is None
+    assert restored.select(0)
+    restored._save = Mock()
+    restored.observe(sample("2026-12-29T08:22", 100.78, 200.55))
+    assert restored.reading() == Reading(0.32, 0, True)
+    assert restored.reading().balance == 0.32
+    assert restored.select(0)
+    restored._save.assert_not_called()
+    for period in (2, 3, 4):
+        assert restored.select(period)
+        assert restored.reading() == Reading(0.32, 0, True)
+    restored.observe(sample("2026-12-30", 103.46, 200.55))
+    assert restored.select(1)
+    assert restored.reading() == Reading(3, 0, True)
+    other = MeterEnergy(path, zone=UTC, source="B")
+    other.observe(sample("2026-12-30", 50000, 60000))
+    assert other.period == 0
+    assert other.select(1) and other.reading() == Reading()
+
+
+@pytest.mark.parametrize("day,hours", [("2026-03-29", 23), ("2026-10-25", 25)])
+def test_dst_tracks_local_midnight_not_24_hours(day, hours):
+    zone = ZoneInfo("Europe/Kyiv")
+    energy = MeterEnergy(zone=zone)
+    initial = sample(day, 1, 2, zone=zone)
+    energy.observe(initial)
+    initial["LastUpdateTimestamp"] += hours * 3600
+    initial["Energy/Export"] = 5
+    energy.observe(initial)
+    assert energy.reading() == Reading(0, 0)
+    assert energy.select(1) and energy.reading() == Reading(0, 3)
+
+
+def test_missed_midnight_does_not_credit_todays_import_to_yesterday():
+    energy = MeterEnergy(zone=UTC)
+    energy.observe(sample("2026-12-31", 12, 20))
+    energy.observe(sample("2027-01-01T01:30", 18, 21))
+    assert energy.select(1) and energy.reading() == Reading()
+    energy.observe(sample("2027-01-01T02:30", 20, 23))
+    for period in (0, 3, 4):
+        assert energy.select(period) and energy.reading() == Reading(2, 2, True)
+    assert energy.select(2) and energy.reading() == Reading(8, 3, True)
+    energy.observe(sample("2027-01-04", 27, 30))
+    assert energy.reading() == Reading(0, 0)
+    assert energy.select(1) and energy.reading() == Reading()
+
+
+@pytest.mark.parametrize("invalid", [None, False, "0", [0], 1.8, -1, 6, float("nan")])
+def test_invalid_dropdown_is_rejected_without_modifying_selection(invalid):
+    energy = MeterEnergy()
+    assert energy.select(3.0)
+    assert not energy.select(invalid)
+    assert energy.period == 3
+
+
+def test_disconnect_invalid_counter_and_clock_rollback_do_not_erase_history():
+    energy = MeterEnergy(zone=UTC)
+    energy.observe(sample("2026-12-29", 120, 0))
+    for bad in (
+        {"State": "read-error"},
+        sample("2026-12-29T10:00", None, 2, state="partial"),
+        sample("2026-12-29T11:00", 135, -1),
+        sample("1970-01-01", 1, 0),
+    ):
+        energy.observe(bad)
+        assert energy.reading().balance is None
+    energy.observe(sample("2026-12-29T14:00", 140, 10, state="partial"))
+    assert energy.reading() == Reading(20, 10)
+    energy.observe(sample("2026-12-29T14:01", 0, 0))
+    assert energy.reading().balance is None
+    energy.observe(sample("2026-12-29T14:02", 142, 11))
+    assert energy.reading() == Reading(22, 11)
+    energy.observe(sample("2026-12-29T15:00", 5, 11))
+    assert energy.reading().balance is None
+    energy.observe(sample("2026-12-29T15:00:05", 5, 11))
+    assert energy.reading() == Reading(0, 0, True)
+    energy.observe(sample("2026-12-29T16:00", 5, 13))
+    assert energy.reading() == Reading(0, 2, True)
+    assert energy.select(5) and energy.reading() == Reading(5, 13)
+
+
+def test_truncated_history_and_failed_save_keep_monitoring(tmp_path, caplog):
+    path = tmp_path / "data.json"
+    path.write_text('{"version":')
+    energy = MeterEnergy(path, zone=UTC)
+    assert "Ignoring unreadable" in caplog.text
+    energy.observe(sample("2026-12-29", 100, 20))
+    assert json.loads(path.read_text())["period"] == 0
+    energy = MeterEnergy(tmp_path / "missing" / "file", zone=UTC)
+    energy.observe(sample("2026-12-29", 100, 20))
+    assert "only in memory" in caplog.text
+    energy.observe(sample("2026-12-29T15:00", 105, 26))
+    assert energy.reading().balance == -1
+
+
+def test_history_is_bounded_and_keeps_january_first_in_leap_year():
+    energy = MeterEnergy(zone=UTC)
+    start = datetime(2023, 12, 1)
+    for i in range(397):
+        energy.observe(sample((start + timedelta(days=i)).isoformat(), i, 0))
+    assert len(energy._days) == 370
+    assert energy.select(4) and energy.reading() == Reading(365, 0)

@@ -1,12 +1,15 @@
-"""Read-only Huawei Smart Meter inputs for the GX and VRM Switches panes."""
+"""Huawei Smart Meter indicators and a display-only period selector."""
 
 from . import __version__
+from .meter_energy import MeterEnergy, PERIODS
 
 SERVICE_NAME = "com.victronenergy.switch.huawei_smart_meter"
 GROUP = "Huawei Smart Meter"
 # Victron virtual switch product and ShowUIInput flags for local and remote UIs.
 PRODUCT_ID = 0xC069
 LOCAL_AND_REMOTE = 0x02 | 0x04
+SELECTOR = "/SwitchableOutput/output_1/"
+DROPDOWN = 6
 
 # Keep channel numbers and discrete state codes stable across restarts.
 STATES = {
@@ -22,22 +25,23 @@ STATES = {
 }
 STATE_CODES = {key: index for index, key in enumerate(STATES)}
 
-# Channel 0 is the discrete meter state. The rest use Huawei's signed values.
+# The meter diagnostics keep Huawei's native signs. Match Victron on the displays.
 # Index, snapshot field, display name, primary label, unit, decimal places.
 MEASUREMENTS = (
-    (1, "Power", "Total power", "+Exp / -Imp", "W", 0),
-    (2, "L1/Power", "L1 power", "+Exp / -Imp", "W", 0),
-    (3, "L2/Power", "L2 power", "+Exp / -Imp", "W", 0),
-    (4, "L3/Power", "L3 power", "+Exp / -Imp", "W", 0),
-    (5, "Energy/Import", "Imported energy", "Total", "kWh", 2),
-    (6, "Energy/Export", "Exported energy", "Total", "kWh", 2),
+    (1, "Power", "Total power", "+Imp / -Exp", "W", 0),
+    (2, "L1/Power", "L1 power", "+Imp / -Exp", "W", 0),
+    (3, "L2/Power", "L2 power", "+Imp / -Exp", "W", 0),
+    (4, "L3/Power", "L3 power", "+Imp / -Exp", "W", 0),
     (7, "Frequency", "Grid frequency", "AC", "Hz", 2),
 )
+ENERGY = {5: "Imported energy", 6: "Exported energy", 8: "Balance (+Imp / -Exp)"}
 
 
 class MeterIndicators:
-    def __init__(self, service, instance):
+    def __init__(self, service, instance, energy=None):
         self._service = service
+        self._energy = energy if energy is not None else MeterEnergy()
+        self._snapshot = None
         # The virtual display stays available to report loss of the meter.
         for path, value in {
             "/Mgmt/ProcessName": __file__,
@@ -55,19 +59,61 @@ class MeterIndicators:
         }.items():
             service.add_path(path, value, writeable=False)
 
-        self._add_input(0, "Meter", "Status", STATE_CODES["waiting"])
-        service.add_path(
-            "/GenericInput/0/Settings/Labels", list(STATES.values()), writeable=False
+        self._add_selector()
+        self._add_input(
+            0, "Meter", "Status", STATE_CODES["waiting"], labels=list(STATES.values())
         )
         for index, _, name, label, unit, decimals in MEASUREMENTS:
-            self._add_input(index, name, label, None)
-            path = f"/GenericInput/{index}/Settings/"
-            service.add_path(path + "Unit", unit, writeable=False)
-            service.add_path(path + "Decimals", decimals, writeable=False)
+            self._add_input(index, name, label, unit=unit, decimals=decimals)
+        for index, name in ENERGY.items():
+            self._add_input(
+                index, name, PERIODS[self._energy.period], unit="kWh", decimals=2
+            )
+        self._add_input(9, "Energy history", "Period", labels=["No data"])
         service.register()
 
-    def _add_input(self, index, name, label, value):
-        kind = 0 if index == 0 else 1  # Discrete or numeric without a range
+    def _add_selector(self):
+        for suffix, value in {
+            "Name": "Energy period",
+            "Status": 0,
+            "State": 0,
+            "Settings/Group": GROUP,
+            "Settings/CustomName": "Energy period",
+            "Settings/Type": DROPDOWN,
+            "Settings/ValidTypes": 1 << DROPDOWN,
+            "Settings/Adjustable": 0,
+            "Settings/ShowUIControl": LOCAL_AND_REMOTE,
+            "Settings/Labels": list(PERIODS),
+        }.items():
+            self._service.add_path(SELECTOR + suffix, value, writeable=False)
+        # Victron dropdowns use Dimming for the selected zero-based label index.
+        self._service.add_path(
+            SELECTOR + "Dimming",
+            self._energy.period,
+            writeable=True,
+            onchangecallback=self._change_period,
+        )
+
+    def _change_period(self, path, value):
+        if not self._energy.select(value):
+            return False
+        if self._snapshot is not None:
+            with self._service as paths:
+                self._publish_energy(paths)
+        return True
+
+    def _add_input(
+        self, index, name, label, value=None, *, unit=None, decimals=0, labels=None
+    ):
+        kind = int(labels is None)  # Discrete or numeric without a range
+        root = f"/GenericInput/{index}/"
+        if labels is not None:
+            self._service.add_path(root + "Settings/Labels", labels, writeable=False)
+        else:
+            self._service.add_path(root + "Settings/Unit", unit, writeable=False)
+            self._service.add_path(
+                root + "Settings/Decimals", decimals, writeable=False
+            )
         for suffix, initial in {
             "Name": name,
             "Settings/CustomName": name,
@@ -79,22 +125,44 @@ class MeterIndicators:
             "Value": value,
             "Status": int(value is None),
         }.items():
-            self._service.add_path(
-                f"/GenericInput/{index}/{suffix}", initial, writeable=False
-            )
+            self._service.add_path(root + suffix, initial, writeable=False)
+
+    @staticmethod
+    def _show(paths, index, value):
+        root = f"/GenericInput/{index}/"
+        paths[root + "Value"] = value
+        paths[root + "Status"] = int(value is None)
+        paths[root + "Settings/ShowUIInput"] = (
+            LOCAL_AND_REMOTE if value is not None else 0
+        )
+
+    def _publish_energy(self, paths):
+        reading = self._energy.reading()
+        label = PERIODS[self._energy.period]
+        if reading.partial:
+            label += " (partial)"
+        for index, value in (
+            (5, reading.imported),
+            (6, reading.exported),
+            (8, reading.balance),
+        ):
+            paths[f"/GenericInput/{index}/Settings/PrimaryLabel"] = label
+            self._show(paths, index, value)
+        online = self._snapshot["State"] in ("online", "partial")
+        paths["/GenericInput/9/Settings/PrimaryLabel"] = label
+        self._show(paths, 9, 0 if online and reading.balance is None else None)
 
     def publish(self, snapshot):
+        self._snapshot = snapshot
+        self._energy.observe(snapshot)
         state = snapshot["State"]
         with self._service as paths:
             paths["/GenericInput/0/Value"] = STATE_CODES.get(
                 state, STATE_CODES["unavailable"]
             )
             for index, field, *_ in MEASUREMENTS:
-                root = f"/GenericInput/{index}/"
                 value = snapshot[field] if state in ("online", "partial") else None
-                # Hide invalid channels, including unused phases. Zero is valid.
-                paths[root + "Value"] = value
-                paths[root + "Status"] = int(value is None)
-                paths[root + "Settings/ShowUIInput"] = (
-                    LOCAL_AND_REMOTE if value is not None else 0
-                )
+                if value is not None and field.endswith("Power"):
+                    value = -value
+                self._show(paths, index, value)
+            self._publish_energy(paths)
