@@ -301,6 +301,43 @@ python3 tools/simulate_power_limit.py trace.csv --max-watts 30000 --step-watts 3
 
 The model rounds down to the configured step (default 1 W), applies reductions immediately and holds increases for 30 seconds by default. It returns to the simulated fallback after 60 seconds of silence at most, always respecting the external ceiling. In this example, the first request produces 5,400 W and the final fallback at second 110 is capped at 9,000 W. The CSV output includes each input event, intervening changes and expiry. `changed=1` marks a change in the proposed setpoint.
 
+### Compare three-phase limits for Venus OS 3.90
+
+The [Victron 3.90 beta notes](https://community.victronenergy.com/t/venus-os-v3-90-beta19-available-for-public-testing/63281) describe limiting PV based on the least loaded phase. This offline example assumes a full battery, no other sources and a symmetric three-phase inverter. It generates one total request in watts for the [PV inverter D-Bus interface](https://github.com/victronenergy/venus/wiki/dbus#pv-inverters). The phase loads are synthetic inputs. The production driver and Smart Meter never participate.
+
+```bash
+python3 -I -S tools/simulate_venus_ess.py --regulation total
+python3 -I -S tools/simulate_venus_ess.py --regulation per-phase --gradient 0.5
+python3 -I -S tools/simulate_venus_ess.py --loads 3000 4000 5000 --gradient 5
+python3 -I -S tools/simulate_venus_ess.py --scenario disconnect --ceiling-watts 11000
+```
+
+With 12 kW of available PV and the default 30 kW rating, the two example requests give these steady flows. Positive grid power means import.
+
+| Regulation | Total request | L1 grid | L2 grid | L3 grid |
+| --- | ---: | ---: | ---: | ---: |
+| Total, sum of loads | 12 kW | −1 kW | 0 kW | +1 kW |
+| Per phase, three times the smallest load | 9 kW | 0 kW | +1 kW | +2 kW |
+
+Each CSV row samples the model **before** any proposed command that second. `request_watts` is the incoming ESS value, `target_watts` includes the independent ceiling and hold, and `command_watts` is blank unless the simulator proposes a change or renewal. `readback_watts` is the last observed limit. `model_limit_watts` and `model_power_watts` show the simulated inverter even during a link outage.
+
+- `silence` (default) repeats the same ESS value every 5 seconds through second 20. Each repetition renews the 60-second ESS deadline. Device renewals stop at second 70 so the assumed 10-second device timer expires by second 80. If readback still shows the old limit at the deadline, the planner proposes the capped fallback.
+- `disconnect` removes feedback during seconds 21–35. The planner discards the old request and ignores the one at second 25. It waits for a fresh request at second 40. `late-disconnect` drops the link one second before the ESS deadline.
+- `refusal` leaves the device limit unchanged. A mismatched readback on the next tick blocks further commands for that run.
+
+The model assumes immediate command application, a readback one second later and a linear ramp in percent of rated power per second. The timer, ramp and response to link loss are hypotheses. These scenarios do not verify Huawei register behavior, grid protection, off-grid operation or actual Venus OS 3.90 firmware.
+
+#### Optional private D-Bus check
+
+With the project's Venus Docker image already cached, run the integration check on a fresh private bus. It exercises repeated `SetValue` calls, invalid input, readback, expiry and link loss. The simulated item handles each call because the normal change callback skips identical values.
+
+```bash
+docker run --rm --pull=never --network none --read-only --tmpfs /tmp --tmpfs /run \
+  -v "$PWD:/workspace:ro" -w /workspace --entrypoint python3 \
+  victronenergy/venus-docker:latest@sha256:41432b730af7e3cb1268713e1f17bf12561d1b662f1b82520b52a9daafdd2882 \
+  -B tests/integration/check_venus_ess.py
+```
+
 ### Project layout
 
 - `src/dbus_huaweisun2000_pvinverter/` - packaged Python source

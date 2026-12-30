@@ -526,6 +526,7 @@ def test_basic_required_paths_and_defaults():
     svc, _ = build_service()
     p = svc._dbusservice.paths
     assert p["/Role"] == "pvinverter"
+    assert "/Ac/PowerLimit" not in p  # Only the isolated simulator handles limits.
     assert p["/StatusCode"] is None
     assert p["/Connected"] == 1
     assert p["/ProductId"] == 0
