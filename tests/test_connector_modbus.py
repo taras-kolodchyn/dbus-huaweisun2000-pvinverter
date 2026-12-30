@@ -114,6 +114,19 @@ def build_values():
     }
 
 
+def test_missing_rating_keeps_legacy_display_default_but_disables_shadow_estimates():
+    values = build_values()
+    values[registers.InverterEquipmentRegister.MaximumActivePower] = None
+    collector = cm.ModbusDataCollector2000Delux(
+        inverter_factory=lambda **_: FakeSun2000(values=values),
+    )
+    assert collector.getData()["/Ac/MaxPower"] == 20000
+    assert getattr(collector, "power_sample_valid", None) is False
+    values[registers.InverterEquipmentRegister.MaximumActivePower] = 20000
+    assert collector.getData()["/Ac/MaxPower"] == 20000
+    assert collector.power_sample_valid is True
+
+
 def _build_main_range_payload(values):
     return _build_range_payload(
         cm._MAIN_DATA_RANGE["start"],

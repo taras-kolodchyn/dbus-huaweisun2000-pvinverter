@@ -1,9 +1,13 @@
 """Exercise real BusItem calls on a new private bus in the Venus Docker image."""
 
+import csv
+import io
 from pathlib import Path
 import subprocess
 import sys
 import threading
+import time
+from types import SimpleNamespace
 
 import dbus
 from dbus.mainloop.glib import DBusGMainLoop
@@ -77,6 +81,83 @@ def check(address):
         server.close()
 
 
+def check_shadow(address):
+    """Run the real driver service against a read-only in-memory meter."""
+    from dbus_huaweisun2000_pvinverter.main import DbusSun2000Service, _build_dbus_paths
+    from capture_shadow import samples
+    from replay_shadow import replay
+
+    server = dbus.bus.BusConnection(address)
+    client = dbus.bus.BusConnection(address)
+    name = "com.victronenergy.pvinverter.shadowtest"
+    payload = bytearray(78)
+    payload[1] = payload[51] = payload[77] = 1
+    payload[64:68] = (1000).to_bytes(4, "big")
+    payload[72:76] = (-1000).to_bytes(4, "big", signed=True)
+    reads = []
+
+    def read(start, quantity, **kwargs):
+        reads.append((start, quantity))
+        return bytes(payload)
+
+    settings = dict(
+        shadow_mode=1, smart_meter=1, position=2, update_time_ms=1000, custom_name="PV"
+    )
+    pv = {
+        "/Ac/Power": 12000.0,
+        "/Ac/NumberOfPhases": 3,
+        "/Ac/MaxPower": 30000.0,
+        "/Diagnostics/DeviceStatus": 512,
+    }
+    connector = SimpleNamespace(
+        invSun2000=SimpleNamespace(read_range=read), getData=lambda: pv
+    )
+    driver = DbusSun2000Service(
+        name,
+        SimpleNamespace(get=settings.get, get_vrm_instance=lambda: 1),
+        _build_dbus_paths(),
+        connector,
+        service_factory=lambda name, **kw: VeDbusService(name, bus=server, **kw),
+        timeout_add=lambda *_: None,
+    )
+    driver._update()
+    loop = GLib.MainLoop()
+    worker = threading.Thread(target=loop.run, daemon=True)
+    worker.start()
+    try:
+
+        def item(path):
+            return dbus.Interface(client.get_object(name, path), BUS_ITEM)
+
+        paths = item("/").GetValue()
+        assert "Ac/PowerLimit" not in paths and LIMIT not in paths
+        assert item("/Ac/Power").GetValue() == 12000
+        assert item("/Diagnostics/Shadow/Total/Limit").GetValue() == 12000
+        limit = item("/Diagnostics/Shadow/PerPhase/Limit")
+        assert limit.GetValue() == 9000
+        assert limit.SetValue(7000) != 0
+        assert limit.GetValue() == 9000
+        diagnostics = item("/Diagnostics/Shadow")
+        rows = io.StringIO()
+        csv.writer(rows).writerows(samples(diagnostics.GetValue, 1))
+        rows.seek(0)
+        (replayed,) = replay(rows)
+        assert replayed["State"] == "active"
+        assert replayed["PerPhase/Limit"] == limit.GetValue()
+        assert replayed["PerPhase/RampSlowSeconds"] == 20
+        assert replayed["DeviceStatus"] == 512
+        assert 0 <= time.time() - replayed["LastUpdateTimestamp"] <= 12
+        connector.getData = lambda: None
+        driver._update()
+        assert unwrap_dbus_value(limit.GetValue()) is None
+        assert reads == [(37100, 39)]
+    finally:
+        loop.quit()
+        worker.join(timeout=2)
+        client.close()
+        server.close()
+
+
 def main():
     DBusGMainLoop(set_as_default=True)
     with subprocess.Popen(
@@ -89,6 +170,7 @@ def main():
             if not address.startswith("unix:"):
                 raise RuntimeError("Expected a private Unix D-Bus address")
             check(address)
+            check_shadow(address)
         finally:
             daemon.terminate()
 

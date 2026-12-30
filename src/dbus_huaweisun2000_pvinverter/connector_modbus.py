@@ -757,6 +757,7 @@ class ModbusDataCollector2000Delux:
         )
 
     def getData(self):
+        self.power_sample_valid = False
         # The connect() method internally checks whether there's already a connection
         if not self.invSun2000.connect():
             LOG.error("Connection error Modbus TCP")
@@ -765,9 +766,15 @@ class ModbusDataCollector2000Delux:
         data = {}
         batch_values = self._collect_batch_values()
 
+        measured_power = True
         for path, spec in DIRECT_REGISTER_METRICS.items():
             raw = self._read_register_value(path, spec["register"], batch_values)
-            data[path] = safe_float(raw, spec["initial"])
+            value = safe_float(raw, None)
+            if path in ("/Ac/Power", "/Ac/MaxPower") and value is None:
+                # Preserve the existing UI fallback, but never model it as measured.
+                measured_power = False
+            data[path] = spec["initial"] if value is None else value
+        self.power_sample_valid = measured_power
 
         self._populate_energy_metrics(data, batch_values)
         self._populate_ac_summary_metrics(data, batch_values)

@@ -24,7 +24,7 @@ from gi.repository import GLib
 from dbus.mainloop.glib import DBusGMainLoop
 
 from .connector_modbus import ModbusDataCollector2000Delux
-from . import meter_indicators
+from . import meter_indicators, power_shadow
 from .meter_energy import MeterEnergy, STATE_FILE
 from .metrics import SERVICE_METRICS
 from .settings import HuaweiSUN2000Settings
@@ -188,6 +188,7 @@ class DbusSun2000Service:
         self._dbusservice.add_path("/Diagnostics/DeviceStatus", None)
         self._smart_meter = None
         self._indicators = None
+        self._shadow = None
         meter_mode = settings.get("smart_meter")
         if meter_mode in (1, config.SMART_METER_INDICATORS):
             self._smart_meter = SmartMeterMonitor(data_connector.invSun2000.read_range)
@@ -197,6 +198,13 @@ class DbusSun2000Service:
                     value,
                     writeable=False,
                     gettextcallback=_format_smart_meter,
+                )
+        if settings.get("shadow_mode") == 1:
+            self._shadow = power_shadow.PowerShadow()
+            state = "waiting" if self._smart_meter is not None else "meter-disabled"
+            for name, value in power_shadow.empty(state).items():
+                self._dbusservice.add_path(
+                    power_shadow.ROOT + name, value, writeable=False
                 )
         self._dbusservice.add_path("/Role", "pvinverter")
         self._dbusservice.add_path(
@@ -323,10 +331,11 @@ class DbusSun2000Service:
     def _update(self):
         start = time.monotonic()
         next_delay_ms = self._update_interval_ms
+        meter_data = None
         with self._dbusservice as s:
 
             try:
-                meter_data: Optional[Dict[str, object]] = self._data_connector.getData()
+                meter_data = self._data_connector.getData()
 
                 if meter_data is None:
                     raise RuntimeError("Modbus returned no data")
@@ -411,8 +420,35 @@ class DbusSun2000Service:
         # meter can use the same socket during the normal polling interval.
         self._schedule_next_update(next_delay_ms)
         if self._smart_meter is not None:
-            self._update_smart_meter()
+            snapshot = self._update_smart_meter()
+            if self._shadow is not None:
+                self._update_shadow(meter_data, snapshot, start)
         return False
+
+    def _update_shadow(self, pv, snapshot, start):
+        try:
+            # Bound skew from the beginning of the PV read, including retries.
+            now = time.time()
+            pv_time = now - (time.monotonic() - start)
+            if self._failure_count:
+                result = self._shadow.reset("inverter-offline")
+            elif not getattr(self._data_connector, "power_sample_valid", True):
+                result = self._shadow.reset("invalid-power")
+            else:
+                result = self._shadow.update(pv, pv_time, snapshot, now)
+            if result is not None:
+                self._publish_shadow(result)
+        except Exception:
+            LOG.exception("Could not update shadow estimates")
+            try:
+                self._publish_shadow(self._shadow.reset("error"))
+            except Exception:
+                LOG.exception("Could not clear shadow diagnostics")
+
+    def _publish_shadow(self, result):
+        with self._dbusservice as s:
+            for name, value in result.items():
+                s[power_shadow.ROOT + name] = value
 
     def _update_smart_meter(self):
         snapshot = self._smart_meter.poll(inverter_connected=self._failure_count == 0)
@@ -425,6 +461,7 @@ class DbusSun2000Service:
                     self._indicators.publish(snapshot)
                 except Exception:
                     LOG.exception("Could not update Smart Meter indicators")
+        return snapshot
 
     def _handlechangedvalue(self, path, value):
         if path == "/Position":

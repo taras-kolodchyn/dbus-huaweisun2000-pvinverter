@@ -33,6 +33,7 @@ The driver reads inverter data over Modbus TCP, publishes it on D-Bus as a `pvin
 - Auto reconnect, range batching, and adaptive polling
 - Live inverter status from Huawei register `32089`
 - Optional [Huawei Smart Meter indicators](#huawei-smart-meter-monitoring) on the GX and VRM Switches panes
+- Optional [Shadow Mode](#shadow-mode) to compare two power limits using existing PV and meter readings
 - Containerized smoke and integration tests
 
 ---
@@ -191,7 +192,7 @@ For diagnostics, open `com.victronenergy.pvinverter.sun2000` in `dbus-spy` and i
 
 Signed channels 1–4 and 8 have remote display copies 11–14 and 18 for the different label formats. Each interface shows one copy. VRM discards channel metadata when a value becomes null. Hidden inputs used by VRM therefore have `Settings/ShowUIInput = 0`, `Status = 1` and a numeric placeholder of zero. Ignore these hidden values. Use the diagnostic paths below for automated monitoring.
 
-The table lists paths relative to `/Diagnostics/SmartMeter/`. These diagnostic paths retain [Huawei's original convention](https://www.photovoltaikforum.com/core/file-download/318530/#page=77) for existing consumers. **In diagnostics only, positive power means export and negative means import.** The diagnostic counters stay cumulative for every period. Meter values are independent of the PV power correction factor and inverter phase override.
+The table lists paths relative to `/Diagnostics/SmartMeter/`. These paths retain [Huawei's original convention](https://www.photovoltaikforum.com/core/file-download/318530/#page=77) for existing consumers. **Under `/Diagnostics/SmartMeter/`, positive power means export and negative means import.** The diagnostic counters stay cumulative for every period. Meter values are independent of the PV power correction factor and inverter phase override.
 
 | Path | Meaning |
 | --- | --- |
@@ -205,6 +206,57 @@ The table lists paths relative to `/Diagnostics/SmartMeter/`. These diagnostic p
 After a successful PV poll, the driver reads all 39 registers from `37100` through `37138` in one FC03 request on the existing connection. It polls at most once every five seconds during normal operation. Slower inverter polling also slows meter updates. A timeout on the shared connection can delay the next PV poll.
 
 `State` starts at `waiting`. Check for `online` or `partial` before using measurements. A partial sample leaves invalid fields empty. The driver clears measurements and the timestamp on `offline`, `identifying`, `mismatch`, `unavailable` or `read-error`, then waits 60 seconds to retry. Firmware that rejects the full block reports `read-error`. Loss of the inverter connection clears all meter values and sets `inverter-offline` until the next successful PV poll.
+
+---
+
+## Shadow Mode
+
+Shadow Mode compares two ways to avoid exporting power at the Huawei Smart Meter. It uses the driver's existing three-phase inverter and meter readings. It adds no Modbus requests, sends no inverter commands, leaves ESS settings unchanged and never exposes `/Ac/PowerLimit`. Results are read-only local D-Bus diagnostics. The GX and VRM panels stay unchanged.
+
+The mode is **off by default**. With Smart Meter mode `1` or `indicators` already enabled, use the following command on a GX running this version of the driver.
+
+```bash
+sh /data/dbus-huaweisun2000-pvinverter/configure.sh --shadow-mode 1
+```
+
+Use `--shadow-mode 0` to disable it. Changing `/Settings/HuaweiSUN2000/ShadowMode` restarts the driver. If Smart Meter monitoring is off, Shadow Mode reports `meter-disabled` and leaves the meter off.
+
+Inspect `/Diagnostics/Shadow/` on `com.victronenergy.pvinverter.sun2000` in `dbus-spy`. **Positive grid power means import and negative means export** here and in the replay CSV. All powers are in watts.
+
+| Path | Meaning |
+| --- | --- |
+| `State`, `LastUpdateTimestamp` | Use estimates only while `active` and within 12 seconds of the sample's Unix timestamp |
+| `Generation`, `MaxPower`, `DeviceStatus` | AC output, inverter maximum from register 30075 and Huawei status for this sample |
+| `GridPower`, `L1/GridPower`, `L2/GridPower`, `L3/GridPower` | Total and individual grid flows at the meter |
+| `LimitingPhase` | Phase with the lowest signed grid power, numbered 1–3 |
+| `Total/RequiredReduction`, `PerPhase/RequiredReduction` | Site-wide reduction needed to remove export. It can exceed the available Huawei generation. |
+| `Target`, `Limit`, `Reason` under each strategy | Instantaneous target, simulated limit after the hold and decision reason |
+| `Reduction` under each strategy | Current generation above the simulated limit, floored at zero |
+| `RampSlowSeconds`, `RampFastSeconds` under each strategy | Ideal time to reduce output at 0.5%/s and 5%/s of `MaxPower`. These times exclude communication and response delays. |
+
+**Total** adds the signed grid total to measured generation. **PerPhase** adds three times the lowest signed phase flow to generation. Both calculate a single inverter target rounded down to whole watts between zero and `MaxPower`. Each simulation tightens its limit immediately and requires 30 seconds of sustained headroom before increasing it.
+
+The estimate assumes symmetric changes on all three phases, with loads, batteries and other producers holding steady. It describes conditions at the Huawei meter. Its location can differ from the ESS grid measurement point. The model neither reads ESS requests nor provides island protection.
+
+Each pair requires an online three-phase meter, positive three-phase PV output, a valid inverter maximum and status 512 or 513. The meter reading must complete within three seconds of the start of the PV poll. The total must agree with the phase sum to within the greater of 5 W or 1% of the sum of absolute phase powers. Between meter polls the last pair keeps its original timestamp. Invalid or expired readings clear estimates and reset both holds on the next update.
+
+### Capture and replay samples
+
+While Shadow Mode is active, the optional GX utility reads the entire diagnostics group in a single D-Bus call per poll. It prints only new pairs to standard output and stops on an inactive or stale reading. The driver keeps no Shadow Mode history on disk.
+
+```bash
+python3 /data/dbus-huaweisun2000-pvinverter/tools/capture_shadow.py --samples 12
+```
+
+Save the output outside the repository. To replay a file offline from the repository root, run `python3 -I -S tools/replay_shadow.py /path/to/samples.csv`. Omit the path to read standard input. Timestamps must be positive and strictly increasing in seconds. Replay starts with fresh holds, so it cannot reconstruct decisions from before the capture began.
+
+```csv
+timestamp,pv_w,max_w,device_status,grid_w,l1_w,l2_w,l3_w
+100,12000,30000,512,0,-1000,0,1000
+105,,,,-700,200,-800,-100
+```
+
+In the first example, **Total** allows 12 kW and **PerPhase** allows 9 kW. The 3 kW reduction would take 20 s or 2 s at the two modeled rates. In the second row only meter readings are available. Leave all three inverter fields blank for `meter-only` replay. The model reports required reductions of 700 W and 2,400 W, clears the holds and leaves inverter limits and times empty.
 
 ---
 
@@ -358,6 +410,8 @@ Check `issues` and `profiles` before using the results. Incomplete or inconsiste
 #### Optional private D-Bus check
 
 With the project's Venus Docker image already cached, run the integration check on a fresh private bus. It exercises repeated `SetValue` calls, invalid input, readback, expiry and link loss. The simulated item handles each call because the normal change callback skips identical values.
+
+The check also runs the driver with synthetic PV and meter inputs, verifies that Shadow Mode rejects writes, captures a paired reading and replays it offline.
 
 ```bash
 docker run --rm --pull=never --network none --read-only --tmpfs /tmp --tmpfs /run \

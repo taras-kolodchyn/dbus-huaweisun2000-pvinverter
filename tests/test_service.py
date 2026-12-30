@@ -8,6 +8,8 @@ import types
 import logging
 from unittest.mock import Mock
 
+import pytest
+
 # ---- Stubs so the module imports without system deps (dbus/GLib/vedbus/etc) ----
 # dbus + mainloop
 _db = types.SimpleNamespace()
@@ -279,14 +281,138 @@ def test_meter_disabled_needs_no_extra_connection_or_paths():
     svc._update()
     assert connector.calls == 1
     assert not any("SmartMeter" in path for path in svc._dbusservice.paths)
+    assert not any(p.startswith("/Diagnostics/Shadow/") for p in svc._dbusservice.paths)
 
 
+def test_shadow_only_consumes_existing_reads_and_never_advertises_control():
+    root = "/Diagnostics/Shadow/"
+    settings = FakeSettingsForService()
+    settings.set("smart_meter", 1)
+    settings.set("shadow_mode", 1)
+    payload = bytearray(78)
+    payload[1] = payload[51] = payload[77] = 1
+    # Balanced net flow, Huawei L1 export and L3 import.
+    payload[64:68] = (1000).to_bytes(4, "big")
+    payload[72:76] = (-1000).to_bytes(4, "big", signed=True)
+    read = Mock(side_effect=[payload, TimeoutError(), payload])
+    pv = {
+        "/Ac/Power": 12000,
+        "/Ac/MaxPower": 30000,
+        "/Ac/NumberOfPhases": 3,
+        "/Diagnostics/DeviceStatus": 512,
+    }
+    connector = SequencedConnector([pv, dict(pv, **{"/Ac/Power": 9000}), pv, pv])
+    connector.invSun2000 = types.SimpleNamespace(read_range=read)
+    svc = m.DbusSun2000Service(
+        "test.service",
+        settings,
+        m._build_dbus_paths(),
+        connector,
+        service_factory=FakeService,
+        timeout_add=SpyTimeout().add,
+    )
+    paths = svc._dbusservice.paths
+    assert paths.get(root + "State") == "waiting"
+    clock = Mock(return_value=0)
+    svc._smart_meter._clock = clock
+    svc._update()
+    assert paths[root + "State"] == "active"
+    assert paths[root + "Total/Limit"] == 12000
+    assert paths[root + "PerPhase/Limit"] == 9000
+    assert paths[root + "PerPhase/Reduction"] == 3000
+    assert paths[root + "PerPhase/RampSlowSeconds"] == 20
+    assert paths[root + "PerPhase/RampFastSeconds"] == 2
+    assert paths[root + "LimitingPhase"] == 1
+    assert paths[root + "L1/GridPower"] == -1000
+    assert paths["/Diagnostics/SmartMeter/L1/Power"] == 1000
+    assert paths["/Role"] == "pvinverter"
+    assert "/Ac/PowerLimit" not in paths
+    for path, meta in svc._dbusservice.meta.items():
+        if path.startswith(root):
+            assert meta["writeable"] is False
+            assert meta["onchangecallback"] is None
+    svc._update()
+    assert paths["/Ac/Power"] == 9000
+    assert paths[root + "Generation"] == 12000
+    assert paths[root + "PerPhase/Limit"] == 9000
+    read.assert_called_once_with(37100, quantity=39, retries=1, retry_delay=0)
+    clock.return_value = 5
+    svc._update()
+    assert paths[root + "State"] == "read-error"
+    assert paths[root + "PerPhase/Limit"] is None
+    assert paths["/Connected"] == 1
+    clock.return_value = 65
+    svc._update()
+    assert paths[root + "PerPhase/Limit"] == 9000
+    connector.getData = Mock(return_value=None)
+    svc._update()
+    assert paths[root + "State"] == "inverter-offline"
+    assert paths[root + "PerPhase/Limit"] is None
+    assert read.call_count == 3
+
+
+def test_shadow_never_activates_disabled_meter():
+    settings = FakeSettingsForService()
+    settings.set("shadow_mode", 1)
+    svc = m.DbusSun2000Service(
+        "test.service",
+        settings,
+        m._build_dbus_paths(),
+        FakeConnectorForService(),
+        service_factory=FakeService,
+        timeout_add=SpyTimeout().add,
+    )
+    svc._update()
+    assert svc._dbusservice.paths.get("/Diagnostics/Shadow/State") == "meter-disabled"
+    assert "/Ac/PowerLimit" not in svc._dbusservice.paths
+
+
+def test_shadow_failure_leaves_pv_and_meter_polling_intact():
+    class FaultyPaths(dict):
+        def __setitem__(self, key, value):
+            if key == "/Diagnostics/Shadow/Total/Limit" and value is not None:
+                raise ValueError("test publication error")
+            super().__setitem__(key, value)
+
+    settings = FakeSettingsForService()
+    settings.set("smart_meter", 1)
+    settings.set("shadow_mode", 1)
+    connector = FakeConnectorForService()
+    connector.invSun2000 = types.SimpleNamespace(read_range=Mock())
+    svc = m.DbusSun2000Service(
+        "test.service",
+        settings,
+        m._build_dbus_paths(),
+        connector,
+        service_factory=FakeService,
+        timeout_add=SpyTimeout().add,
+    )
+    paths = svc._dbusservice.paths = FaultyPaths(svc._dbusservice.paths)
+    svc._smart_meter.poll = Mock(return_value={"State": "online", "Power": 700})
+    svc._shadow.update = Mock(return_value={"State": "active", "Total/Limit": 100})
+    svc._update()
+    assert paths["/Diagnostics/Shadow/State"] == "error"
+    assert paths["/Diagnostics/Shadow/Total/Limit"] is None
+    svc._shadow.update.side_effect = ValueError("test calculation error")
+    svc._update()
+    assert paths["/Diagnostics/Shadow/State"] == "error"
+    connector.power_sample_valid = False
+    svc._update()
+    assert paths["/Diagnostics/Shadow/State"] == "invalid-power"
+    assert paths["/Connected"] == 1
+    assert paths["/Ac/Power"] == 100
+    assert paths["/Diagnostics/SmartMeter/Power"] == 700
+    assert connector.calls == 3
+
+
+@pytest.mark.parametrize("shadow_mode", [0, 1])
 def test_indicator_service_reuses_samples_and_only_period_is_writable(
-    tmp_path, monkeypatch
+    tmp_path, monkeypatch, shadow_mode
 ):
     monkeypatch.setattr(m, "STATE_FILE", tmp_path / "meter.json")
     settings = FakeSettingsForService()
     settings.set("smart_meter", 2)
+    settings.set("shadow_mode", shadow_mode)
     settings.get_indicator_instance = Mock(return_value=107)
     settings.get_meter_timezone = Mock(return_value=None)
     settings.dbus_conn = object()
@@ -300,8 +426,20 @@ def test_indicator_service_reuses_samples_and_only_period_is_writable(
     payload = bytearray(78)
     payload[1] = payload[51] = payload[77] = 1
     payload[26:30] = (-350).to_bytes(4, "big", signed=True)
-    read = Mock(side_effect=[payload, TimeoutError(), payload])
-    connector = FakeConnectorWithStatus()
+    payload[64:68] = (-350).to_bytes(4, "big", signed=True)
+    newer = payload.copy()
+    newer[26:30] = newer[64:68] = (10).to_bytes(4, "big")
+    read = Mock(side_effect=[payload, newer, TimeoutError(), payload])
+    connector = SequencedConnector(
+        [
+            {
+                "/Ac/Power": 42,
+                "/Ac/MaxPower": 30000,
+                "/Ac/NumberOfPhases": 3,
+                "/Diagnostics/DeviceStatus": 513,
+            }
+        ]
+    )
     connector.invSun2000 = types.SimpleNamespace(read_range=read)
     pv_name = "com.victronenergy.pvinverter.sun2000"
     ui_name = "com.victronenergy.switch.huawei_smart_meter"
@@ -359,6 +497,17 @@ def test_indicator_service_reuses_samples_and_only_period_is_writable(
     dim = selector + "Dimming"
     change = ui.meta[dim]["onchangecallback"]
     assert change(dim, 1)
+    clock.return_value = 5
+    svc._update()
+    assert ui.paths[total + "Value"] is None
+    pv_paths = services[pv_name].paths
+    if shadow_mode:
+        assert pv_paths["/Diagnostics/Shadow/State"] == "active"
+        assert pv_paths["/Diagnostics/Shadow/GridPower"] == -10
+        assert pv_paths["/Diagnostics/Shadow/Total/Limit"] == 32
+        assert pv_paths["/Diagnostics/Shadow/PerPhase/Limit"] == 12
+    else:
+        assert not any(p.startswith("/Diagnostics/Shadow/") for p in pv_paths)
     assert ui.paths["/GenericInput/5/Status"] == 1
     assert ui.paths["/GenericInput/9/Value"] == 0
     assert ui.paths["/GenericInput/9/Settings/ShowUIInput"] == 6
@@ -370,9 +519,9 @@ def test_indicator_service_reuses_samples_and_only_period_is_writable(
     assert ui.paths["/GenericInput/9/Settings/ShowUIInput"] == 0
     assert ui.paths[total + "Value"] is None
     assert change(dim, 0)
-    assert ui.paths[total + "Value"] == 350
-    assert read.call_count == 1
-    clock.return_value = 5
+    assert ui.paths[total + "Value"] == -10
+    assert read.call_count == 2
+    clock.return_value = 10
     svc._update()
     assert labels[ui.paths[state + "Value"]] == "Read error"
     assert ui.paths[total + "Value"] is None
@@ -381,7 +530,7 @@ def test_indicator_service_reuses_samples_and_only_period_is_writable(
     assert ui.paths["/GenericInput/8/Value"] is None
     assert ui.paths["/GenericInput/9/Settings/ShowUIInput"] == 0
     assert services[pv_name].paths["/Connected"] == 1
-    clock.return_value = 65
+    clock.return_value = 70
     svc._update()
     assert ui.paths[total + "Value"] == 350
     assert ui.paths[total + "Status"] == 0
@@ -389,7 +538,7 @@ def test_indicator_service_reuses_samples_and_only_period_is_writable(
     svc._update()
     assert labels[ui.paths[state + "Value"]] == "Inverter offline"
     assert ui.paths[total + "Value"] is None
-    assert read.call_count == 3
+    assert read.call_count == 4
 
 
 def test_indicator_registration_failure_keeps_pv_and_meter_diagnostics(caplog):

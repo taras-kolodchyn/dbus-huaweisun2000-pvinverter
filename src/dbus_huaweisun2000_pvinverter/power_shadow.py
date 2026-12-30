@@ -1,0 +1,151 @@
+"""Compare two zero-export estimates from existing PV and meter samples only."""
+
+from .power_limiter import PowerLimiter
+
+ROOT = "/Diagnostics/Shadow/"
+MAX_SKEW = 3
+MAX_AGE = 12
+MODES = ("Total", "PerPhase")
+FIELDS = (
+    "LastUpdateTimestamp",
+    "Generation",
+    "MaxPower",
+    "DeviceStatus",
+    "GridPower",
+    "L1/GridPower",
+    "L2/GridPower",
+    "L3/GridPower",
+    "LimitingPhase",
+)
+ESTIMATES = (
+    "RequiredReduction",
+    "Target",
+    "Limit",
+    "Reduction",
+    "RampSlowSeconds",
+    "RampFastSeconds",
+    "Reason",
+)
+
+
+def empty(state):
+    fields = dict.fromkeys(FIELDS)
+    fields["State"] = state
+    for mode in MODES:
+        fields.update(dict.fromkeys(f"{mode}/{name}" for name in ESTIMATES))
+    return fields
+
+
+def _power(value):
+    # Signed 32-bit Huawei power readings exclude the two sentinel values.
+    return type(value) in (float, int) and -(2**31) < value < 2**31 - 1
+
+
+def _fresh(stamp, now):
+    return type(stamp) in (int, float) and stamp > 0 and 0 <= now - stamp <= MAX_AGE
+
+
+def meter_only(meter):
+    """Estimate site export pressure without assuming any available PV."""
+    if meter.get("State") != "online":
+        return empty(meter.get("State") or "meter-unavailable")
+    if type(meter.get("Type")) is not int or meter["Type"] != 1:
+        return empty("unsupported-topology")
+    total = meter.get("Power")
+    phases = [meter.get(f"L{i}/Power") for i in (1, 2, 3)]
+    if not all(_power(w) for w in [total, *phases]):
+        return empty("invalid-meter")
+    if abs(total - sum(phases)) > max(5, 0.01 * sum(map(abs, phases))):
+        return empty("meter-mismatch")
+
+    # Huawei reports export as positive. Expose the Victron sign here.
+    worst = max(phases)
+    result = empty("meter-only")
+    result.update(
+        LastUpdateTimestamp=meter["LastUpdateTimestamp"],
+        GridPower=-total,
+        LimitingPhase=phases.index(worst) + 1,
+    )
+    for i, power in enumerate(phases, 1):
+        result[f"L{i}/GridPower"] = -power
+    result["Total/RequiredReduction"] = max(0, total)
+    result["PerPhase/RequiredReduction"] = max(0, 3 * worst)
+    return result
+
+
+class PowerShadow:
+    """Keep separate rise holds for total and symmetric three-phase estimates."""
+
+    def __init__(self):
+        self._last = None
+        self._maximum = None
+        self._limiters = {}
+
+    def reset(self, state):
+        self._last = self._maximum = None
+        self._limiters.clear()
+        return empty(state)
+
+    def update(self, pv, pv_time, meter, now):
+        """Return a complete diagnostic snapshot, or None between valid pairs."""
+        if meter is not None and meter.get("State") != "online":
+            return self.reset(meter.get("State") or "meter-unavailable")
+        if not pv:
+            return self.reset("inverter-offline")
+        generation = pv.get("/Ac/Power")
+        maximum = pv.get("/Ac/MaxPower")
+        if pv.get("/Ac/NumberOfPhases") != 3:
+            return self.reset("unsupported-topology")
+        if not (
+            _power(generation)
+            and _power(maximum)
+            and 0 <= generation <= maximum
+            and maximum >= 1
+            and int(maximum) == maximum
+        ):
+            return self.reset("invalid-power")
+        if generation == 0:
+            return self.reset("idle")
+        status = pv.get("/Diagnostics/DeviceStatus")
+        if status not in (512, 513):
+            return self.reset("inverter-unavailable")
+        if not _fresh(pv_time, now):
+            return self.reset("stale")
+        if meter is None:
+            if self._last is not None and not _fresh(self._last, now):
+                return self.reset("stale")
+            return None
+
+        stamp = meter.get("LastUpdateTimestamp")
+        if not _fresh(stamp, now) or abs(stamp - pv_time) > MAX_SKEW:
+            return self.reset("stale")
+        if self._last is not None and stamp <= self._last:
+            return self.reset("stale")
+        result = meter_only(meter)
+        if result["State"] != "meter-only":
+            return self.reset(result["State"])
+
+        maximum = int(maximum)
+        if self._maximum != maximum or not _fresh(self._last, stamp):
+            self._limiters = {mode: PowerLimiter(maximum) for mode in MODES}
+        self._last, self._maximum = stamp, maximum
+        result.update(
+            State="active",
+            Generation=generation,
+            MaxPower=maximum,
+            DeviceStatus=int(status),
+        )
+        # Keep other sources and loads fixed. A 3 W change in symmetric PV
+        # changes each phase's flow by 1 W.
+        worst = result[f"L{result['LimitingPhase']}/GridPower"]
+        for mode, flow in (("Total", result["GridPower"]), ("PerPhase", 3 * worst)):
+            target = int(max(0, min(maximum, generation + flow)))
+            decision = self._limiters[mode].update(stamp, target)
+            reduction = max(0, generation - decision.limit_watts)
+            result[f"{mode}/Target"] = target
+            result[f"{mode}/Limit"] = decision.limit_watts
+            result[f"{mode}/Reduction"] = reduction
+            result[f"{mode}/RampSlowSeconds"] = round(reduction / (maximum * 0.005), 2)
+            result[f"{mode}/RampFastSeconds"] = round(reduction / (maximum * 0.05), 2)
+            result[f"{mode}/Reason"] = decision.reason
+        return result

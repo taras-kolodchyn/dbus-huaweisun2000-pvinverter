@@ -168,6 +168,13 @@ class HuaweiSUN2000Settings(object):
                 config.SMART_METER_INDICATORS,
                 0,
             ],
+            "shadow_mode": [
+                "/Settings/HuaweiSUN2000/ShadowMode",
+                config.DEFAULT_SHADOW_MODE,
+                0,
+                1,
+                0,
+            ],
             # "HuaweiSUN2000" is our unique id for the moment. This needs some more
             # thought if more than one inverter shall be supported.
             # Unfortunately we can't use the serial number, because we need the config
