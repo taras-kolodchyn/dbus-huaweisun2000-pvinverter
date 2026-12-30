@@ -1,7 +1,7 @@
 """Huawei Smart Meter indicators and a display-only period selector."""
 
 from . import __version__
-from .meter_energy import MeterEnergy, PERIODS
+from .meter_energy import MeterEnergy, PERIODS, valid_period
 
 SERVICE_NAME = "com.victronenergy.switch.huawei_smart_meter"
 GROUP = "Huawei Smart Meter"
@@ -115,6 +115,53 @@ def _input_value(index, value):
     return value
 
 
+def _remote_rows(items):
+    """Dynamic fields for the ten VRM rows, including hidden placeholders."""
+    fields = ("Value", "Status", "Settings/PrimaryLabel", "Settings/ShowUIInput")
+    rows = {}
+    for path, item in items.items():
+        if path.startswith("/GenericInput/"):
+            _, _, index, field = path.split("/", 3)
+            if int(index) not in SIGNED and field in fields:
+                rows[path] = item
+    return rows
+
+
+def _selector_options(service):
+    # Older velib versions without grouped reads retain the normal selector.
+    root = getattr(service, "root", None)
+    if not hasattr(root, "GetItems"):
+        return {}
+
+    try:
+        import dbus.service
+        from ve_utils import unwrap_dbus_value
+        from vedbus import VeDbusItemExport
+    except ImportError:
+        return {}
+
+    class PeriodItem(VeDbusItemExport):
+        @dbus.service.method(
+            "com.victronenergy.BusItem", in_signature="v", out_signature="i"
+        )
+        def SetValue(self, value):
+            period = unwrap_dbus_value(value)
+            if not valid_period(period):
+                return 2
+            if period != self.local_get_value():
+                return super().SetValue(value)
+
+            # velib skips the change callback on identical writes. A VRM
+            # retry can mean it missed the previous update. Echo one consistent
+            # view without a fake period transition, disk write or meter poll.
+            items = root.GetItems()
+            dim = SELECTOR + "Dimming"
+            root.ItemsChanged({dim: items[dim], **_remote_rows(items)})
+            return 0
+
+    return {"itemtype": PeriodItem}
+
+
 class MeterIndicators:
     def __init__(self, service, instance, energy=None, *, language=None):
         self._service = service
@@ -193,12 +240,13 @@ class MeterIndicators:
             self._energy.period,
             writeable=True,
             onchangecallback=self._change_period,
+            **_selector_options(self._service),
         )
 
     def _change_period(self, path, value):
         if not self._energy.select(value):
             return False
-        self._refresh()
+        self._refresh(period_selected=True)
         return True
 
     def _add_input(
@@ -286,7 +334,7 @@ class MeterIndicators:
         self._energy.observe(snapshot)
         self._refresh()
 
-    def _refresh(self, *, relabel=False):
+    def _refresh(self, *, relabel=False, period_selected=False):
         # Only Today includes instantaneous readings. Repaint both interfaces
         # on a selection change without sampling the meter a second time.
         snapshot = self._snapshot
@@ -318,3 +366,10 @@ class MeterIndicators:
                         label = "No net flow"
                 self._measurement(paths, index, label, value)
             self._publish_energy(paths)
+            # velib has applied the new values but hasn't flushed the batch
+            # yet. Include unchanged rows in case VRM missed the previous
+            # selection. Regular samples still publish only differences.
+            if period_selected and hasattr(paths, "changes"):
+                root = getattr(self._service, "root", None)
+                if hasattr(root, "GetItems"):
+                    paths.changes.update(_remote_rows(root.GetItems()))

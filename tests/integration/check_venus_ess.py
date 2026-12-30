@@ -1,13 +1,16 @@
 """Exercise real BusItem calls on a new private bus in the Venus Docker image."""
 
 import csv
+from concurrent.futures import ThreadPoolExecutor
 import io
 from pathlib import Path
 import subprocess
 import sys
 import threading
 import time
+from tempfile import TemporaryDirectory
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import dbus
 from dbus.mainloop.glib import DBusGMainLoop
@@ -213,11 +216,197 @@ def check_meter_language(address):
         assert selected.SetValue(0) == 0
         assert remote.GetValue() == "✳️ Експорт"
         assert item("/GenericInput/1/Value").GetValue() == -250
+
+        # VRM may retry a selection that the GX already applied. Even an
+        # identical write needs a coherent reply, including unchanged rows.
+        replies = []
+        received = threading.Event()
+        dim = SELECTOR + "Dimming"
+
+        def on_items(items):
+            if dim in items:
+                replies.append(items)
+                received.set()
+
+        client.add_signal_receiver(
+            on_items, "ItemsChanged", BUS_ITEM, bus_name=SERVICE_NAME, path="/"
+        )
+        for period in (0, 1):
+            if period:
+                assert selected.SetValue(period) == 0
+            received.clear()
+            assert selected.SetValue(dbus.Double(period)) == 0
+            assert received.wait(2), "No panel snapshot for repeated selection"
+            response = replies[-1]
+            assert response[dim]["Value"] == period
+            root = "/GenericInput/11/"
+            assert response[root + "Settings/ShowUIInput"]["Value"] == (
+                0 if period else 4
+            )
+            assert response[root + "Value"]["Value"] == (0 if period else -250)
+            assert response[root + "Status"]["Value"] == period
+            assert response["/GenericInput/5/Settings/PrimaryLabel"]["Value"] == (
+                "Учора" if period else "Сьогодні"
+            )
+            assert "/GenericInput/18/Value" in response
+            assert "/GenericInput/1/Value" not in response
+            assert "/Mgmt/Connection" not in response
+            for invalid in (bool(period), -1, 6, 0.5, "0"):
+                assert selected.SetValue(invalid) != 0
+            assert selected.GetValue() == period
+        assert len(replies) == 2
+
+        # A dashboard that missed Today -> Yesterday still shows live
+        # watts. Yesterday -> All time must hide them even though the GX
+        # already has ShowUIInput=0 and would normally send no delta.
+        updates = []
+        refreshed = threading.Event()
+
+        def on_selection(items):
+            label = items.get("/GenericInput/5/Settings/PrimaryLabel", {})
+            if label.get("Value") == "За весь час":
+                updates.append(items)
+                refreshed.set()
+
+        client.add_signal_receiver(
+            on_selection, "ItemsChanged", BUS_ITEM, bus_name=SERVICE_NAME, path="/"
+        )
+        assert selected.SetValue(5) == 0
+        assert refreshed.wait(2)
+        for index in (7, 11, 12, 13, 14):
+            path = f"/GenericInput/{index}/Settings/ShowUIInput"
+            assert path in updates[0] and updates[0][path]["Value"] == 0
     finally:
         loop.quit()
         worker.join(timeout=2)
         for bus in (client, panel, gx):
             bus.close()
+
+
+def check_slow_reads(address):
+    """A blocked Modbus read must not block the display on the GLib loop."""
+    from dbus_huaweisun2000_pvinverter.main import DbusSun2000Service, _build_dbus_paths
+    from dbus_huaweisun2000_pvinverter.meter_indicators import SELECTOR, SERVICE_NAME
+
+    server, panel, client = (dbus.bus.BusConnection(address) for _ in range(3))
+    loop = GLib.MainLoop()
+    worker = threading.Thread(target=loop.run, daemon=True)
+    pv_started, pv_release, meter_started, meter_release = (
+        threading.Event() for _ in range(4)
+    )
+    reads = []
+    timers = []
+    finished = threading.Event()
+    failures = iter((False, True, False))
+
+    def pv():
+        reads.append(("pv", threading.get_ident()))
+        pv_started.set()
+        assert pv_release.wait(5)
+        if next(failures):
+            raise TimeoutError("Simulated PV timeout")
+        return {"/Ac/Power": 1234}
+
+    def meter(*args, **kwargs):
+        reads.append(("meter", threading.get_ident()))
+        meter_started.set()
+        assert meter_release.wait(5)
+        payload = bytearray(78)
+        payload[1] = payload[51] = payload[77] = 1
+        payload[26:30] = (350).to_bytes(4, "big")
+        return bytes(payload)
+
+    def schedule(ms, callback):
+        timers.append((ms, callback, threading.get_ident()))
+        if len(timers) > 1:
+            finished.set()
+
+    def service(name, bus=server, **kw):
+        return VeDbusService(name, bus=bus, **kw)
+
+    values = dict(smart_meter=2, position=2, update_time_ms=1000, custom_name="PV")
+    settings = SimpleNamespace(
+        get=values.get,
+        dbus_conn=panel,
+        get_vrm_instance=lambda: 1,
+        get_indicator_instance=lambda: 101,
+        get_meter_timezone=lambda: None,
+        watch_gui_language=lambda callback: "uk",
+    )
+    with (
+        ThreadPoolExecutor(max_workers=1) as reads_pool,
+        TemporaryDirectory() as tmp,
+        patch(
+            "dbus_huaweisun2000_pvinverter.main.STATE_FILE", Path(tmp) / "meter.json"
+        ),
+    ):
+        DbusSun2000Service(
+            SERVICE,
+            settings,
+            _build_dbus_paths(),
+            SimpleNamespace(getData=pv, invSun2000=SimpleNamespace(read_range=meter)),
+            service_factory=service,
+            timeout_add=schedule,
+            read_executor=reads_pool,
+        )
+        worker.start()
+        try:
+
+            def item(path, name=SERVICE_NAME):
+                return dbus.Interface(client.get_object(name, path), BUS_ITEM)
+
+            selected = item(SELECTOR + "Dimming")
+            assert selected.GetValue() == 0
+            GLib.idle_add(timers[0][1])
+            assert pv_started.wait(2)
+            assert selected.SetValue(1, timeout=1) == 0
+            assert selected.GetValue(timeout=1) == 1
+            pv_release.set()
+            assert meter_started.wait(2)
+            assert item("/Ac/Power", SERVICE).GetValue(timeout=1) == 1234
+            assert len(timers) == 1
+            assert selected.SetValue(0, timeout=1) == 0
+            assert selected.GetValue(timeout=1) == 0
+            state = Path(tmp) / "meter.json"
+            before = state.stat()
+            assert selected.SetValue(0, timeout=1) == 0
+            assert state.stat().st_ino == before.st_ino
+            assert state.stat().st_mtime_ns == before.st_mtime_ns
+            meter_release.set()
+            assert finished.wait(2)
+            assert item("/GenericInput/11/Value").GetValue() == -350
+            assert [op for op, _ in reads] == ["pv", "meter"]
+            assert reads[0][1] == reads[1][1] != worker.ident
+            assert len(timers) == 2 and timers[1][2] == worker.ident
+            assert 100 <= timers[1][0] <= 1000
+
+            # An exception in the worker must still apply the offline
+            # backoff, skip the meter read and leave the next timer armed.
+            visible = item("/GenericInput/11/Settings/ShowUIInput")
+            connected = item("/Connected", SERVICE)
+            finished.clear()
+            GLib.idle_add(timers[-1][1])
+            assert finished.wait(2)
+            assert len(timers) == 3 and timers[-1][0] > 1000
+            assert connected.GetValue() == 0 and visible.GetValue() == 0
+            assert selected.SetValue(1) == 0
+            finished.clear()
+            GLib.idle_add(timers[-1][1])
+            assert finished.wait(2)
+            assert len(timers) == 4 and timers[-1][0] <= 1000
+            assert connected.GetValue() == 1 and visible.GetValue() == 0
+            assert selected.GetValue() == 1
+            assert selected.SetValue(0) == 0
+            assert visible.GetValue() == 4
+            assert [op for op, _ in reads] == ["pv", "meter", "pv", "pv", "meter"]
+            assert len({tid for _, tid in reads}) == 1
+        finally:
+            pv_release.set()
+            meter_release.set()
+            loop.quit()
+            worker.join(timeout=3)
+            for bus in (client, panel, server):
+                bus.close()
 
 
 def main():
@@ -234,6 +423,7 @@ def main():
             check(address)
             check_shadow(address)
             check_meter_language(address)
+            check_slow_reads(address)
         finally:
             daemon.terminate()
 

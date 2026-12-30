@@ -18,6 +18,8 @@ import platform
 import sys
 import time
 from collections import deque
+from concurrent.futures import ThreadPoolExecutor
+from functools import partial
 from typing import Dict, Optional
 
 from gi.repository import GLib
@@ -110,6 +112,7 @@ class DbusSun2000Service:
         *,
         service_factory=VeDbusService,
         timeout_add=GLib.timeout_add,
+        read_executor=None,
     ):
         self._dbusservice = service_factory(servicename, register=False)
         self._settings = settings
@@ -258,6 +261,8 @@ class DbusSun2000Service:
             except Exception:
                 LOG.exception("Smart Meter indicators unavailable, keeping diagnostics")
 
+        # Only the interactive panel needs to answer while Modbus is busy.
+        self._read_executor = read_executor if self._indicators is not None else None
         self._schedule_next_update(self._update_interval_ms)
 
     def _on_gui_language(self, language):
@@ -333,14 +338,28 @@ class DbusSun2000Service:
         else:
             service_paths["/Diagnostics/LatencyAverage"] = None
 
+    def _read(self, operation, on_result):
+        # Pass a callable so both paths raise read errors in the same handler.
+        # D-Bus, history, language and period changes stay on the GLib thread.
+        if self._read_executor is None:
+            on_result(operation)
+            return
+        future = self._read_executor.submit(operation)
+        future.add_done_callback(lambda done: GLib.idle_add(on_result, done.result))
+
     def _update(self):
-        start = time.monotonic()
+        self._read(
+            self._data_connector.getData, partial(self._finish_pv, time.monotonic())
+        )
+        return False
+
+    def _finish_pv(self, start, result):
         next_delay_ms = self._update_interval_ms
         meter_data = None
         with self._dbusservice as s:
 
             try:
-                meter_data = self._data_connector.getData()
+                meter_data = result()
 
                 if meter_data is None:
                     raise RuntimeError("Modbus returned no data")
@@ -421,14 +440,33 @@ class DbusSun2000Service:
                 )
                 LOG.debug("Update traceback for %s", self._service_name, exc_info=e)
 
-        # Commit and schedule PV first. GLib runs these calls serially, so the
-        # meter can use the same socket during the normal polling interval.
-        self._schedule_next_update(next_delay_ms)
+        # Commit PV first. Count meter time towards the polling interval but
+        # don't start another cycle until this one has released the socket.
+        due = None
+        if self._read_executor is None:
+            self._schedule_next_update(next_delay_ms)
+        else:
+            due = time.monotonic() + next_delay_ms / 1000
         if self._smart_meter is not None:
-            snapshot = self._update_smart_meter()
+            self._read(
+                partial(
+                    self._smart_meter.poll, inverter_connected=self._failure_count == 0
+                ),
+                partial(self._finish_meter, meter_data, start, due),
+            )
+
+    def _finish_meter(self, meter_data, start, due, result):
+        try:
+            snapshot = result()
+            if snapshot is not None:
+                self._publish_smart_meter(snapshot)
             if self._shadow is not None:
                 self._update_shadow(meter_data, snapshot, start)
-        return False
+        except Exception:
+            LOG.exception("Could not update Smart Meter diagnostics")
+        finally:
+            if due is not None:
+                self._schedule_next_update(round((due - time.monotonic()) * 1000))
 
     def _update_shadow(self, pv, snapshot, start):
         try:
@@ -455,18 +493,15 @@ class DbusSun2000Service:
             for name, value in result.items():
                 s[power_shadow.ROOT + name] = value
 
-    def _update_smart_meter(self):
-        snapshot = self._smart_meter.poll(inverter_connected=self._failure_count == 0)
-        if snapshot is not None:
-            with self._dbusservice as s:
-                for name, value in snapshot.items():
-                    s[SMART_METER_ROOT + name] = value
-            if self._indicators is not None:
-                try:
-                    self._indicators.publish(snapshot)
-                except Exception:
-                    LOG.exception("Could not update Smart Meter indicators")
-        return snapshot
+    def _publish_smart_meter(self, snapshot):
+        with self._dbusservice as s:
+            for name, value in snapshot.items():
+                s[SMART_METER_ROOT + name] = value
+        if self._indicators is not None:
+            try:
+                self._indicators.publish(snapshot)
+            except Exception:
+                LOG.exception("Could not update Smart Meter indicators")
 
     def _handlechangedvalue(self, path, value):
         if path == "/Position":
@@ -649,6 +684,8 @@ def main():
 
     modbus.set_phase_type(staticdata.get("PhaseType"))
 
+    # One worker for the single Modbus connection. It starts on first submit.
+    reads = ThreadPoolExecutor(max_workers=1, thread_name_prefix="modbus")
     try:
         logging.info("Starting up")
 
@@ -667,6 +704,7 @@ def main():
             hardware_version=staticdata["HardwareVersion"],
             phase_type=staticdata.get("PhaseType", "Unknown"),
             data_connector=modbus,
+            read_executor=reads,
         )
 
         logging.info(
@@ -693,6 +731,8 @@ def main():
         mainloop.run()
     except Exception as e:
         logging.critical("Error at %s", "main", exc_info=e)
+    finally:
+        reads.shutdown()
 
 
 if __name__ == "__main__":

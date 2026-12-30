@@ -440,6 +440,45 @@ def test_history_dates_on_both_panels_track_gx_midnight_and_persist(tmp_path):
     check("Yesterday", 0)
 
 
+@pytest.mark.parametrize("earlier_history", [False, True])
+def test_year_to_month_uses_available_history_and_relabels_both_panels(earlier_history):
+    service = MagicMock()
+    paths = {}
+    service.__enter__.return_value = paths
+    ui = MeterIndicators(service, 101, MeterEnergy(zone=UTC), language="uk")
+
+    def publish(stamp, imported, exported):
+        ui.publish(
+            {
+                **decode_meter(meter_block()),
+                "LastUpdateTimestamp": datetime.fromisoformat(stamp).timestamp(),
+                "Energy/Import": imported,
+                "Energy/Export": exported,
+            }
+        )
+
+    if earlier_history:
+        publish("2026-01-01T00:00Z", 100, 10)
+        publish("2026-12-01T00:00Z", 400, 50)
+    publish("2026-12-29T08:57Z", 450, 55)
+    publish("2026-12-30T12:00Z", 480, 60)
+
+    def check(period, label, totals):
+        assert ui._change_period("/SwitchableOutput/output_1/Dimming", period)
+        for index, value in zip((5, 6, 8, 18), (*totals, totals[-1]), strict=True):
+            root = f"/GenericInput/{index}/"
+            assert paths[root + "Settings/PrimaryLabel"] == label
+            assert paths[root + "Value"] == value
+        assert paths["/GenericInput/9/Settings/ShowUIInput"] == (
+            0 if earlier_history else 6
+        )
+        if not earlier_history:
+            assert paths["/GenericInput/9/Settings/PrimaryLabel"] == "29.12 08:57–30.12"
+
+    check(4, "Цей рік", (380, 50, 330) if earlier_history else (30, 5, 25))
+    check(3, "Цей місяць", (80, 10, 70) if earlier_history else (30, 5, 25))
+
+
 @pytest.mark.parametrize("period", range(1, 6))
 def test_history_hides_live_channels_until_today_is_selected(period):
     service = MagicMock()

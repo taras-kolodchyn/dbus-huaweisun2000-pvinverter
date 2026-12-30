@@ -192,7 +192,21 @@ The mode persists at `/Settings/HuaweiSUN2000/SmartMeter`. Changing it restarts 
 
 In indicator mode the driver registers `com.victronenergy.switch.huawei_smart_meter` with read-only [Generic Inputs](https://github.com/victronenergy/venus/wiki/dbus#generic-input-api) and one [dropdown](https://www.victronenergy.com/media/pg/Cerbo_GX/en/the-user-interface.html). The only writable path on this service is `/SwitchableOutput/output_1/Dimming`, the zero-based period index (0–5) in the order above. It changes only the display period. LocalSettings assigns a separate `switch` device instance. No Node-RED flow or GUI patch is required. The driver creates no `grid` or `acload` service, changes no ESS settings and sends no Modbus writes. PV power, yield and inverter status keep their original sources.
 
-For diagnostics, open `com.victronenergy.pvinverter.sun2000` in `dbus-spy` and inspect `/Diagnostics/SmartMeter`. If meter values are available there but the group is missing, check the selected mode with `configure.sh --show` and look for the `switch` service and its `/GenericInput/0` status channel. If the VRM app shows stale or missing rows after a driver upgrade, open **Device list → Dashboard → Switches** to refresh the panel.
+In `indicators` mode a single worker reads the inverter and meter in sequence on the existing connection. The GX can answer period requests while a read is pending. Until the next sample arrives, the display uses the latest available readings. On Venus OS with grouped D-Bus updates, each valid selection that reaches the driver republishes the values, labels, status and visibility of all ten VRM rows. This also works when the requested period is already active. A retry does not poll Huawei or rewrite history. Regular samples still send only changed fields.
+
+#### VRM on Mac still shows the previous period
+
+First check the period labels next to the kWh values and the **Energy history** dates. If recording began on 29 December, **This month** and **This year** can show the same totals on 30 December. Both start at the first available reading. The labels should still change when you switch periods.
+
+After leaving Remote Console or upgrading the driver, **Switches** can keep an older snapshot even while the main VRM graph updates. Bring VRM to the foreground, close **Switches**, then open **Device list → Dashboard → Switches** for the same installation. Selecting the active Dashboard again or reopening only the side panel may keep the stale snapshot. Confirm the selected period before trying another click. **Today** shows live readings when the meter is online. **Yesterday** hides them.
+
+На Mac активуйте вікно VRM, закрийте «Перемикачі» й відкрийте **Список пристроїв → Панель управління → Перемикачі**. Звірте «Період обліку» та підписи біля значень у кВт·год. Для цього не потрібно перезапускати драйвер або Cerbo.
+
+The driver cannot reconnect a stalled VRM panel or act on a click that never reaches the GX. To isolate a missed selection, compare the panel with `/SwitchableOutput/output_1/Dimming` on `com.victronenergy.switch.huawei_smart_meter`. On an existing [GX MQTT connection](https://github.com/victronenergy/dbus-flashmq#write-requests), monitor `W/<portal-id>/switch/<instance>/SwitchableOutput/output_1/Dimming` and the corresponding `N/` topic. Use the switch instance, which can differ from the PV instance. Pick a **different** period. A missing `W/` at the GX means the command did not reach the driver through that broker. If D-Bus and `N/` show the new index while VRM keeps the old one, refresh the client as described above.
+
+#### Smart Meter diagnostics
+
+Open `com.victronenergy.pvinverter.sun2000` in `dbus-spy` and inspect `/Diagnostics/SmartMeter`. If meter values are available there but the group is missing, check the selected mode with `configure.sh --show` and look for the `switch` service and its `/GenericInput/0` status channel.
 
 Signed channels 1–4 and 8 have remote display copies 11–14 and 18 for the different label formats. Each interface shows one copy. VRM discards channel metadata when a value becomes null. Hidden inputs used by VRM therefore have `Settings/ShowUIInput = 0`, `Status = 1` and a numeric placeholder of zero. Ignore these hidden values. Use the diagnostic paths below for automated monitoring.
 
@@ -417,7 +431,7 @@ With the project's Venus Docker image already cached, run the integration check 
 
 The check also runs the driver with synthetic PV and meter inputs, verifies that Shadow Mode rejects writes, captures a paired reading and replays it offline.
 
-On the same private bus, the check switches a simulated GX language between Ukrainian and English and verifies that the selected meter period and export indicator survive the change.
+On the same private bus, the check switches the GX language between Ukrainian and English, retries the current period and verifies that historical views hide live data even after a missed update. It also holds each simulated Modbus read open while switching periods, then checks offline backoff and recovery.
 
 ```bash
 docker run --rm --pull=never --network none --read-only --tmpfs /tmp --tmpfs /run \
