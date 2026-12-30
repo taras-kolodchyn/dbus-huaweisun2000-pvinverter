@@ -455,6 +455,34 @@ docker run --rm --pull=never --network none --read-only --tmpfs /tmp --tmpfs /ru
   -B tests/integration/check_venus_ess.py
 ```
 
+### AC-coupled load rejection on AC-Out-1
+
+The [offline power-balance model](tools/simulate_ac_coupling.py) starts with a balanced load matching PV generation. At second zero the load drops to the selected values. The default case has no grid, generator, remote control or assumed frequency protection. It uses a 30 kW three-phase PV inverter producing 14 kW, one Quattro 48/10000/140 per phase, a full nominal 48 V 1,600 Ah battery, zero charge permission and zero MPPT power.
+
+```bash
+python3 -I -S tools/simulate_ac_coupling.py
+python3 -I -S tools/simulate_ac_coupling.py --pv-w 12400 --loads-w 800 100 100
+python3 -I -S tools/simulate_ac_coupling.py --mode remote --gradient 5 --delay-s 2 --release-s 90
+python3 -I -S tools/simulate_ac_coupling.py --mode frequency --rise-s 1.5 --derating initial --trip-delay-s 0.1 --csv
+python3 -I -S tools/simulate_ac_coupling.py --soc-pct 85 --bms-a 100 --vebus-a 24 --dc-v 50 --mppt-w 2000
+python3 -I -S tools/simulate_ac_coupling.py --mode generator --load-w 1000
+```
+
+| Illustrative response to 14 kW → 0 load | Time with surplus in 120 s | Unabsorbed energy |
+| --- | ---: | ---: |
+| No control or trip | 120 s, still present | 466.67 Wh |
+| Sustained remote cap, 2 s delay, 0.5%/s | 95.33 s | 189.26 Wh |
+| Sustained remote cap, 2 s delay, 5%/s | 11.33 s | 25.93 Wh |
+| No derating, assumed 1.5 s rise to threshold plus 0.1 s to trip | 1.60 s | 6.22 Wh |
+
+- `island` models loss of control with no confirmed response. `remote` assumes a sustained cap at the remaining total load and linear change as a percentage of **rated** watts per second. Optional `--release-s` starts a return to available PV at the same slope. The delay, slope and release are assumptions.
+- `frequency` prescribes a linear sweep from 50 to 51.50 Hz. The default has no derating or trip. `--derating initial` models a linear fall from 50.20 Hz to 48% of pre-event PV. `rated` tests an alternative 48% of nameplate ceiling, above the entire study range. Only `--trip-delay-s` adds disconnection after reaching 51.50 Hz. This is independent of the remote gradient.
+- `grid` and `generator` assume a stiff AC input without AC charging. Positive `ac_input_w` means net import. `backfeed_w` sums reverse flow on individual phases. A generator backfeed warning indicates a conflict even when total import is positive. The model gives no assurance that the input can accept reverse power.
+
+JSON includes the scenario, peaks, integrated energy and event points. CSV contains only the points. Interpolate linearly between distinct timestamps. Repeated times preserve both sides of an instantaneous change. Positive `l1_w`, `l2_w` and `l3_w` indicate phase surplus. The island model assumes unity power factor and lossless transfer via the common DC bus. It caps each phase at the [Quattro](https://www.victronenergy.com/upload/documents/Brochure-Self-Consumption-%26-Energy-Storage_EN_WEB_2026-02.pdf#page=47) 8 kW continuous inverter reference at 25 °C and 140 A charging reference. Demand above the continuous reference is reported separately. Constant MPPT power shares the BMS limit with net VE.Bus charging. Initial empty capacity bounds accepted charge. Discharge demand earns no new charge permission.
+
+**Unabsorbed energy measures the gap between generation and modeled sinks.** It does not predict battery current, voltage excursions, the survival time of the island or the operation of protection. Frequency response and trip timing need independent verification. See [Victron's load-loss example](https://www.victronenergy.com/live/ac_coupling%3Astart) and [ESS design limits](https://www.victronenergy.com/media/pg/Energy_Storage_System/en/system-design.html).
+
 ### Project layout
 
 - `src/dbus_huaweisun2000_pvinverter/` - packaged Python source
