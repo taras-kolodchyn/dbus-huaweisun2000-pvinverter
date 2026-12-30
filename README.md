@@ -368,7 +368,7 @@ With 12 kW of available PV and the default 30 kW rating, the two example request
 
 Each CSV row samples the model **before** any proposed command that second. `request_watts` is the incoming ESS value, `target_watts` includes the independent ceiling and hold, and `command_watts` is blank unless the simulator proposes a change or renewal. `readback_watts` is the last observed limit. `model_limit_watts` and `model_power_watts` show the simulated inverter even during a link outage.
 
-- `silence` (default) repeats the same ESS value every 5 seconds through second 20. Each repetition renews the 60-second ESS deadline. Device renewals stop at second 70 so the assumed 10-second device timer expires by second 80. If readback still shows the old limit at the deadline, the planner proposes the capped fallback.
+- `silence` (default) repeats the same ESS value every 5 seconds through second 20. Each repetition renews the 60-second ESS deadline. With the default 10-second device timer the last renewal is at second 70 and the modeled limit expires at second 80. If readback still shows the old limit at the deadline, the planner proposes the capped fallback.
 - `disconnect` removes feedback during seconds 21–35. The planner discards the old request and ignores the one at second 25. `late-disconnect` drops the link one second before the ESS deadline.
 - `lost-ack` suppresses command acknowledgements while allowing readback. `refusal` leaves the device limit unchanged. The planner tolerates the previous reading for up to three seconds by default. An unrelated limit or a missed confirmation deadline blocks commands, including after a simulated restart.
 
@@ -384,11 +384,49 @@ python3 -I -S tools/simulate_venus_ess.py --scenario conflict
 
 All three delays are in seconds from the proposed command. `ack_elapsed_s` reports an acknowledgement at the next observable tick. Limit readback follows the configured delay, rounded up to at least the acknowledgement time. A separate delay precedes the linear power ramp. Renewing an unchanged limit keeps the ramp running. The defaults are a zero-second acknowledgement, one-second readback and zero ramp delay.
 
-The simulator normally assumes expiry after 10 seconds. Use `--retained-limit` to test a device that keeps the limit until explicitly released. The simulated supervisor retains a JSON record in memory across replacement of the planner. `hang` assumes takeover after three missed ticks. `reboot` assumes no access during seconds 21–35. Once access returns, recovery checks the simulated device, original ceiling, last proposed limit and record age. Two consecutive matching readings allow one release to the original ceiling. Two readings at that ceiling confirm restoration. A missing confirmation leaves the attempt unverified. `conflict` introduces an external limit during the outage and blocks recovery. Only a fresh ESS request after recovery can resume control.
+Choose the assumed duration of register 42019 with `--device-ttl` (10, 30, 60, 90 or 120 seconds). Use `--retained-limit` to model a device that keeps the cap until explicitly released. These options describe hypothetical behavior. They never set a register.
 
-This is a watt-limit simulation. There is no persistent watchdog on the GX. A matching numeric limit alone cannot prove ownership on physical hardware. Device expiry, takeover, response delays, grid protection, off-grid operation and actual Venus OS 3.90 firmware remain unverified.
+```bash
+python3 -I -S tools/simulate_venus_ess.py --device-ttl 90 --scenario late-disconnect
+python3 -I -S tools/simulate_venus_ess.py --device-ttl 60 --scenario late-disconnect --retained-limit
+```
+
+The ESS deadline stays at 60 seconds after the last accepted request. Shorter device timers can be renewed up to the last instant that still permits expiry at this deadline. With a longer timer the planner renews an unchanged cap only on a fresh request that would outlast the current timer. It explicitly releases a remaining cap at the ESS deadline if connected. A link outage can delay release. In the 90-second example the last ESS request arrives at second 20, the link is down at seconds 79 and 80, and readback resumes at 81. Two matching reads allow one release at 82. Two more readings confirm the original ceiling at 84.
+
+An independent simulated watchdog takes over after three missed driver heartbeats in `hang`. In `reboot` the simulated GX is unavailable at seconds 21–35. The ESS simulation preserves an in-memory JSON record across planner replacement. A recovery record stays eligible for the longer of 60 seconds and the device timer plus 10 seconds since dispatch. This extra time only permits verification and rollback. An unexpected limit, invalid record or conflicting owner blocks new commands. A fresh ESS request is needed after recovery.
+
+#### Simulate a single timer trial and five-register recovery
+
+```bash
+python3 -I -S tools/simulate_timer_trial.py --device-ttl 90
+python3 -I -S tools/simulate_timer_trial.py --device-ttl 90 --retained-limit
+python3 -I -S tools/simulate_timer_trial.py --scenario hang --retained-limit
+python3 -I -S tools/simulate_timer_trial.py --scenario reboot --retained-limit
+python3 -I -S tools/simulate_timer_trial.py --scenario restart --retained-limit
+python3 -I -S tools/simulate_timer_trial.py --scenario conflict
+```
+
+This second simulation starts with a single 5,400 W cap at 6,000 W generation. There are no ESS renewals. The default `observe` scenario waits at least 120 simulated seconds and at least 30 seconds beyond the selected timer (default 90 s). JSON output separates the modeled device release time from recovery actions and final verified values.
+
+A private temporary file holds the initial registers, target, timer and release attempts. In `reboot` the watchdog reloads this file after loss of all controller state. In `restart` it restarts after the first release, before confirmation. Each step needs two consecutive matching snapshots. The model restores 40126 first if still limited, then 42019 and 42014, and verifies all five registers including unchanged 40125 and 42017. A missing confirmation cannot trigger a duplicate attempt. In `conflict` a third party changes the cap during the outage and recovery stops. The temporary journal is removed when the simulation finishes.
+
+Both simulations run offline. They install no watchdog on the GX. Matching numbers alone cannot establish ownership on real equipment. These models cannot validate grid protection, off-grid operation or behavior on a specific firmware.
 
 #### Analyze a local daylight trial
+
+The analyzer detects the trial from files in a local copy. Keep captures from different runs in separate directories outside the repository.
+
+```bash
+python3 -I -S tools/analyze_ess_trial.py /path/to/timer-copy
+```
+
+For a single timer trial include `controller.log`, `summary.json`, `T.plan`, `T.result`, `T.restored`, `T.42014`, `T.42019` and `T.40126`. The analyzer compares the command record, timed power and limit samples, configuration reads and rollback events. It reports these results separately under `legs.T`.
+
+- `timer_alignment` is `consistent`, `early`, `late`, `retained` or `inconclusive`. Two readings of the original limit after a confirmed reduction and before rollback support an unassisted return. `first_normal_interval_s` bounds that transition relative to dispatch. Timing alone cannot prove what caused the return.
+- `cerbo_release` identifies an explicit watt-limit rollback. The before and after power medians provide context because available generation can change independently of the cap.
+- `registers_restored` requires matching initial and final values, three logged checks and a completed recovery record. Check `issues` for inconsistent evidence. Missing readings, gaps longer than 6 s for power, 8 s for limits or 25 s for configuration, or a pending restoration prevent a positive timer verdict. Timer trials produce no calibration profile.
+
+**A/B gradient trials**
 
 Use a copied directory containing `controller.log`, `summary.json` and the `.plan`, `.result` and `.restored` files for both A and B. The tools only read these files. Keep site data outside the repository.
 

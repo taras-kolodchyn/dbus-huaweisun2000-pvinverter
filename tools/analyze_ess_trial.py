@@ -1,4 +1,4 @@
-"""Read an offline copy of a 30 kW daylight A/B trial and emit a JSON report."""
+"""Read a local 30 kW A/B or single timer trial and emit a JSON report."""
 
 import argparse
 import json
@@ -24,22 +24,20 @@ def read_object(path, issues):
     return {}
 
 
-def read_limits(path, issues):
-    limits = {"A": [], "B": []}
+def read_events(path, issues):
+    events = []
     try:
-        with path.open(encoding="utf-8") as source:
-            for line in source:
+        with path.open(encoding="utf-8") as stream:
+            for line in stream:
                 if not line.lstrip().startswith("{"):
                     continue
-                event = json.loads(line)
-                if not isinstance(event, dict) or "limit" not in event:
-                    continue
-                leg = event.get("leg")
-                if leg in ("A", "B"):
-                    limits[leg].append((event.get("at"), event["limit"]))
+                row = json.loads(line)
+                if not isinstance(row, dict):
+                    raise ValueError
+                events.append(row)
     except (OSError, ValueError):
         issues.append("Missing or invalid controller.log")
-    return limits
+    return events
 
 
 def restoration(plan, marker, result):
@@ -173,10 +171,326 @@ def measure(leg, plan, result, limits):
     )
 
 
+def timer_restoration(plan, marker, result, events, summary):
+    stats = restoration(plan, marker, result)
+    checks = [r for r in events if "checked_originals" in r][-3:]
+    stats["registers_restored"] = (
+        stats["registers_restored"]
+        and summary.get("pending") == []
+        and summary.get("restored") == ["T"]
+        and [r.get("delay_s") for r in checks] == [0, 1, 5]
+        and all(
+            r["checked_originals"] == REGISTERS
+            and plan["utc"] <= r["utc"] <= marker["utc"]
+            for r in checks
+        )
+        and any(
+            r.get("leg") == "T"
+            and r.get("restored") == REGISTERS
+            and r["utc"] >= marker["utc"]
+            for r in events
+        )
+    )
+    if stats["registers_restored"]:
+        stats["verified_registers"] = dict(REGISTERS)
+    return stats
+
+
+class EvidenceError(ValueError):
+    """A controlled error without potentially private log contents."""
+
+
+def require(condition, message):
+    if not condition:
+        raise EvidenceError(message)
+
+
+def timer_command(plan, result, intents, events):
+    """Tie the one watt limit to the recorded setup, ownership and dispatch."""
+    timer, baseline, target = plan["timer_s"], plan["baseline"], plan["target"]
+    initial, ack = result["initial_W"], result["ack_s"]
+    require(
+        plan["leg"] == "T"
+        and isinstance(plan["serial"], str)
+        and plan["serial"]
+        and plan["initial"] == REGISTERS
+        and all(type(v) is int for v in (timer, baseline, target, initial))
+        and timer in (10, 30, 60, 90, 120)
+        and result["timer_s"] == timer
+        and 1000 <= baseline <= 15000
+        and 1000 <= initial <= 15000
+        and abs(initial - baseline) <= 0.02 * baseline
+        and target == (9 * baseline + 9) // 10
+        and result["baseline"] == baseline
+        and result["target"] == target
+        and plan["speed"] == result["gradient"] == 500
+        and number(plan["utc"])
+        and number(result["end"])
+        and number(ack),
+        "Inconsistent timer metadata",
+    )
+    setup = [(42014, 1), (42019, timer), (40126, target)]
+    writes = [e for e in events if "written" in e]
+    require(
+        [(e["written"], e["value"]) for e in writes[:3]] == setup
+        and writes[2]["ack_s"] == ack,
+        "Unconfirmed setup or limit",
+    )
+    previous = plan["utc"]
+    for (address, value), event in zip(setup, writes):
+        intent = intents[address]
+        require(
+            intent["addr"] == address
+            and intent["value"] == value
+            and number(intent["utc"])
+            and number(event["ack_s"])
+            and previous <= intent["utc"] <= event["utc"] - event["ack_s"] + 0.001,
+            "Missing or inconsistent write intent",
+        )
+        previous = event["utc"]
+    (ready,) = [e for e in events if "prelimit" in e]
+    require(
+        ready.get("leg") == "T"
+        and ready["prelimit"] == initial
+        and ready["baseline"] == baseline
+        and ready["target"] == target
+        and ready["readback"] == {**REGISTERS, "42014": 1, "42019": timer}
+        and writes[1]["utc"] <= ready["utc"] <= intents[40126]["utc"],
+        "Unverified timer before limit",
+    )
+    return writes[2]["utc"] - ack
+
+
+def timer_series(result, events, dispatch, stats):
+    """Check both copies of each stream and bound gaps around the crossing."""
+    timer, ack, target = result["timer_s"], result["ack_s"], result["target"]
+    expected = {"42014": 1, "42019": timer, "42017": 500, "40125": 1000, "42000": 0}
+    samples, limits, configs = [], [], []
+    previous = ack
+    for event in events:
+        if "sample" in event:
+            start, end, watts, status = event["sample"]
+            require(
+                type(watts) is int and 0 < watts <= 33000 and status in (512, 513),
+                "Invalid power or inverter state",
+            )
+            samples.append(event["sample"])
+        elif "limit" in event:
+            start, end, value = event["begin"], event["at"], event["limit"]
+            require(type(value) is int and value in (target, 30000), "Unexpected limit")
+            limits.append([start, end, value])
+        elif "config" in event:
+            start = end = event["at"]
+            require(event["config"] == expected, "Configuration changed")
+            configs.append([end, event["config"]])
+        else:
+            continue
+        require(
+            number(start)
+            and number(end)
+            and previous <= start <= end
+            and end > previous
+            and abs(event["utc"] - dispatch - end) < 1,
+            "Invalid observation timestamps",
+        )
+        previous = end
+    require(
+        samples
+        and limits
+        and configs
+        and samples == result["samples"]
+        and limits == result["limits"]
+        and configs == result["configs"]
+        and not any("changed" in e for e in events),
+        "Inconsistent observation streams or changed settings",
+    )
+    duration = samples[-1][1]
+
+    def max_gap(times):
+        stamps = [0, *times, duration]
+        return round(max(b - a for a, b in zip(stamps, stamps[1:])), 4)
+
+    def median(lo, hi):
+        vals = sorted(w for start, end, w, _ in samples if start >= lo and end <= hi)
+        return vals[len(vals) // 2] if vals else None
+
+    post = result["after_W"]
+    baseline = result["baseline"]
+    require(
+        isinstance(post, list)
+        and len(post) == 3
+        and all(type(w) is int and abs(w) <= 33000 for w in post)
+        and result["recovered"]
+        is all(abs(w - baseline) <= 0.03 * baseline for w in post),
+        "Invalid post-rollback power observations",
+    )
+    stats.update(
+        timer_s=timer,
+        baseline_W=result["baseline"],
+        target_W=target,
+        ack_s=ack,
+        observed_s=duration,
+        sample_count=len(samples),
+        limit_count=len(limits),
+        max_poll_gap_s=max_gap(s[1] for s in samples),
+        max_limit_gap_s=max_gap(s[1] for s in limits),
+        max_config_gap_s=max_gap(c[0] for c in configs),
+        before_median_W=median(timer - 15, timer),
+        after_median_W=median(timer + 10, timer + 30),
+        post_rollback_W=post,
+        baseline_returned=result["recovered"],
+    )
+    require(
+        duration >= timer + 30
+        and limits[-1][1] >= duration
+        and stats["max_poll_gap_s"] <= 6
+        and stats["max_limit_gap_s"] <= 8
+        and stats["max_config_gap_s"] <= 25,
+        "Incomplete observation or polling gap",
+    )
+    return limits
+
+
+def timer_outcome(limits, events, result, marker, stats):
+    """Classify readback before any restoration. Output watts are contextual."""
+    target, timer = result["target"], result["timer_s"]
+    hits = [i for i, r in enumerate(limits) if r[2] == target]
+    require(hits, "No confirmed reduction")
+    stats["first_limit_read_s"] = limits[hits[0]][1]
+    require(
+        all(r[1] < 5 for r in limits[: hits[0]])
+        and hits[-1] - hits[0] + 1 == len(hits),
+        "Late confirmation or reduced limit reappeared after release",
+    )
+    normal = limits[hits[-1] + 1 :]
+    require(len(normal) != 1, "Only one normal read before rollback")
+    rollback = [e for e in events if "rollback_snapshot" in e]
+    last_limit = [e for e in events if "limit" in e][-1]
+    current = {**REGISTERS, "42014": 1, "42019": timer, "40126": limits[-1][2]}
+    require(
+        len(rollback) == 1
+        and last_limit["utc"] < rollback[0]["utc"] <= marker["utc"]
+        and rollback[0]["rollback_snapshot"] == current,
+        "Missing or inconsistent initial rollback snapshot",
+    )
+    actions = [e for e in events if "rollback_intent" in e]
+    resets = [e for e in events if "written" in e][3:]
+    order = ([40126] if not normal else []) + [42019, 42014]
+    require(len(actions) == len(resets) == len(order), "Unexpected Cerbo writes")
+    previous = rollback[0]["utc"]
+    for address, intent, reset in zip(order, actions, resets):
+        key = str(address)
+        require(
+            previous <= intent["utc"] <= reset["utc"] <= marker["utc"]
+            and intent["rollback_intent"] == reset["written"] == address
+            and intent["before"] == current
+            and intent["old"] == current[key]
+            and reset["value"] == REGISTERS[key],
+            "Conflicting or unverified Cerbo writes",
+        )
+        current[key] = REGISTERS[key]
+        previous = reset["utc"]
+    checks = [e for e in events if "checked_originals" in e]
+    require(
+        len(checks) == 3 and previous <= checks[0]["utc"],
+        "Missing final register checks after rollback",
+    )
+    stats["cerbo_release"] = not normal
+    if not normal:
+        stats["first_normal_interval_s"] = None
+        return "retained through observation", "retained"
+    # A read can reflect any instant between its start and completion.
+    start, end = limits[hits[-1]][0], normal[0][1]
+    stats["first_normal_interval_s"] = [start, end]
+    alignment = "consistent"
+    if end < timer:
+        alignment = "early"
+    elif start > timer + result["ack_s"]:
+        alignment = "late"
+    return "returned before rollback", alignment
+
+
+def analyze_timer(directory, events, issues):
+    if not all(number(e.get("utc")) for e in events) or any(
+        a["utc"] > b["utc"] for a, b in zip(events, events[1:])
+    ):
+        issues.append("Invalid controller timestamps")
+        events = []
+    if not any(directory.glob("T.*")) and not any("written" in row for row in events):
+        issues.append("No recorded T trial yet or no qualifying generation")
+        return dict(
+            observation="inconclusive",
+            issues=issues,
+            legs={"T": dict(timer_alignment="inconclusive", registers_restored=None)},
+            profiles={},
+        )
+    summary = read_object(directory / "summary.json", issues)
+    plan = read_object(directory / "T.plan", issues)
+    marker = read_object(directory / "T.restored", issues)
+    result = read_object(directory / "T.result", issues)
+    intents = {
+        a: read_object(directory / f"T.{a}", issues) for a in (42014, 42019, 40126)
+    }
+    stats = timer_restoration(plan, marker, result, events, summary)
+    stats["timer_alignment"] = "inconclusive"
+    if not stats["registers_restored"]:
+        issues.append("T register restoration unverified")
+    if summary.get("state") != "completed":
+        issues.append("Timer trial incomplete or pending")
+    observation = "inconclusive"
+    try:
+        dispatch = timer_command(plan, result, intents, events)
+        limits = timer_series(result, events, dispatch, stats)
+        outcome, alignment = timer_outcome(limits, events, result, marker, stats)
+        reported = summary["result"]
+        expected = {
+            k: stats[k]
+            for k in (
+                "timer_s",
+                "ack_s",
+                "target_W",
+                "baseline_W",
+                "observed_s",
+                "limit_count",
+                "sample_count",
+                "first_normal_interval_s",
+                "post_rollback_W",
+                "baseline_returned",
+            )
+        }
+        expected["config_changed"] = False
+        require(
+            reported["cap_outcome"] == outcome
+            and all(reported.get(k, v) == v for k, v in expected.items()),
+            "Controller and local timer observations disagree",
+        )
+        if not issues:
+            observation = outcome
+            stats["timer_alignment"] = alignment
+    except EvidenceError as exc:
+        issues.append(str(exc))
+    except (KeyError, TypeError, ValueError, OverflowError):
+        issues.append("Incomplete or inconsistent timer measurement")
+    return dict(observation=observation, issues=issues, legs={"T": stats}, profiles={})
+
+
 def analyze(directory):
     issues, plans, results, legs = [], {}, {}, {}
+    events = read_events(directory / "controller.log", issues)
+    if (
+        any(directory.glob("T.*"))
+        or any(r.get("wait") == "T" or r.get("leg") == "T" for r in events)
+        or "timer" in read_object(directory / "armed", [])
+    ):
+        if any((directory / f"{leg}.plan").exists() for leg in ("A", "B")):
+            issues.append("Mixed timer and A/B trials")
+        return analyze_timer(directory, events, issues)
     summary = read_object(directory / "summary.json", issues)
-    limits = read_limits(directory / "controller.log", issues)
+    limits = {"A": [], "B": []}
+    for event in events:
+        leg = event.get("leg")
+        if leg in ("A", "B") and "limit" in event:
+            limits[leg].append((event.get("at"), event["limit"]))
     for leg in ("A", "B"):
         plan = plans[leg] = read_object(directory / f"{leg}.plan", issues)
         result = results[leg] = read_object(directory / f"{leg}.result", issues)

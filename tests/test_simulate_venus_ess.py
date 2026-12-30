@@ -9,7 +9,13 @@ import pytest
 TOOLS = Path(__file__).resolve().parents[1] / "tools"
 sys.path.insert(0, str(TOOLS))
 
-from simulate_venus_ess import Plan, Recovery, VenusPlanner, simulate  # noqa: E402
+from simulate_venus_ess import (  # noqa: E402
+    Plan,
+    Recovery,
+    Supervisor,
+    VenusPlanner,
+    simulate,
+)
 
 
 def test_least_loaded_phase_vs_total_at_full_battery():
@@ -328,3 +334,116 @@ def test_cli_without_dbus_or_modbus():
     assert rows[0]["command_watts"] == "9000"
     assert rows[1]["command_watts"] == ""
     assert float(rows[2]["grid_l3_watts"]) == 0
+
+
+@pytest.mark.parametrize("ttl", [10, 30, 60, 90, 120])
+@pytest.mark.parametrize("sticky", [True, False])
+def test_device_timer_does_not_extend_ess_or_invalidate_its_own_recovery(ttl, sticky):
+    options = dict(device_ttl=ttl, retained_limit=sticky, ceiling_watts=11000)
+    online = list(simulate(**options))
+    assert all(r.model_limit_watts == 9000 for r in online[1:80])
+    assert online[80].state == "fallback"
+    assert online[81].model_limit_watts == 11000
+    assert not any(r.command_watts == 9000 for r in online[80:])
+    rows = list(simulate(scenario="late-disconnect", **options))
+    assert rows[80].state == "offline"
+    assert rows[81].state == "checking"
+    assert not any(r.state == "conflict" for r in rows)
+    assert any(r.state == "restored" for r in rows[82:])
+    releases = [r.second for r in rows if r.command_watts == 11000]
+    assert releases == ([82] if sticky or ttl > 60 else [])
+    assert rows[-1].model_limit_watts == 11000
+
+
+@pytest.mark.parametrize("ttl", [0, 1, 20, 91, 121, 10.0, True, None])
+def test_device_ttl_must_be_one_of_the_supported_integer_values(ttl):
+    with pytest.raises(ValueError):
+        next(simulate(device_ttl=ttl))
+
+
+def test_cli_long_timer_and_independent_ess_deadline():
+    rows = run_scenario("--device-ttl", "90", "--scenario", "late-disconnect")
+    assert rows[81]["model_limit_watts"] == "9000"
+    assert rows[82]["command_watts"] == "30000"
+    assert rows[84]["state"] == "restored"
+
+
+@pytest.mark.parametrize("ttl", [90, 120])
+def test_long_device_timer_does_not_freeze_raising_or_renew_after_silence(ttl):
+    planner = VenusPlanner(30000, 30000, device_ttl=ttl)
+    planner.tick(0, 30000)
+    readback = 30000
+    for second in range(201):
+        if second <= 140 and second % 5 == 0:
+            assert planner.request(9000 if second < 5 else 11000)
+        plan = planner.tick(second, readback)
+        if plan.command_watts is not None:
+            assert second <= 140 or second == 200
+            readback = plan.command_watts
+        if 35 <= second < 200:
+            assert readback == 11000
+            assert second - planner.last_command[0] < ttl
+    assert plan == Plan(30000, 30000, "fallback")
+
+
+def test_heartbeat_just_before_half_ttl_and_late_outage():
+    owner = Supervisor("pv", 30000, 30000, 3, 90)
+    for second in range(103):
+        plan = owner.tick(
+            second, 9000 if second in (0, 44) else None, 30000 if second == 0 else 9000
+        )
+        if second == 44:
+            assert plan.command_watts == 9000
+    owner.tick(103, None, None, "offline")
+    owner.tick(104, None, None, "offline")
+    assert owner.tick(105, None, 9000).state == "checking"
+    assert owner.tick(106, None, 9000).command_watts == 30000
+
+
+def test_fallback_intent_prevents_duplicate_after_restart_with_stale_feedback():
+    owner = Supervisor("pv", 30000, 30000, 3, 90)
+    for second in range(81):
+        plan = owner.tick(
+            second, 9000 if second in (0, 20) else None, 30000 if second == 0 else 9000
+        )
+    assert plan.command_watts == 30000
+    owner.tick(81, None, None, "reboot")
+    for second in range(82, 86):
+        assert owner.tick(second, None, 9000).command_watts is None
+    assert owner.tick(86, None, 30000).state == "restoring"
+    assert owner.tick(87, None, 30000).state == "restored"
+
+
+def test_no_adoption_of_unowned_limit_even_if_equal_to_request():
+    for request in [6500, 9000, 30000]:
+        owner = Supervisor("pv", 30000, 30000, 3)
+        assert owner.tick(0, request, 6500) == Plan(None, None, "conflict")
+        assert owner.tick(1, request, 30000).command_watts is None
+
+
+def test_returning_hung_planner_cannot_race_watchdog_even_after_second_failure():
+    owner = Supervisor("pv", 30000, 30000, 3)
+    for offset in (0, 10):
+        assert owner.tick(offset, 9000, 30000).command_watts == 9000
+        for n in (1, 2, 3):
+            assert owner.tick(offset + n, None, 9000, "hang").state == "hang"
+        assert owner.tick(offset + 4, 7000, 9000).state == "checking"
+        assert owner.tick(offset + 5, None, 9000).command_watts == 30000
+        owner.tick(offset + 6, None, 30000)
+        assert owner.tick(offset + 7, None, 30000).state == "restored"
+        owner.tick(offset + 8, None, 30000)
+        owner.tick(offset + 9, None, 30000)
+
+
+def test_delayed_confirmation_cannot_create_a_late_sixty_second_lease():
+    planner = VenusPlanner(30000, 30000, device_ttl=60)
+    planner.tick(0, 30000)
+    for second in range(62):
+        if second in (0, 1):
+            assert planner.request(9000)
+        # The first command takes two seconds to confirm. The second request
+        # has extended ESS by one second when the original cap expires.
+        readback = 9000 if 2 <= second < 60 else 30000
+        proposed = planner.tick(second, readback)
+        assert proposed.command_watts == (9000 if second == 0 else None)
+    assert proposed == Plan(30000, None, "fallback")
