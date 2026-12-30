@@ -217,6 +217,20 @@ def check_meter_language(address):
         assert remote.GetValue() == "✳️ Експорт"
         assert item("/GenericInput/1/Value").GetValue() == -250
 
+        # A lost release must not block a second press. A late release
+        # must not switch the view back after another button was pressed.
+        today = item("/SwitchableOutput/output_2/State")
+        yesterday = item("/SwitchableOutput/output_3/State")
+        assert yesterday.SetValue(1) == 0 and yesterday.GetValue() == 1
+        assert selected.GetValue() == 1
+        assert today.SetValue(1) == 0 and selected.GetValue() == 0
+        assert yesterday.GetValue() == 0
+        assert yesterday.SetValue(0) == 0 and selected.GetValue() == 0
+        assert today.SetValue(0) == 0 and today.GetValue() == 0
+        for invalid in (True, False, -1, 2, 0.5, "1"):
+            assert yesterday.SetValue(invalid) != 0
+        assert selected.GetValue() == 0
+
         # VRM may retry a selection that the GX already applied. Even an
         # identical write needs a coherent reply, including unchanged rows.
         replies = []
@@ -233,7 +247,9 @@ def check_meter_language(address):
         )
         for period in (0, 1):
             if period:
+                received.clear()
                 assert selected.SetValue(period) == 0
+                assert received.wait(2)
             received.clear()
             assert selected.SetValue(dbus.Double(period)) == 0
             assert received.wait(2), "No panel snapshot for repeated selection"
@@ -254,7 +270,16 @@ def check_meter_language(address):
             for invalid in (bool(period), -1, 6, 0.5, "0"):
                 assert selected.SetValue(invalid) != 0
             assert selected.GetValue() == period
-        assert len(replies) == 2
+        assert len(replies) == 3
+        for _ in range(2):
+            received.clear()
+            assert yesterday.SetValue(1) == 0
+            assert received.wait(2)
+            assert replies[-1][dim]["Value"] == 1
+            name = "/SwitchableOutput/output_3/Settings/CustomName"
+            assert replies[-1][name]["Value"] == "2. Учора ●"
+            assert replies[-1]["/GenericInput/11/Settings/ShowUIInput"]["Value"] == 0
+        assert yesterday.SetValue(0) == 0
 
         # A dashboard that missed Today -> Yesterday still shows live
         # watts. Yesterday -> All time must hide them even though the GX

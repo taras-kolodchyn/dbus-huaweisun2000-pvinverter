@@ -1,7 +1,7 @@
-"""Huawei Smart Meter indicators and a display-only period selector."""
+"""Huawei Smart Meter indicators and display-only period buttons."""
 
 from . import __version__
-from .meter_energy import MeterEnergy, PERIODS, valid_period
+from .meter_energy import MeterEnergy, PERIODS
 
 SERVICE_NAME = "com.victronenergy.switch.huawei_smart_meter"
 GROUP = "Huawei Smart Meter"
@@ -12,6 +12,9 @@ LOCAL_AND_REMOTE = LOCAL | REMOTE
 REMOTE_OFFSET = 10
 SIGNED = (1, 2, 3, 4, 8)
 SELECTOR = "/SwitchableOutput/output_1/"
+BUTTONS = tuple(f"/SwitchableOutput/output_{i}/" for i in range(2, 2 + len(PERIODS)))
+BUTTON_INDEX = {button + "State": i for i, button in enumerate(BUTTONS)}
+MOMENTARY = 0
 DROPDOWN = 6
 
 # Keep channel numbers and discrete state codes stable across restarts.
@@ -44,6 +47,7 @@ ENERGY = {5: "Imported energy", 6: "Exported energy", 8: "Balance (+Imp / -Exp)"
 # Translate the display strings only. Period keys and state codes are stable.
 UKRAINIAN = {
     "Energy period": "Період обліку",
+    "Huawei · Energy period": "Huawei · Період обліку",
     "Today": "Сьогодні",
     "Yesterday": "Учора",
     "This week": "Цей тиждень",
@@ -116,9 +120,13 @@ def _input_value(index, value):
 
 
 def _remote_rows(items):
-    """Dynamic fields for the ten VRM rows, including hidden placeholders."""
+    """Echo the selection, active marker and all ten VRM rows on a press."""
     fields = ("Value", "Status", "Settings/PrimaryLabel", "Settings/ShowUIInput")
-    rows = {}
+    dim = SELECTOR + "Dimming"
+    rows = {dim: items[dim]}
+    for button in BUTTONS:
+        name = button + "Settings/CustomName"
+        rows[name] = items[name]
     for path, item in items.items():
         if path.startswith("/GenericInput/"):
             _, _, index, field = path.split("/", 3)
@@ -127,7 +135,7 @@ def _remote_rows(items):
     return rows
 
 
-def _selector_options(service):
+def _selector_options(service, change):
     # Older velib versions without grouped reads retain the normal selector.
     root = getattr(service, "root", None)
     if not hasattr(root, "GetItems"):
@@ -145,19 +153,13 @@ def _selector_options(service):
             "com.victronenergy.BusItem", in_signature="v", out_signature="i"
         )
         def SetValue(self, value):
-            period = unwrap_dbus_value(value)
-            if not valid_period(period):
-                return 2
-            if period != self.local_get_value():
+            requested = unwrap_dbus_value(value)
+            if requested != self.local_get_value():
                 return super().SetValue(value)
 
-            # velib skips the change callback on identical writes. A VRM
-            # retry can mean it missed the previous update. Echo one consistent
-            # view without a fake period transition, disk write or meter poll.
-            items = root.GetItems()
-            dim = SELECTOR + "Dimming"
-            root.ItemsChanged({dim: items[dim], **_remote_rows(items)})
-            return 0
+            # velib skips identical writes. Retry a press even if the
+            # previous release was lost, and validate equal values too.
+            return 0 if change(self.__dbus_object_path__, requested) else 2
 
     return {"itemtype": PeriodItem}
 
@@ -221,6 +223,8 @@ class MeterIndicators:
             self._refresh(relabel=True)
 
     def _add_selector(self):
+        # Keep the original index available to existing D-Bus/MQTT clients.
+        options = _selector_options(self._service, self._change_period)
         self._add_label(SELECTOR + "Name", "Energy period")
         self._add_label(SELECTOR + "Settings/CustomName", "Energy period")
         self._add_label(SELECTOR + "Settings/Labels", list(PERIODS))
@@ -231,7 +235,7 @@ class MeterIndicators:
             "Settings/Type": DROPDOWN,
             "Settings/ValidTypes": 1 << DROPDOWN,
             "Settings/Adjustable": 0,
-            "Settings/ShowUIControl": LOCAL_AND_REMOTE,
+            "Settings/ShowUIControl": 0,
         }.items():
             self._service.add_path(SELECTOR + suffix, value, writeable=False)
         # Victron dropdowns use Dimming for the selected zero-based label index.
@@ -240,10 +244,42 @@ class MeterIndicators:
             self._energy.period,
             writeable=True,
             onchangecallback=self._change_period,
-            **_selector_options(self._service),
+            **options,
         )
+        for index, button in enumerate(BUTTONS):
+            self._add_label(button + "Name", PERIODS[index])
+            self._add_label(button + "Settings/Group", "Huawei · Energy period")
+            for suffix, value in {
+                "Settings/CustomName": self._button_label(index),
+                "Settings/Type": MOMENTARY,
+                "Settings/ValidTypes": 1 << MOMENTARY,
+                "Settings/Adjustable": 0,
+                "Settings/ShowUIControl": LOCAL_AND_REMOTE,
+                "Status": 0,
+            }.items():
+                self._service.add_path(button + suffix, value, writeable=False)
+            self._service.add_path(
+                button + "State",
+                0,
+                writeable=True,
+                onchangecallback=self._change_period,
+                **options,
+            )
+
+    def _button_label(self, index):
+        # GX and VRM sort by display name. Keep the order stable in both languages.
+        label = f"{index + 1}. {self._translate(PERIODS[index])}"
+        return label + " ●" if self._energy.period == index else label
 
     def _change_period(self, path, value):
+        if path in BUTTON_INDEX:
+            if type(value) not in (int, float) or value not in (0, 1):
+                return False
+            if value == 0:
+                return True  # A late release must never change the period.
+            value = BUTTON_INDEX[path]
+        elif path != SELECTOR + "Dimming":
+            return False
         if not self._energy.select(value):
             return False
         self._refresh(period_selected=True)
@@ -341,10 +377,17 @@ class MeterIndicators:
         state = snapshot["State"]
         live = self._energy.period == 0
         available = live and state in ("online", "partial")
-        # Two columns of five must include the selector and partial history.
+        # Keep the measurements and partial history in two columns of five.
         # Keep the status channel valid even when its text shares the Hz card.
         combined = available and snapshot["Frequency"] is not None
         with self._service as paths:
+            if period_selected or relabel:
+                paths[SELECTOR + "Dimming"] = self._energy.period
+                for index, button in enumerate(BUTTONS):
+                    paths[button + "Settings/CustomName"] = self._button_label(index)
+                    # Recover from a missing release on the previous button.
+                    if period_selected and index != self._energy.period:
+                        paths[button + "State"] = 0
             if relabel:
                 for path, text in self._static_labels.items():
                     paths[path] = self._translate(text)

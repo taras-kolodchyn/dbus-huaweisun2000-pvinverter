@@ -146,11 +146,13 @@ Monitoring is **off by default**. Enable it only if the SUN2000 exposes a meter 
 sh /data/dbus-huaweisun2000-pvinverter/configure.sh --smart-meter indicators
 ```
 
-Open **Switches → Huawei Smart Meter → Energy period** on the GX display, in Remote Console or on the VRM dashboard. All three share the same selection.
+Open **Switches → Huawei · Energy period** on the GX display, in Remote Console or on the VRM dashboard. Tap the button below a numbered period. **●** marks the active choice. All three displays share the selection and show the results in **Huawei Smart Meter**. On the landscape GX display, swipe left from the readings to see the full button group.
 
 The panel follows **Settings → General → Language** on the GX. Select **Українська** to show Ukrainian labels on all three displays. The driver uses English for other languages or when the GX language is unavailable. There is no separate driver language setting. The driver reads `/Settings/Gui/Language` and updates labels when it changes, without restarting, polling the meter again or changing the selected period or history.
 
-Щоб увімкнути українські підписи, виберіть **Українська** в налаштуваннях мови Cerbo GX. На панелі **Huawei Smart Meter** у списку **Період обліку** доступні **Сьогодні**, **Учора**, **Цей тиждень**, **Цей місяць**, **Цей рік** і **За весь час**. Дати в історії показано у форматі ДД.ММ. Наприклад, **29.12 08:57–24:00 · Частково** означає, що перший збережений показ за 29 грудня отримано о 08:57. Дані до цього часу в підсумок не входять.
+Щоб увімкнути українські підписи, виберіть **Українська** в налаштуваннях мови Cerbo GX. Відкрийте **Перемикачі → Huawei · Період обліку**. На Cerbo проведіть ліворуч від показників до кнопок. Натисніть кнопку під назвою потрібного періоду — **Сьогодні**, **Учора**, **Цей тиждень**, **Цей місяць**, **Цей рік** або **За весь час**. У деяких версіях Victron кнопка має напис **Преса**. Крапка **●** позначає вибраний період.
+
+Показники залишаються в групі **Huawei Smart Meter**. Дати в історії показано у форматі ДД.ММ. Наприклад, **29.12 08:57–24:00 · Частково** означає, що перший збережений показ за 29 грудня отримано о 08:57. Дані до цього часу в підсумок не входять.
 
 | Energy period | What the panel shows |
 | --- | --- |
@@ -165,7 +167,7 @@ Only **Today** shows instantaneous measurements. Switching back restores the lat
 
 - Each live power row shows its own direction, **Import**, **Export** or **No net flow** at zero watts. A phase can export while the site imports overall.
 - A negative total, phase power or net energy balance has a green bullet and green text on the local GX display. VRM Switches shows a star (✳️), green on macOS. VRM Remote Console uses the same remote label and renders the star in its normal text color. A negative balance describes the selected period, even when the site is importing power right now.
-- In **Today**, **Grid frequency** shows the meter status beside the Hz reading. If frequency is unavailable, the **Meter** row shows the status on its own. This keeps the group within two columns of five on the landscape GX layout, including **Energy period** and **Energy history**.
+- In **Today**, **Grid frequency** shows the meter status beside the Hz reading. If frequency is unavailable, the **Meter** row shows the status on its own. This keeps the readings, including **Energy history**, within two columns of five on the landscape GX layout. The six buttons occupy a separate group.
 - Calendar periods use the GX time zone at driver startup. The driver uses GLib on Venus images without Python's `zoneinfo` and falls back to OS local time if neither can resolve the configured zone. Weeks begin on Monday. The driver subtracts the first paired counter reading at the start of a period from the latest reading. **All time** uses the meter's cumulative counters directly.
 - The driver saves the selected period and up to 370 daily opening readings in `/data/dbus-huaweisun2000-meter.json` outside the installation directory. It writes when a new day starts, the selection changes or a counter reset is confirmed. If storage fails, monitoring continues in memory. A change of source or time zone starts a new history.
 - Unavailable measurements disappear until valid data returns. Meter status stays visible in **Today** even during a loss of communication. These indicators do not add a grid tile or historical charts in VRM Advanced.
@@ -190,7 +192,12 @@ When there is no valid current sample, the panel uses the period name in place o
 
 The mode persists at `/Settings/HuaweiSUN2000/SmartMeter`. Changing it restarts the driver. Returning to mode `1` removes the indicators and keeps diagnostics available.
 
-In indicator mode the driver registers `com.victronenergy.switch.huawei_smart_meter` with read-only [Generic Inputs](https://github.com/victronenergy/venus/wiki/dbus#generic-input-api) and one [dropdown](https://www.victronenergy.com/media/pg/Cerbo_GX/en/the-user-interface.html). The only writable path on this service is `/SwitchableOutput/output_1/Dimming`, the zero-based period index (0–5) in the order above. It changes only the display period. LocalSettings assigns a separate `switch` device instance. No Node-RED flow or GUI patch is required. The driver creates no `grid` or `acload` service, changes no ESS settings and sends no Modbus writes. PV power, yield and inverter status keep their original sources.
+In indicator mode the driver registers `com.victronenergy.switch.huawei_smart_meter` with read-only [Generic Inputs](https://github.com/victronenergy/venus/wiki/dbus#generic-input-api) and six momentary buttons. Only the display period is writable.
+
+- `/SwitchableOutput/output_2/State` through `output_7/State` correspond to **Today** through **All time**, in the order above. A press (1) selects a period. A release (0) only clears the button, even if another period has since been selected.
+- Existing clients can still read or set `/SwitchableOutput/output_1/Dimming`, the zero-based index (0–5). The old dropdown is hidden on both interfaces. Use this index for the current selection because button states return to zero.
+
+LocalSettings assigns a separate `switch` device instance. No Node-RED flow or GUI patch is required. The driver creates no `grid` or `acload` service, changes no ESS settings and sends no Modbus writes. PV power, yield and inverter status keep their original sources.
 
 In `indicators` mode a single worker reads the inverter and meter in sequence on the existing connection. The GX can answer period requests while a read is pending. Until the next sample arrives, the display uses the latest available readings. On Venus OS with grouped D-Bus updates, each valid selection that reaches the driver republishes the values, labels, status and visibility of all ten VRM rows. This also works when the requested period is already active. A retry does not poll Huawei or rewrite history. Regular samples still send only changed fields.
 
@@ -202,7 +209,10 @@ After leaving Remote Console or upgrading the driver, **Switches** can keep an o
 
 На Mac активуйте вікно VRM, закрийте «Перемикачі» й відкрийте **Список пристроїв → Панель управління → Перемикачі**. Звірте «Період обліку» та підписи біля значень у кВт·год. Для цього не потрібно перезапускати драйвер або Cerbo.
 
-The driver cannot reconnect a stalled VRM panel or act on a click that never reaches the GX. To isolate a missed selection, compare the panel with `/SwitchableOutput/output_1/Dimming` on `com.victronenergy.switch.huawei_smart_meter`. On an existing [GX MQTT connection](https://github.com/victronenergy/dbus-flashmq#write-requests), monitor `W/<portal-id>/switch/<instance>/SwitchableOutput/output_1/Dimming` and the corresponding `N/` topic. Use the switch instance, which can differ from the PV instance. Pick a **different** period. A missing `W/` at the GX means the command did not reach the driver through that broker. If D-Bus and `N/` show the new index while VRM keeps the old one, refresh the client as described above.
+The driver cannot reconnect a stalled VRM panel or act on a click that never reaches the GX. To isolate a missed selection on an existing [GX MQTT connection](https://github.com/victronenergy/dbus-flashmq#write-requests), use the switch instance, which can differ from the PV instance.
+
+1. Select **Yesterday** from **Today**. Look for a press (1) and release (0) on `W/<portal-id>/switch/<instance>/SwitchableOutput/output_3/State`. A missing press at the GX means the command did not reach that broker.
+2. Check for index 1 on `N/<portal-id>/switch/<instance>/SwitchableOutput/output_1/Dimming` and on the same D-Bus path. If both report 1 while VRM keeps the old period, refresh the client as described above.
 
 #### Smart Meter diagnostics
 
@@ -496,7 +506,7 @@ The playground pins the simulator to Modbus unit `1` explicitly, while the real 
 The install integration test enables Smart Meter indicators in the test container.
 It checks that D-Bus reports 5800 W AC and 6200 W DC from the inverter alongside
 −1050 W in Huawei diagnostics and +1050 W on the meter display. It switches
-through all six periods over D-Bus, checks power directions, import, export, balance,
+through all six buttons over D-Bus, checks the active marker, power directions, import, export, balance,
 history labels and the assigned switch instance, and rejects an invalid index.
 Visual acceptance on a GX display and VRM requires a live installation.
 CI also runs a separate TCP compatibility test with the installed PyModbus library,

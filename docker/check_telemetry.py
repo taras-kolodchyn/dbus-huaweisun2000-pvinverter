@@ -24,6 +24,7 @@ PATHS = (
 INDICATOR_SERVICE = "com.victronenergy.switch.huawei_smart_meter"
 SELECTOR = "/SwitchableOutput/output_1/"
 PERIODS = ["Today", "Yesterday", "This week", "This month", "This year", "All time"]
+BUTTONS = tuple(f"/SwitchableOutput/output_{i}/" for i in range(2, 8))
 
 
 def validate_snapshot(snapshot):
@@ -47,7 +48,10 @@ def validate_snapshot(snapshot):
 def validate_indicators(values, period=0):
     if any(
         p.startswith(("/Ac/", "/Dc/", "/Role"))
-        or (p.startswith("/SwitchableOutput/") and not p.startswith(SELECTOR))
+        or (
+            p.startswith("/SwitchableOutput/")
+            and not p.startswith((SELECTOR, *BUTTONS))
+        )
         for p in values
     ):
         raise ValueError("Unexpected power or output path on indicator service")
@@ -73,13 +77,20 @@ def validate_indicators(values, period=0):
         SELECTOR + "Settings/Type": 6,
         SELECTOR + "Settings/ValidTypes": 64,
         SELECTOR + "Settings/Labels": PERIODS,
-        SELECTOR + "Settings/ShowUIControl": 6,
+        SELECTOR + "Settings/ShowUIControl": 0,
         SELECTOR + "Dimming": period,
         history + "Settings/ShowUIInput": 6 if visible else 0,
         history + "Settings/Labels": ["No data", "Partial"],
         history + "Value": int(partial),
         history + "Status": int(not visible),
     }
+    for i, button in enumerate(BUTTONS):
+        marker = " ●" if i == period else ""
+        expected[button + "State"] = 0
+        expected[button + "Settings/Group"] = "Huawei · Energy period"
+        expected[button + "Settings/Type"] = 0
+        expected[button + "Settings/ShowUIControl"] = 6
+        expected[button + "Settings/CustomName"] = f"{i + 1}. {PERIODS[i]}{marker}"
     imported, exported, balance = (678.9, 123.45, 555.45) if period == 5 else (0, 0, 0)
     for index, value in enumerate(
         (1, 1050, 800, 500, -250, imported, exported, 50.01, balance)
@@ -124,23 +135,26 @@ def validate_indicators(values, period=0):
         cards = sum(
             bool(value & flag)
             for path, value in values.items()
-            if path.endswith(("/Settings/ShowUIInput", "/Settings/ShowUIControl"))
+            if path.endswith("/Settings/ShowUIInput")
         )
         if cards > 10:
             raise ValueError(f"Too many cards for two GX columns: {cards}")
 
 
 def check_periods(bus, display):
-    """Exercise the virtual dropdown only on the disposable simulator."""
+    """Exercise the momentary buttons only on the disposable simulator."""
     write = bus.get_object(
         INDICATOR_SERVICE, SELECTOR + "Dimming", introspect=False
     ).get_dbus_method("SetValue", "com.victronenergy.BusItem")
     items = display.get_dbus_method("GetItems", "com.victronenergy.BusItem")
     if write(6, timeout=3) == 0:
-        raise ValueError("Dropdown accepted an out-of-range period")
+        raise ValueError("Hidden selector accepted an out-of-range period")
     for period in (1, 5, 0, 2, 3, 4, 0):
-        if write(period, timeout=3) != 0:
-            raise ValueError(f"Dropdown rejected {PERIODS[period]}")
+        press = bus.get_object(
+            INDICATOR_SERVICE, BUTTONS[period] + "State", introspect=False
+        ).get_dbus_method("SetValue", "com.victronenergy.BusItem")
+        if press(1, timeout=3) != 0 or press(0, timeout=3) != 0:
+            raise ValueError(f"Button rejected {PERIODS[period]}")
         values = {p: item["Value"] for p, item in items(timeout=3).items()}
         validate_indicators(values, period)
         for index in (5, 6, 8, 18):

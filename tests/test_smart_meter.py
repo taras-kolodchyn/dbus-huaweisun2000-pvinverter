@@ -535,8 +535,16 @@ def test_two_columns_include_history_status_and_all_measurements(flag):
             for p, value in paths.items()
             if p.endswith("/Settings/ShowUIInput") and value & flag
         ]
-        assert paths[selector + "Settings/ShowUIControl"] & flag
-        assert len(cards) + 1 <= 10
+        controls = [
+            p.removesuffix("Settings/ShowUIControl")
+            for p, value in paths.items()
+            if p.endswith("/Settings/ShowUIControl") and value & flag
+        ]
+        assert len(controls) == 6
+        assert {paths[p + "Settings/Group"] for p in controls} == {
+            "Huawei · Energy period"
+        }
+        assert len(cards) <= 10
         assert len(set(cards)) == len(cards)
         return set(cards)
 

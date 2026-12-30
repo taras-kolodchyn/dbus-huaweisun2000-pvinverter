@@ -461,16 +461,18 @@ def test_indicator_service_reuses_samples_and_only_period_is_writable(
     assert ui.paths["/ProductId"] == 0xC069
     assert ui.paths["/CustomName"] == "Huawei Smart Meter"
     selector = "/SwitchableOutput/output_1/"
+    buttons = [f"/SwitchableOutput/output_{i}/" for i in range(2, 8)]
+    commands = {selector + "Dimming", *(p + "State" for p in buttons)}
     for path, meta in ui.meta.items():
         assert not path.startswith(("/Ac", "/Dc", "/Role", "/Settings"))
-        if path == selector + "Dimming":
+        if path in commands:
             assert meta["writeable"] and callable(meta["onchangecallback"])
             continue
         assert not meta["writeable"] and meta["onchangecallback"] is None
     assert ui.paths[selector + "Settings/Type"] == 6
     assert ui.paths[selector + "Settings/ValidTypes"] == 64
     assert ui.paths[selector + "Settings/Group"] == ui.paths["/CustomName"]
-    assert ui.paths[selector + "Settings/ShowUIControl"] == 6
+    assert ui.paths[selector + "Settings/ShowUIControl"] == 0
     assert ui.paths[selector + "Dimming"] == 0
     assert ui.paths[selector + "Settings/Labels"] == [
         "Today",
@@ -480,6 +482,13 @@ def test_indicator_service_reuses_samples_and_only_period_is_writable(
         "This year",
         "All time",
     ]
+    for p, label in zip(buttons, ui.paths[selector + "Settings/Labels"]):
+        assert ui.paths[p + "Name"] == label
+        assert ui.paths[p + "Settings/ShowUIControl"] == 6
+        assert ui.paths[p + "Settings/Type"] == 0
+        assert ui.paths[p + "Settings/ValidTypes"] == 1
+        assert ui.paths[p + "State"] == 0
+        assert ui.paths[p + "Settings/Group"] == "Huawei · Energy period"
     assert not any(key.startswith("/GenericInput") for key in services[pv_name].paths)
     state = "/GenericInput/0/"
     total = "/GenericInput/1/"
@@ -498,10 +507,28 @@ def test_indicator_service_reuses_samples_and_only_period_is_writable(
     (language_changed,) = settings.watch_gui_language.call_args.args
     language_changed("uk")
     assert ui.paths[selector + "Settings/Labels"][0] == "Сьогодні"
+    assert ui.paths[buttons[0] + "Settings/CustomName"] == "1. Сьогодні ●"
+    assert ui.paths[buttons[1] + "Settings/Group"] == "Huawei · Період обліку"
     assert ui.paths[total + "Settings/PrimaryLabel"] == "Імпорт"
     assert ui.paths[total + "Value"] == 350
     language_changed("en")
     assert ui.paths[selector + "Settings/Labels"][0] == "Today"
+    assert connector.calls == 2 and read.call_count == 1
+    for i, p in enumerate(buttons):
+        key = p + "State"
+        press = ui.meta[key]["onchangecallback"]
+        assert press(key, 1.0)
+        assert ui.paths[selector + "Dimming"] == i
+        label = ui.paths[p + "Name"]
+        assert ui.paths["/GenericInput/5/Settings/PrimaryLabel"] == label
+        names = [ui.paths[b + "Settings/CustomName"] for b in buttons]
+        assert names == sorted(names)
+        assert names[i] == f"{i + 1}. {label} ●"
+        assert sum(name.endswith("●") for name in names) == 1
+        assert press(key, 0)
+        assert ui.paths[selector + "Dimming"] == i
+        for invalid in (True, False, 2, -1, "1", 0.5, None):
+            assert not press(key, invalid)
     assert connector.calls == 2 and read.call_count == 1
     dim = selector + "Dimming"
     change = ui.meta[dim]["onchangecallback"]
