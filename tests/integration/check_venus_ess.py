@@ -4,7 +4,6 @@ import csv
 from concurrent.futures import ThreadPoolExecutor
 import io
 from pathlib import Path
-import subprocess
 import sys
 import threading
 import time
@@ -13,75 +12,112 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 import dbus
-from dbus.mainloop.glib import DBusGMainLoop
 from gi.repository import GLib
 
 sys.path.insert(0, "/opt/victronenergy/dbus-systemcalc-py/ext/velib_python")
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "tools"))
 
 from ve_utils import unwrap_dbus_value  # noqa: E402
-from vedbus import VeDbusItemExport, VeDbusService  # noqa: E402
-from simulate_venus_ess import VenusPlanner  # noqa: E402
+from vedbus import VeDbusService  # noqa: E402
+from simulate_dbus_power_limit import (  # noqa: E402
+    BUS_ITEM,
+    DIAG,
+    LIMIT,
+    SERVICE,
+    power_limit_lab,
+    private_bus,
+)
 
-BUS_ITEM = "com.victronenergy.BusItem"
-SERVICE = "com.victronenergy.pvinverter.simulation"
-LIMIT = "/Ac/PowerLimit"
 
-
-def check(address):
-    # Never use an inherited session address or the system bus.
-    server = dbus.bus.BusConnection(address)
-    client = dbus.bus.BusConnection(address)
-    planner = VenusPlanner(30000, 30000)
-
-    class LimitItem(VeDbusItemExport):
-        # The normal change callback skips identical writes and echoes new
-        # values immediately. Here only simulated readback updates GetValue.
-        @dbus.service.method(BUS_ITEM, in_signature="v", out_signature="i")
-        def SetValue(self, value):
-            return 0 if planner.request(unwrap_dbus_value(value)) else 2
-
-    service = VeDbusService(SERVICE, bus=server, register=False)
-    service.add_path("/Ac/MaxPower", 30000)
-    service.add_path("/Ac/Power", 12000)
-    service.add_path(LIMIT, None, writeable=True, itemtype=LimitItem)
-    service.register()
-
-    def item(path):
-        return dbus.Interface(client.get_object(SERVICE, path), BUS_ITEM)
-
-    loop = GLib.MainLoop()
-    worker = threading.Thread(target=loop.run, daemon=True)
-    worker.start()
-    try:
+def check_power_limit():
+    with power_limit_lab() as (item, step):
         limit = item(LIMIT)
+        power = item("/Ac/Power")
+        state = item(DIAG + "State")
+        target = item(DIAG + "TargetWatts")
+        assert item("/Connected").GetValue() == 0
         assert item("/Ac/MaxPower").GetValue() == 30000
-        assert item("/Ac/Power").SetValue(9000) != 0
-        assert limit.SetValue(9000) != 0  # No initial feedback yet.
-        planner.tick(0, 30000)
-        service[LIMIT] = 30000
-        for invalid in (-1, 30001, True, "9000", float("nan")):
-            assert limit.SetValue(invalid) != 0
+        assert unwrap_dbus_value(power.GetValue()) is None
+        assert unwrap_dbus_value(limit.GetValue()) is None
+        assert limit.SetValue(9000) != 0
+        step()  # First sample at second 0.
+        assert item("/Connected").GetValue() == 1
+        assert item("/Ac/StatusCode").GetValue() == item("/StatusCode").GetValue() == 7
+        assert item("/Ac/MaxPower").GetValue() == 30000
+        assert item("/Ac/NumberOfPhases").GetValue() == 3
+        assert item("/Ac/L1/Power").GetValue() == 4000
+        assert item("/Mgmt/Connection").GetValue() == "Simulation only"
+        for path in ("/Ac/Power", "/Ac/MaxPower", "/Connected", DIAG + "TargetWatts"):
+            assert item(path).SetValue(9000) != 0
+        for bad in (
+            -1,
+            30001,
+            True,
+            "9000",
+            float("nan"),
+            float("inf"),
+            dbus.Array([], signature="i"),
+        ):
+            assert limit.SetValue(bad) == 2
+        confirmed = threading.Event()
+
+        def on_change(changes):
+            if LIMIT in changes and changes[LIMIT]["Value"] == 9000:
+                confirmed.set()
+
+        subscription = item("/").connect_to_signal("ItemsChanged", on_change)
         assert limit.SetValue(dbus.Double(9000)) == 0
         assert limit.GetValue() == 30000
-        assert planner.tick(0, 30000).command_watts == 9000
-        service[LIMIT] = 9000
-        assert limit.GetValue() == 9000
-        assert item("/Ac/Power").GetValue() == 12000
-        for second in range(1, 65):
-            if second == 5:
-                assert limit.SetValue(9000) == 0  # Identical to GetValue.
-            assert planner.tick(second, 9000).target_watts == 9000
-        assert planner.tick(65, 9000).command_watts == 30000
-        planner.tick(66, None)
-        service[LIMIT] = None
+        step()
+        assert target.GetValue() == 9000
+        assert limit.GetValue() == 30000 and power.GetValue() == 12000
+        assert not confirmed.is_set()
+        step()
+        assert confirmed.wait(2)
+        subscription.remove()
+        assert limit.GetValue() == 9000 and power.GetValue() == 11850
+        assert limit.GetText() == "9000 W"
+        for second in range(3, 66):
+            if second == 6:
+                assert limit.SetValue(9000) == 0  # Same value renews the request.
+            if second == 65:
+                assert limit.SetValue(-1) == 2  # Rejection must not renew it.
+            step()
+        assert limit.GetValue() == 9000 and power.GetValue() == 9000
+        step()
+        assert state.GetValue() == "fallback"
+        assert limit.GetValue() == 30000 and power.GetValue() == 9000
+        assert limit.SetValue(0) == 0
+        step()
+        step()
+        assert limit.GetValue() == 0
+        step(online=False)
+        assert item("/Connected").GetValue() == 0
         assert unwrap_dbus_value(limit.GetValue()) is None
-        assert limit.SetValue(0) != 0
-    finally:
-        loop.quit()
-        worker.join(timeout=2)
-        client.close()
-        server.close()
+        assert unwrap_dbus_value(power.GetValue()) is None
+        assert limit.SetValue(0) == 2
+        step()
+        assert state.GetValue() == "checking"
+        assert limit.SetValue(8000) == 2
+        for _ in range(4):
+            step()
+        assert state.GetValue() == "idle"
+        assert limit.GetValue() == 30000
+        assert unwrap_dbus_value(target.GetValue()) is None
+
+    with power_limit_lab(ceiling=11000) as (item, step):
+        limit = item(LIMIT)
+        step()
+        assert limit.SetValue(15000) == 0
+        step()
+        assert item(DIAG + "TargetWatts").GetValue() == limit.GetValue() == 11000
+        assert limit.SetValue(7000) == 0
+        for _ in range(4):
+            step(refuse=True)
+        assert item(DIAG + "State").GetValue() == "unconfirmed"
+        assert item(DIAG + "ReadbackWatts").GetValue() == 11000
+        assert unwrap_dbus_value(limit.GetValue()) is None
+        assert limit.SetValue(9000) == 2
 
 
 def check_shadow(address):
@@ -339,22 +375,11 @@ def check_slow_reads(address):
 
 
 def main():
-    DBusGMainLoop(set_as_default=True)
-    with subprocess.Popen(
-        ["dbus-daemon", "--session", "--nofork", "--print-address=1"],
-        stdout=subprocess.PIPE,
-        text=True,
-    ) as daemon:
-        try:
-            address = daemon.stdout.readline().strip()
-            if not address.startswith("unix:"):
-                raise RuntimeError("Expected a private Unix D-Bus address")
-            check(address)
-            check_shadow(address)
-            check_meter_language(address)
-            check_slow_reads(address)
-        finally:
-            daemon.terminate()
+    check_power_limit()
+    with private_bus() as address:
+        check_shadow(address)
+        check_meter_language(address)
+        check_slow_reads(address)
 
 
 if __name__ == "__main__":

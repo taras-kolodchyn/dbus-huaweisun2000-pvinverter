@@ -440,20 +440,42 @@ The analyzer expects the 30 kW trial with a 10% reduction, gradients of 0.5 and 
 
 Check `issues` and `profiles` before using the results. Incomplete or inconsistent evidence prevents calibration. For each usable leg, the analyzer fits a delay at the configured slope using sample completion times. It skips profiles without an intermediate power measurement or with a root mean square error above the target tolerance. The simulator uses the measured acknowledgement, first limit read rounded up to whole seconds and fitted delay. These estimates include polling latency. The simulator keeps the synthetic loads, independent ceiling and confirmation window.
 
-#### Optional private D-Bus check
+#### Test `/Ac/PowerLimit` on a private D-Bus
 
-With the project's Venus Docker image already cached, run the integration check on a fresh private bus. It exercises repeated `SetValue` calls, invalid input, readback, expiry and link loss. The simulated item handles each call because the normal change callback skips identical values.
+The [test tool](tools/simulate_dbus_power_limit.py) runs the driver's PV service with an in-memory inverter and a second D-Bus connection acting as ESS. Each run creates and stops its own private daemon. Only this simulation exports a writable `/Ac/PowerLimit`. The installed driver, including Shadow Mode, keeps the path absent as required by the [Victron PV inverter interface](https://github.com/victronenergy/venus/wiki/dbus#pv-inverters) for devices without active control. There is no switch to enable it on a GX.
 
-The check also runs the driver with synthetic PV and meter inputs, verifies that Shadow Mode rejects writes, captures a paired reading and replays it offline.
-
-On the same private bus, the check switches the GX language between Ukrainian and English and verifies that the daily panel has no writable controls. It reads the panel while each simulated Modbus request is pending, then checks offline backoff and recovery.
+Run from the repository root with the Venus image already cached. The container has no network, host D-Bus socket or writable checkout.
 
 ```bash
-docker run --rm --pull=never --network none --read-only --tmpfs /tmp --tmpfs /run \
-  -v "$PWD:/workspace:ro" -w /workspace --entrypoint python3 \
-  victronenergy/venus-docker:latest@sha256:41432b730af7e3cb1268713e1f17bf12561d1b662f1b82520b52a9daafdd2882 \
-  -B tests/integration/check_venus_ess.py
+run_venus_test() {
+  docker run --rm --pull=never --network none --read-only --tmpfs /tmp --tmpfs /run \
+    -v "$PWD:/workspace:ro" -w /workspace --entrypoint python3 \
+    victronenergy/venus-docker:latest@sha256:41432b730af7e3cb1268713e1f17bf12561d1b662f1b82520b52a9daafdd2882 \
+    -B "$@"
+}
+run_venus_test tools/simulate_dbus_power_limit.py
+run_venus_test tools/simulate_dbus_power_limit.py --available-watts 14000 --gradient 5 \
+  --ceiling-watts 11000 --request 1 9000 --request 6 9000
+run_venus_test tools/simulate_dbus_power_limit.py --ceiling-watts 11000 --retained-limit
+run_venus_test tests/integration/check_venus_ess.py
 ```
+
+Each `--request SECOND WATTS` sends one `SetValue` call before that simulated second's poll. Second 0 is reserved for the initial sample. Supply at most one call per second. The default requests 9,000 W at seconds 1 and 6. The CSV comes from D-Bus reads on the client connection.
+
+| Second | ESS request | Target | `/Ac/PowerLimit` | `/Ac/Power` | Event |
+| ---: | ---: | ---: | ---: | ---: | --- |
+| 1 | 9,000 W | 9,000 W | 30,000 W | 12,000 W | Request accepted |
+| 2 | — | 9,000 W | 9,000 W | 11,850 W | First matching readback |
+| 6 | 9,000 W | 9,000 W | 9,000 W | 11,250 W | Same value renews the deadline |
+| 21 | — | 9,000 W | 9,000 W | 9,000 W | Modeled generation reaches the target |
+| 66 | — | 30,000 W | 30,000 W | 9,000 W | 60 seconds since the last valid request |
+
+- The limit is one total in watts across three phases. `SetValue` returns 0 for an accepted request, including zero watts. Invalid values and requests without usable feedback return 2. A repeated valid value renews the deadline even if it equals the current reading.
+- `GetValue` reports simulated readback. The path is invalid before the first sample, during outages and recovery, and after a confirmation failure. Read-only `/Diagnostics/PowerLimit/` paths expose `RequestWatts`, `TargetWatts`, `CommandWatts`, `ReadbackWatts` and `State`. Commands only affect the model in memory.
+- The shared model assumes one-second readback, a 30-second hold on increases, a 10-second device timer and a default 0.5%/s power ramp. The second example falls back to the independent 11,000 W ceiling. The timer and ramp are assumptions. This check does not run the Venus 3.90 ESS controller or establish Huawei firmware behavior.
+- With `--retained-limit` the model ignores timer expiry. At second 66 the planner requests an explicit release to 11,000 W while `/Ac/PowerLimit` still reads 9,000 W. Readback confirms 11,000 W at second 67. In this case a release request at the 60-second deadline cannot demonstrate confirmed fallback within 60 seconds.
+
+The integration check covers D-Bus change signals, zero and repeated requests, invalid input, expiry, link loss, recovery and refusal. It also checks read-only Shadow Mode, capture and replay, GX language changes, the daily meter panel and slow polling. Expected warnings come from simulated polling failures.
 
 ### AC-coupled load rejection on AC-Out-1
 

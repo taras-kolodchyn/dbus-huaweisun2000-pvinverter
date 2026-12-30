@@ -221,6 +221,55 @@ class Supervisor:
         return plan
 
 
+class SimulatedInverter:
+    """Hidden plant shared by the CSV scenarios and the private D-Bus service."""
+
+    def __init__(
+        self,
+        rating,
+        ceiling,
+        available,
+        gradient,
+        *,
+        device_ttl=10,
+        retained_limit=False,
+        readback_delay=1,
+        response_delay=0,
+    ):
+        if not 0 <= available <= rating or not 0 < gradient <= 100:
+            raise ValueError("Invalid available power or gradient")
+        self.available = available
+        self.ramp = rating * gradient / 100
+        self.power = min(available, ceiling)
+        self.limit = self.visible = self.ceiling = ceiling
+        self.visible_at = self.ramp_start = 0
+        self.expires = None
+        self.device_ttl = device_ttl
+        self.retained_limit = retained_limit
+        self.readback_delay = readback_delay
+        self.response_delay = response_delay
+
+    def observe(self, second):
+        # Time passes even when the controller cannot see the device.
+        if second == self.expires and not self.retained_limit:
+            self.limit = self.visible = self.ceiling
+            self.ramp_start = second
+        if second >= self.visible_at:
+            self.visible = self.limit
+        return self.visible
+
+    def advance(self, second, command):
+        if command is not None:
+            if self.limit != command:
+                self.limit = command
+                self.visible_at = second + self.readback_delay
+                self.ramp_start = second + self.response_delay
+            self.expires = second + self.device_ttl
+        target = min(self.available, self.limit)
+        step = self.ramp * max(0, min(1, second + 1 - self.ramp_start))
+        self.power += max(-step, min(step, target - self.power))
+
+
 class Sample(NamedTuple):
     second: int
     request_watts: int | None
@@ -262,8 +311,16 @@ def simulate(
     if not 0 <= ack_delay <= 60:
         raise ValueError("Invalid acknowledgement delay")
     readback_delay = max(readback_delay, math.ceil(ack_delay))
-    if not 0 <= available_watts <= max_watts or not 0 < gradient <= 100:
-        raise ValueError("Invalid available power or gradient")
+    inverter = SimulatedInverter(
+        max_watts,
+        ceiling,
+        available_watts,
+        gradient,
+        device_ttl=device_ttl,
+        retained_limit=retained_limit,
+        readback_delay=readback_delay,
+        response_delay=response_delay,
+    )
     if scenario not in SCENARIOS:
         raise ValueError("Unknown scenario")
     request = ess_request(loads, regulation, max_watts)
@@ -278,22 +335,14 @@ def simulate(
     elif scenario == "late-disconnect":
         deadline = max(heartbeats) + ESS_TIMEOUT
         offline = range(deadline - 1, deadline + 1)
-    ramp = max_watts * gradient / 100
-    power = min(available_watts, ceiling)
-    limit = visible = ceiling
-    visible_at = ramp_start = 0
-    expires = None
     ack_at = hung_planner = None
     for second in range(max(heartbeats) + ESS_TIMEOUT + 10):
-        # Hidden plant state continues to evolve even with the link down.
-        if second == expires and not retained_limit:
-            limit = visible = ceiling
-            ramp_start = second
+        visible = inverter.observe(second)
         if scenario == "conflict" and second == 34:
-            limit = visible = min(6500, request - 1) if request else 1
-            expires = None
-        if second >= visible_at:
-            visible = limit
+            visible = min(6500, request - 1) if request else 1
+            inverter.limit = inverter.visible = visible
+            inverter.expires = None
+        power = inverter.power
         online = second not in offline
         incoming = request if second in heartbeats else None
         readback = visible if online else None
@@ -311,21 +360,13 @@ def simulate(
             *plan,
             ack_delay if second == ack_at and online else None,
             readback,
-            limit,
+            inverter.limit,
             round(power, 3),
             *(round(load - power / 3, 3) for load in loads),
         )
         if plan.command_watts is not None and scenario != "lost-ack":
             ack_at = second + max(1, math.ceil(ack_delay))
-        if plan.command_watts is not None and scenario != "refusal":
-            if limit != plan.command_watts:
-                limit = plan.command_watts
-                visible_at = second + readback_delay
-                ramp_start = second + response_delay
-            expires = second + device_ttl
-        target = min(available_watts, limit)
-        step = ramp * max(0, min(1, second + 1 - ramp_start))
-        power += max(-step, min(step, target - power))
+        inverter.advance(second, None if scenario == "refusal" else plan.command_watts)
 
 
 def main():
