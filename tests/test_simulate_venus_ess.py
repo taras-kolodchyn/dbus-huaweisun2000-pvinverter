@@ -9,7 +9,7 @@ import pytest
 TOOLS = Path(__file__).resolve().parents[1] / "tools"
 sys.path.insert(0, str(TOOLS))
 
-from simulate_venus_ess import Plan, VenusPlanner, simulate  # noqa: E402
+from simulate_venus_ess import Plan, Recovery, VenusPlanner, simulate  # noqa: E402
 
 
 def test_least_loaded_phase_vs_total_at_full_battery():
@@ -66,12 +66,174 @@ def test_missing_link_expires_device_limit_and_discards_old_requests():
     assert rows[40].command_watts == 9000
 
 
+@pytest.mark.parametrize(
+    "scenario,first_poll", [("disconnect", 36), ("reboot", 36), ("hang", 24)]
+)
+def test_independent_recovery_releases_sticky_limit_once_after_two_observations(
+    scenario, first_poll
+):
+    rows = run_scenario(
+        "--scenario", scenario, "--retained-limit", "--ceiling-watts", "11000"
+    )
+    assert all(not r["command_watts"] for r in rows[21 : first_poll + 1])
+    assert rows[first_poll]["readback_watts"] == "9000"
+    assert rows[first_poll + 1]["state"] == "restore"
+    assert rows[first_poll + 1]["command_watts"] == "11000"
+    assert rows[first_poll + 3]["state"] == "restored"
+    assert all(not r["command_watts"] for r in rows[first_poll + 2 : 40])
+    assert rows[40]["command_watts"] == "9000"
+
+
+def test_external_cap_during_outage_is_never_overwritten():
+    rows = run_scenario("--scenario", "conflict", "--retained-limit")
+    assert rows[36]["readback_watts"] == "6500"
+    assert rows[40]["state"] == "conflict"
+    assert all(not r["command_watts"] for r in rows[21:])
+
+
+def test_conflict_scenario_respects_small_ratings_and_nondefault_ceiling():
+    rows = list(
+        simulate(
+            scenario="conflict",
+            max_watts=5000,
+            ceiling_watts=4000,
+            available_watts=3500,
+            loads=(900, 1100, 1200),
+        )
+    )
+    assert 0 <= rows[36].readback_watts < 2700
+    assert rows[36].state == "conflict"
+    assert all(not r.command_watts for r in rows[21:])
+
+
+def test_timeout_prevents_silent_retries_if_confirmation_arrives_too_late():
+    rows = run_scenario("--readback-delay", "4", "--confirmation-seconds", "3")
+    assert rows[3]["state"] == "unconfirmed"
+    assert rows[4]["readback_watts"] == "9000"
+    assert all(not r["command_watts"] for r in rows[1:])
+
+
+def test_late_disconnect_with_sticky_limit_needs_a_verified_release():
+    rows = run_scenario("--scenario", "late-disconnect", "--retained-limit")
+    assert rows[80]["model_limit_watts"] == "9000"
+    assert rows[82]["command_watts"] == "30000"
+    assert rows[84]["state"] == "restored"
+
+
+def test_restart_during_release_cannot_replay_or_confirm_stale_data():
+    record = Recovery.checkpoint("inverter", 11000, 0, 10)
+    recovery = Recovery(record, "inverter", 11000)
+    assert recovery.tick(21, 0).command_watts is None
+    assert recovery.tick(22, 0).command_watts == 11000
+    restarted = Recovery(recovery.record, "inverter", 11000)
+    assert restarted.tick(23, 0).command_watts is None
+    assert restarted.tick(24, 11000).state == "restoring"
+    assert restarted.tick(25, None).state == "offline"
+    assert restarted.tick(26, 11000).state == "restoring"
+    assert restarted.tick(27, 11000).state == "restored"
+    assert restarted.record is None
+
+
+def test_cached_original_before_delayed_apply_cannot_clear_recovery_record():
+    recovery = Recovery(Recovery.checkpoint("pv", 30000, 9000, 10), "pv", 30000)
+    assert recovery.tick(11, 30000).state == "checking"
+    assert recovery.tick(12, 30000).state == "checking"
+    assert recovery.tick(13, 9000).command_watts is None
+    assert recovery.tick(14, 9000).command_watts == 30000
+
+
+def test_unconfirmed_change_never_rearms_after_a_simulated_reboot():
+    rows = run_scenario(
+        "--scenario", "reboot", "--readback-delay", "6", "--retained-limit"
+    )
+    assert rows[3]["state"] == "unconfirmed"
+    assert rows[36]["readback_watts"] == "9000"
+    assert all(not row["command_watts"] for row in rows[4:])
+    assert rows[40]["state"] == "conflict"
+
+
+def test_unverified_release_times_out_without_retrying():
+    recovery = Recovery(Recovery.checkpoint("pv", 30000, 0, 20), "pv", 30000)
+    recovery.tick(22, 0)
+    assert recovery.tick(23, 0).command_watts == 30000
+    assert recovery.tick(28, 0) == Plan(None, None, "restore-unverified")
+    assert recovery.record
+
+
+def test_missing_or_untrusted_recovery_records_block_any_release():
+    for record in (
+        None,
+        "invalid",
+        "{}",
+        Recovery.checkpoint("other", 30000, 9000, 90),
+        Recovery.checkpoint("pv", 12000, 9000, 90),
+        Recovery.checkpoint("pv", 30000, 9000, 10),
+        Recovery.checkpoint("pv", 30000, 9000, 110),
+    ):
+        recovery = Recovery(record, "pv", 30000)
+        assert recovery.tick(100, 9000) == Plan(None, None, "conflict")
+        assert recovery.tick(101, 9000) == Plan(None, None, "conflict")
+
+
 def test_unconfirmed_command_stops_even_repeated_requests():
     rows = list(simulate(scenario="refusal"))
     assert rows[0].command_watts == 9000
-    assert all(r.state == "unconfirmed" and r.command_watts is None for r in rows[1:])
+    assert rows[1].state == rows[2].state == "confirming"
+    assert all(r.command_watts is None for r in rows[1:])
+    assert all(r.state == "unconfirmed" for r in rows[3:])
     assert rows[20].request_watts == 9000
     assert rows[20].readback_watts == 30000
+
+
+def test_old_readback_can_arrive_before_confirmation_without_a_second_command():
+    planner = VenusPlanner(30000, 30000)
+    planner.tick(0, 30000)
+    assert planner.request(9000)
+    assert planner.tick(0, 30000).command_watts == 9000
+    assert planner.tick(1, 30000) == Plan(9000, None, "confirming")
+    assert planner.request(8000)
+    assert planner.tick(2, 30000) == Plan(8000, None, "confirming")
+    assert planner.tick(3, 9000) == Plan(8000, 8000, "steady")
+    assert planner.tick(4, 6500).state == "unconfirmed"
+    assert not planner.request(9000)
+
+
+def run_scenario(*args):
+    result = subprocess.run(
+        [sys.executable, "-I", "-S", str(TOOLS / "simulate_venus_ess.py"), *args],
+        capture_output=True,
+        text=True,
+    )
+    assert result.returncode == 0, result.stderr
+    return list(csv.DictReader(io.StringIO(result.stdout)))
+
+
+def test_delays_affect_independent_signals_without_restarting_the_ramp_on_renewal():
+    rows = run_scenario("--readback-delay", "2", "--response-delay", "1.5")
+    assert rows[1]["readback_watts"] == "30000"
+    assert float(rows[1]["model_power_watts"]) == 12000
+    assert rows[2]["readback_watts"] == "9000"
+    assert float(rows[2]["model_power_watts"]) == 11925
+    assert rows[5]["command_watts"] == "9000"
+    assert float(rows[6]["model_power_watts"]) == 11325
+    assert float(rows[22]["model_power_watts"]) == 9000
+
+
+def test_delayed_ack_precedes_readback_and_cannot_confirm_a_limit():
+    rows = run_scenario("--ack-delay", "0.4", "--readback-delay", "3")
+    assert rows[1]["ack_elapsed_s"] == "0.4"
+    assert rows[1]["readback_watts"] == "30000"
+    assert rows[2]["state"] == "confirming"
+    assert rows[3]["readback_watts"] == "9000"
+    assert all(not r["command_watts"] for r in rows[1:5])
+
+
+def test_lost_ack_does_not_duplicate_a_command_confirmed_by_readback():
+    rows = run_scenario("--scenario", "lost-ack", "--readback-delay", "2")
+    assert all(not r["ack_elapsed_s"] for r in rows[:5])
+    assert all(not r["command_watts"] for r in rows[1:5])
+    assert rows[2]["state"] == "steady"
+    assert rows[2]["readback_watts"] == "9000"
 
 
 def test_disconnect_one_second_before_ess_timeout_never_extends_device_lease():
@@ -79,7 +241,9 @@ def test_disconnect_one_second_before_ess_timeout_never_extends_device_lease():
     assert rows[79].state == rows[80].state == "offline"
     assert rows[79].model_limit_watts == 9000
     assert rows[80].model_limit_watts == rows[81].readback_watts == 10500
-    assert rows[81].state == "idle"
+    assert rows[81].state == "checking"
+    assert rows[82].state == "restored"
+    assert rows[83].state == "idle"
 
 
 def test_heartbeat_off_the_refresh_schedule_aligns_last_renewal_to_ess_deadline():
@@ -160,24 +324,7 @@ def test_invalid_scenarios(options):
 
 
 def test_cli_without_dbus_or_modbus():
-    result = subprocess.run(
-        [
-            sys.executable,
-            "-I",
-            "-S",
-            str(TOOLS / "simulate_venus_ess.py"),
-            "--gradient",
-            "5",
-            "--loads",
-            "4000",
-            "5000",
-            "3000",
-        ],
-        capture_output=True,
-        text=True,
-        check=True,
-    )
-    rows = list(csv.DictReader(io.StringIO(result.stdout)))
+    rows = run_scenario("--gradient", "5", "--loads", "4000", "5000", "3000")
     assert rows[0]["command_watts"] == "9000"
     assert rows[1]["command_watts"] == ""
     assert float(rows[2]["grid_l3_watts"]) == 0

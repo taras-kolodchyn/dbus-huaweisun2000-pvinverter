@@ -322,10 +322,38 @@ With 12 kW of available PV and the default 30 kW rating, the two example request
 Each CSV row samples the model **before** any proposed command that second. `request_watts` is the incoming ESS value, `target_watts` includes the independent ceiling and hold, and `command_watts` is blank unless the simulator proposes a change or renewal. `readback_watts` is the last observed limit. `model_limit_watts` and `model_power_watts` show the simulated inverter even during a link outage.
 
 - `silence` (default) repeats the same ESS value every 5 seconds through second 20. Each repetition renews the 60-second ESS deadline. Device renewals stop at second 70 so the assumed 10-second device timer expires by second 80. If readback still shows the old limit at the deadline, the planner proposes the capped fallback.
-- `disconnect` removes feedback during seconds 21–35. The planner discards the old request and ignores the one at second 25. It waits for a fresh request at second 40. `late-disconnect` drops the link one second before the ESS deadline.
-- `refusal` leaves the device limit unchanged. A mismatched readback on the next tick blocks further commands for that run.
+- `disconnect` removes feedback during seconds 21–35. The planner discards the old request and ignores the one at second 25. `late-disconnect` drops the link one second before the ESS deadline.
+- `lost-ack` suppresses command acknowledgements while allowing readback. `refusal` leaves the device limit unchanged. The planner tolerates the previous reading for up to three seconds by default. An unrelated limit or a missed confirmation deadline blocks commands, including after a simulated restart.
 
-The model assumes immediate command application, a readback one second later and a linear ramp in percent of rated power per second. The timer, ramp and response to link loss are hypotheses. These scenarios do not verify Huawei register behavior, grid protection, off-grid operation or actual Venus OS 3.90 firmware.
+#### Dongle delays and recovery
+
+```bash
+python3 -I -S tools/simulate_venus_ess.py --ack-delay 0.4 --readback-delay 2 --response-delay 1.5
+python3 -I -S tools/simulate_venus_ess.py --scenario lost-ack --confirmation-seconds 4
+python3 -I -S tools/simulate_venus_ess.py --scenario reboot --retained-limit --ceiling-watts 11000
+python3 -I -S tools/simulate_venus_ess.py --scenario hang --retained-limit
+python3 -I -S tools/simulate_venus_ess.py --scenario conflict
+```
+
+All three delays are in seconds from the proposed command. `ack_elapsed_s` reports an acknowledgement at the next observable tick. Limit readback follows the configured delay, rounded up to at least the acknowledgement time. A separate delay precedes the linear power ramp. Renewing an unchanged limit keeps the ramp running. The defaults are a zero-second acknowledgement, one-second readback and zero ramp delay.
+
+The simulator normally assumes expiry after 10 seconds. Use `--retained-limit` to test a device that keeps the limit until explicitly released. The simulated supervisor retains a JSON record in memory across replacement of the planner. `hang` assumes takeover after three missed ticks. `reboot` assumes no access during seconds 21–35. Once access returns, recovery checks the simulated device, original ceiling, last proposed limit and record age. Two consecutive matching readings allow one release to the original ceiling. Two readings at that ceiling confirm restoration. A missing confirmation leaves the attempt unverified. `conflict` introduces an external limit during the outage and blocks recovery. Only a fresh ESS request after recovery can resume control.
+
+This is a watt-limit simulation. There is no persistent watchdog on the GX. A matching numeric limit alone cannot prove ownership on physical hardware. Device expiry, takeover, response delays, grid protection, off-grid operation and actual Venus OS 3.90 firmware remain unverified.
+
+#### Analyze a local daylight trial
+
+Use a copied directory containing `controller.log`, `summary.json` and the `.plan`, `.result` and `.restored` files for both A and B. The tools only read these files. Keep site data outside the repository.
+
+```bash
+python3 -I -S tools/analyze_ess_trial.py /path/to/copy
+python3 -I -S tools/simulate_venus_ess.py --trial /path/to/copy --leg A
+python3 -I -S tools/simulate_venus_ess.py --trial /path/to/copy --leg B --scenario disconnect --retained-limit
+```
+
+The analyzer expects the 30 kW trial with a 10% reduction, gradients of 0.5 and 5%/s and initial raw values `40125=1000`, `40126=30000`, `42014=0`, `42017=500`, `42019=0`. The JSON report checks each restoration record against its plan, checks the pairing window and compares the return to baseline. It reports the write acknowledgement, first matching limit read, first power drop of at least 3% of baseline and two consecutive samples within 1% of baseline around the target. Overlapping arrival intervals give an inconclusive comparison.
+
+Check `issues` and `profiles` before using the results. Incomplete or inconsistent evidence prevents calibration. For each usable leg, the analyzer fits a delay at the configured slope using sample completion times. It skips profiles without an intermediate power measurement or with a root mean square error above the target tolerance. The simulator uses the measured acknowledgement, first limit read rounded up to whole seconds and fitted delay. These estimates include polling latency. The simulator keeps the synthetic loads, independent ceiling and confirmation window.
 
 #### Optional private D-Bus check
 
