@@ -1,7 +1,7 @@
-"""Huawei Smart Meter indicators and display-only period buttons."""
+"""Read-only Huawei Smart Meter indicators for the current GX day."""
 
 from . import __version__
-from .meter_energy import MeterEnergy, PERIODS
+from .meter_energy import MeterEnergy
 
 SERVICE_NAME = "com.victronenergy.switch.huawei_smart_meter"
 GROUP = "Huawei Smart Meter"
@@ -11,12 +11,6 @@ LOCAL, REMOTE = 0x02, 0x04
 LOCAL_AND_REMOTE = LOCAL | REMOTE
 REMOTE_OFFSET = 10
 SIGNED = (1, 2, 3, 4, 8)
-SELECTOR = "/SwitchableOutput/output_1/"
-BUTTONS = tuple(f"/SwitchableOutput/output_{i}/" for i in range(2, 2 + len(PERIODS)))
-BUTTON_INDEX = {button + "State": i for i, button in enumerate(BUTTONS)}
-MOMENTARY = 0
-DROPDOWN = 6
-
 # Keep channel numbers and discrete state codes stable across restarts.
 STATES = {
     "waiting": "Waiting",
@@ -46,14 +40,7 @@ ENERGY = {5: "Imported energy", 6: "Exported energy", 8: "Balance (+Imp / -Exp)"
 
 # Translate the display strings only. Period keys and state codes are stable.
 UKRAINIAN = {
-    "Energy period": "Період обліку",
-    "Huawei · Energy period": "Huawei · Період обліку",
     "Today": "Сьогодні",
-    "Yesterday": "Учора",
-    "This week": "Цей тиждень",
-    "This month": "Цей місяць",
-    "This year": "Цей рік",
-    "All time": "За весь час",
     "Total power": "Загальна потужність",
     "L1 power": "Потужність L1",
     "L2 power": "Потужність L2",
@@ -97,14 +84,8 @@ def _day(stamp, language):
     return f"{stamp.day} {MONTHS[stamp.month - 1]}"
 
 
-def _coverage(first, last, period, language):
-    # Fit the GX column beside the discrete value. Yesterday ends at the
-    # local midnight boundary, never at today's latest observation.
+def _coverage(first, last, language):
     start = f"{_day(first, language)} {first:%H:%M}"
-    if period == "Yesterday":
-        return f"{start}–24:00"
-    if first.date() != last.date():
-        return f"{start}–{_day(last, language)}"
     if (last.hour, last.minute) <= (first.hour, first.minute):
         return f"З {start}" if language == "uk" else f"Since {start}"
     return f"{start}–{last:%H:%M}"
@@ -112,56 +93,11 @@ def _coverage(first, last, period, language):
 
 def _input_value(index, value):
     # The VRM dashboard drops the entire channel on a null Value. Its name,
-    # type and units won't be sent again on a period change. Keep a numeric
+    # type and units won't be sent again on recovery. Keep a numeric
     # placeholder only on hidden, invalid VRM inputs. SIGNED is local-only.
     if value is None and index not in SIGNED:
         return 0
     return value
-
-
-def _remote_rows(items):
-    """Echo the selection, active marker and all ten VRM rows on a press."""
-    fields = ("Value", "Status", "Settings/PrimaryLabel", "Settings/ShowUIInput")
-    dim = SELECTOR + "Dimming"
-    rows = {dim: items[dim]}
-    for button in BUTTONS:
-        name = button + "Settings/CustomName"
-        rows[name] = items[name]
-    for path, item in items.items():
-        if path.startswith("/GenericInput/"):
-            _, _, index, field = path.split("/", 3)
-            if int(index) not in SIGNED and field in fields:
-                rows[path] = item
-    return rows
-
-
-def _selector_options(service, change):
-    # Older velib versions without grouped reads retain the normal selector.
-    root = getattr(service, "root", None)
-    if not hasattr(root, "GetItems"):
-        return {}
-
-    try:
-        import dbus.service
-        from ve_utils import unwrap_dbus_value
-        from vedbus import VeDbusItemExport
-    except ImportError:
-        return {}
-
-    class PeriodItem(VeDbusItemExport):
-        @dbus.service.method(
-            "com.victronenergy.BusItem", in_signature="v", out_signature="i"
-        )
-        def SetValue(self, value):
-            requested = unwrap_dbus_value(value)
-            if requested != self.local_get_value():
-                return super().SetValue(value)
-
-            # velib skips identical writes. Retry a press even if the
-            # previous release was lost, and validate equal values too.
-            return 0 if change(self.__dbus_object_path__, requested) else 2
-
-    return {"itemtype": PeriodItem}
 
 
 class MeterIndicators:
@@ -171,7 +107,8 @@ class MeterIndicators:
         self._snapshot = {"State": "waiting"}
         self._language = _language(language)
         self._static_labels = {}
-        # Keep the selector available even when the meter is offline.
+        # Ignore a legacy selection without rewriting saved daily openings.
+        self._energy.period = 0
         for path, value in {
             "/Mgmt/ProcessName": __file__,
             "/Mgmt/ProcessVersion": __version__,
@@ -188,20 +125,17 @@ class MeterIndicators:
         }.items():
             service.add_path(path, value, writeable=False)
 
-        self._add_selector()
         self._add_input(
             0,
             "Meter",
             "Status",
-            STATE_CODES["waiting"] if self._energy.period == 0 else None,
+            STATE_CODES["waiting"],
             labels=list(STATES.values()),
         )
         for index, _, name, label, unit, decimals in MEASUREMENTS:
             self._add_input(index, name, label, unit=unit, decimals=decimals)
         for index, name in ENERGY.items():
-            self._add_input(
-                index, name, PERIODS[self._energy.period], unit="kWh", decimals=2
-            )
+            self._add_input(index, name, "Today", unit="kWh", decimals=2)
         self._add_input(9, "Energy history", "Period", labels=HISTORY_LABELS)
         service.register()
 
@@ -221,69 +155,6 @@ class MeterIndicators:
         if language != self._language:
             self._language = language
             self._refresh(relabel=True)
-
-    def _add_selector(self):
-        # Keep the original index available to existing D-Bus/MQTT clients.
-        options = _selector_options(self._service, self._change_period)
-        self._add_label(SELECTOR + "Name", "Energy period")
-        self._add_label(SELECTOR + "Settings/CustomName", "Energy period")
-        self._add_label(SELECTOR + "Settings/Labels", list(PERIODS))
-        for suffix, value in {
-            "Status": 0,
-            "State": 0,
-            "Settings/Group": GROUP,
-            "Settings/Type": DROPDOWN,
-            "Settings/ValidTypes": 1 << DROPDOWN,
-            "Settings/Adjustable": 0,
-            "Settings/ShowUIControl": 0,
-        }.items():
-            self._service.add_path(SELECTOR + suffix, value, writeable=False)
-        # Victron dropdowns use Dimming for the selected zero-based label index.
-        self._service.add_path(
-            SELECTOR + "Dimming",
-            self._energy.period,
-            writeable=True,
-            onchangecallback=self._change_period,
-            **options,
-        )
-        for index, button in enumerate(BUTTONS):
-            self._add_label(button + "Name", PERIODS[index])
-            self._add_label(button + "Settings/Group", "Huawei · Energy period")
-            for suffix, value in {
-                "Settings/CustomName": self._button_label(index),
-                "Settings/Type": MOMENTARY,
-                "Settings/ValidTypes": 1 << MOMENTARY,
-                "Settings/Adjustable": 0,
-                "Settings/ShowUIControl": LOCAL_AND_REMOTE,
-                "Status": 0,
-            }.items():
-                self._service.add_path(button + suffix, value, writeable=False)
-            self._service.add_path(
-                button + "State",
-                0,
-                writeable=True,
-                onchangecallback=self._change_period,
-                **options,
-            )
-
-    def _button_label(self, index):
-        # GX and VRM sort by display name. Keep the order stable in both languages.
-        label = f"{index + 1}. {self._translate(PERIODS[index])}"
-        return label + " ●" if self._energy.period == index else label
-
-    def _change_period(self, path, value):
-        if path in BUTTON_INDEX:
-            if type(value) not in (int, float) or value not in (0, 1):
-                return False
-            if value == 0:
-                return True  # A late release must never change the period.
-            value = BUTTON_INDEX[path]
-        elif path != SELECTOR + "Dimming":
-            return False
-        if not self._energy.select(value):
-            return False
-        self._refresh(period_selected=True)
-        return True
 
     def _add_input(
         self, index, name, label, value=None, *, unit=None, decimals=0, labels=None
@@ -346,7 +217,7 @@ class MeterIndicators:
     def _publish_energy(self, paths):
         summary = self._energy.summary()
         reading = summary.reading
-        label = PERIODS[self._energy.period]
+        label = "Today"
         for index, value in (
             (5, reading.imported),
             (6, reading.exported),
@@ -357,11 +228,9 @@ class MeterIndicators:
         history = None
         if reading.partial:
             history = 1
-            label = _coverage(summary.first, summary.last, label, self._language)
-        elif reading.balance is None and (online or self._energy.period != 0):
+            label = _coverage(summary.first, summary.last, self._language)
+        elif reading.balance is None and online:
             history = 0
-            if summary.missing_day:
-                label = _day(summary.missing_day, self._language)
         paths["/GenericInput/9/Settings/PrimaryLabel"] = self._translate(label)
         self._show(paths, 9, history)
 
@@ -370,24 +239,14 @@ class MeterIndicators:
         self._energy.observe(snapshot)
         self._refresh()
 
-    def _refresh(self, *, relabel=False, period_selected=False):
-        # Only Today includes instantaneous readings. Repaint both interfaces
-        # on a selection change without sampling the meter a second time.
+    def _refresh(self, *, relabel=False):
         snapshot = self._snapshot
         state = snapshot["State"]
-        live = self._energy.period == 0
-        available = live and state in ("online", "partial")
+        available = state in ("online", "partial")
         # Keep the measurements and partial history in two columns of five.
         # Keep the status channel valid even when its text shares the Hz card.
         combined = available and snapshot["Frequency"] is not None
         with self._service as paths:
-            if period_selected or relabel:
-                paths[SELECTOR + "Dimming"] = self._energy.period
-                for index, button in enumerate(BUTTONS):
-                    paths[button + "Settings/CustomName"] = self._button_label(index)
-                    # Recover from a missing release on the previous button.
-                    if period_selected and index != self._energy.period:
-                        paths[button + "State"] = 0
             if relabel:
                 for path, text in self._static_labels.items():
                     paths[path] = self._translate(text)
@@ -395,9 +254,7 @@ class MeterIndicators:
                     "Status"
                 )
             code = STATE_CODES.get(state, STATE_CODES["unavailable"])
-            self._show(
-                paths, 0, code if live else None, 0 if combined else LOCAL_AND_REMOTE
-            )
+            self._show(paths, 0, code, 0 if combined else LOCAL_AND_REMOTE)
             for index, field, _, label, *_ in MEASUREMENTS:
                 value = snapshot[field] if available else None
                 if field == "Frequency" and combined:
@@ -409,10 +266,3 @@ class MeterIndicators:
                         label = "No net flow"
                 self._measurement(paths, index, label, value)
             self._publish_energy(paths)
-            # velib has applied the new values but hasn't flushed the batch
-            # yet. Include unchanged rows in case VRM missed the previous
-            # selection. Regular samples still publish only differences.
-            if period_selected and hasattr(paths, "changes"):
-                root = getattr(self._service, "root", None)
-                if hasattr(root, "GetItems"):
-                    paths.changes.update(_remote_rows(root.GetItems()))

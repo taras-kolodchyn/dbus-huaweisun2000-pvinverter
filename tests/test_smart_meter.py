@@ -171,6 +171,50 @@ def test_indicator_channels_preserve_units_signs_and_valid_zero():
     assert paths["/GenericInput/1/Settings/ShowUIInput"] == 2
 
 
+@pytest.mark.parametrize("previous", range(6))
+def test_read_only_today_ignores_saved_period_and_rolls_over_at_gx_midnight(
+    tmp_path, previous
+):
+    zone = ZoneInfo("Europe/Kyiv")
+    history = tmp_path / "history.json"
+    service = MagicMock()
+    paths = {}
+    service.add_path.side_effect = lambda key, value, **kw: paths.update({key: value})
+    service.__enter__.return_value = paths
+
+    def sample(when, imported, exported):
+        stamp = datetime.fromisoformat(when).replace(tzinfo=zone).timestamp()
+        return {
+            **decode_meter(meter_block()),
+            "LastUpdateTimestamp": stamp,
+            "Energy/Import": imported,
+            "Energy/Export": exported,
+        }
+
+    old = MeterEnergy(history, zone=zone)
+    old.observe(sample("2026-12-29T00:00", 10, 30))
+    old.observe(sample("2026-12-30T00:00", 20, 35))
+    old.select(previous)
+    saved = history.read_bytes()
+    ui = MeterIndicators(service, 101, MeterEnergy(history, zone=zone), language="uk")
+    assert not any(path.startswith("/SwitchableOutput") for path in paths)
+    assert all(not c.kwargs["writeable"] for c in service.add_path.call_args_list)
+    ui.publish(sample("2026-12-30T23:59", 25, 36))
+    assert history.read_bytes() == saved
+    assert paths["/GenericInput/5/Settings/PrimaryLabel"] == "Сьогодні"
+    assert paths["/GenericInput/18/Value"] == 4
+    ui.publish(sample("2026-12-31T00:00:03", 25, 36))
+    for i in (5, 6, 8, 18):
+        assert paths[f"/GenericInput/{i}/Value"] == 0
+    ui.publish(sample("2026-12-31T00:10", 26, 39))
+    assert paths["/GenericInput/18/Value"] == -2
+    assert paths["/GenericInput/18/Settings/PrimaryLabel"] == "✳️ Сьогодні"
+    assert paths["/GenericInput/11/Settings/ShowUIInput"] == 4
+    restored = MeterEnergy(history, zone=zone)
+    restored.observe(sample("2026-12-31T00:15", 26, 39))
+    assert restored.select(1) and restored.reading().balance == 4
+
+
 def test_ukrainian_indicators_follow_gx_language_without_touching_history(tmp_path):
     service = MagicMock()
     paths = {}
@@ -179,18 +223,6 @@ def test_ukrainian_indicators_follow_gx_language_without_touching_history(tmp_pa
     history = tmp_path / "history"
     energy = MeterEnergy(history, zone=UTC)
     ui = MeterIndicators(service, 101, energy, language="uk")
-    selector = "/SwitchableOutput/output_1/"
-    periods = [
-        "Сьогодні",
-        "Учора",
-        "Цей тиждень",
-        "Цей місяць",
-        "Цей рік",
-        "За весь час",
-    ]
-    assert paths[selector + "Settings/Labels"] == periods
-    assert paths[selector + "Name"] == "Період обліку"
-    assert paths[selector + "Settings/CustomName"] == "Період обліку"
     assert paths["/GenericInput/0/Settings/Labels"][0] == "Очікування"
     assert paths["/GenericInput/0/Settings/PrimaryLabel"] == "Стан"
     assert paths["/GenericInput/9/Settings/Labels"] == ["Немає даних", "Частково"]
@@ -214,35 +246,25 @@ def test_ukrainian_indicators_follow_gx_language_without_touching_history(tmp_pa
     ui.publish({**sample, "LastUpdateTimestamp": first + 60, "Power": 0})
     assert paths["/GenericInput/1/Settings/PrimaryLabel"] == "Без обміну"
     assert paths["/GenericInput/9/Settings/PrimaryLabel"] == "29.12 08:57–08:58"
-    assert ui._change_period(selector + "Dimming", 1)
-    assert paths["/GenericInput/9/Settings/PrimaryLabel"] == "28.12"
-    midnight = datetime(2026, 12, 30, tzinfo=UTC).timestamp()
     ui.publish(
-        {**sample, "LastUpdateTimestamp": midnight, "Energy/Export": 12345.67 + 3}
+        {**sample, "LastUpdateTimestamp": first + 120, "Energy/Export": 12348.67}
     )
-    assert paths["/GenericInput/9/Settings/PrimaryLabel"] == "29.12 08:57–24:00"
-    assert paths["/GenericInput/18/Settings/PrimaryLabel"] == "✳️ Учора"
+    assert paths["/GenericInput/18/Settings/PrimaryLabel"] == "✳️ Сьогодні"
     assert paths["/GenericInput/18/Value"] == -3
     saved = history.read_bytes()
     original = paths.copy()
     ui.set_language("en")
-    assert paths[selector + "Name"] == "Energy period"
-    assert paths[selector + "Settings/Labels"][1] == "Yesterday"
-    assert paths["/GenericInput/9/Settings/PrimaryLabel"] == "29 Dec 08:57–24:00"
-    assert paths["/GenericInput/18/Settings/PrimaryLabel"] == "✳️ Yesterday"
-    assert paths["/GenericInput/1/Settings/ShowUIInput"] == 0
-    assert paths["/GenericInput/14/Settings/ShowUIInput"] == 0
+    assert paths["/GenericInput/9/Settings/PrimaryLabel"] == "29 Dec 08:57–08:59"
+    assert paths["/GenericInput/18/Settings/PrimaryLabel"] == "✳️ Today"
+    assert paths["/GenericInput/1/Settings/ShowUIInput"] == 2
+    assert paths["/GenericInput/14/Settings/ShowUIInput"] == 4
     assert paths["/GenericInput/18/Value"] == -3
     ui.set_language("uk")
     assert paths == original
-    assert energy.period == 1 and history.read_bytes() == saved
+    assert energy.period == 0 and history.read_bytes() == saved
     service.register.assert_called_once()
-    for index, caption in enumerate(periods):
-        assert ui._change_period(selector + "Dimming", index)
-        assert paths["/GenericInput/5/Settings/PrimaryLabel"] == caption
-    assert paths["/GenericInput/18/Settings/PrimaryLabel"] == "За весь час"
     ui.set_language(None)
-    assert paths["/GenericInput/18/Settings/PrimaryLabel"] == "All time"
+    assert paths["/GenericInput/18/Settings/PrimaryLabel"] == "✳️ Today"
 
 
 def test_language_switch_updates_offline_status_and_both_displays():
@@ -280,7 +302,6 @@ def test_vrm_keeps_channel_metadata_through_missing_history_and_recovery():
     service.__enter__.return_value = paths
     ui = MeterIndicators(service, 101, MeterEnergy(zone=UTC))
     sample = {**decode_meter(meter_block()), "LastUpdateTimestamp": 1777777777}
-    selector = "/SwitchableOutput/output_1/Dimming"
     remote = {0, 5, 6, 7, 9, 11, 12, 13, 14, 18}
     today = remote - {0}  # Meter status shares the frequency card.
 
@@ -303,15 +324,11 @@ def test_vrm_keeps_channel_metadata_through_missing_history_and_recovery():
     check({0})
     ui.publish(sample)
     check(today)
-    assert ui._change_period(selector, 1)
-    check({9})
+    ui.publish({**sample, "Energy/Import": None})
+    check(today - {5, 6, 18})
     assert paths["/GenericInput/9/Settings/Labels"] == ["No data", "Partial"]
-    assert paths["/GenericInput/9/Settings/PrimaryLabel"] == "2 May"
-    assert ui._change_period(selector, 5)
-    check({5, 6, 18})
-    assert paths["/GenericInput/18/Value"] == 64197.54
-    assert ui._change_period(selector, 0)
-    check(today)
+    assert paths["/GenericInput/9/Settings/PrimaryLabel"] == "Today"
+    assert paths["/GenericInput/9/Value"] == 0
     ui.publish({"State": "read-error"})
     check({0})
     ui.publish(sample)
@@ -372,16 +389,7 @@ def test_victron_signs_on_display_keep_raw_sample_and_independent_energy_totals(
     assert paths["/GenericInput/9/Settings/PrimaryLabel"] == "7 Feb 12:00–13:00"
     assert paths["/GenericInput/9/Value"] == 1
     assert paths["/GenericInput/9/Settings/ShowUIInput"] == 6
-    assert ui._change_period("/SwitchableOutput/output_1/Dimming", 5)
-    assert paths["/GenericInput/1/Value"] is None
-    assert paths["/GenericInput/5/Value"] == 76543.44
-    assert paths["/GenericInput/6/Value"] == 12346.90
-    assert paths["/GenericInput/8/Value"] == 64196.54
-    assert paths["/GenericInput/8/Settings/PrimaryLabel"] == "All time"
-    assert paths["/GenericInput/18/Settings/PrimaryLabel"] == "All time"
-    assert paths["/GenericInput/9/Settings/ShowUIInput"] == 0
     ui.publish({**second, "Power": 0})
-    assert ui._change_period("/SwitchableOutput/output_1/Dimming", 0)
     for index in (1, 11):
         assert paths[f"/GenericInput/{index}/Value"] == 0
         assert paths[f"/GenericInput/{index}/Settings/PrimaryLabel"] == "No net flow"
@@ -393,7 +401,6 @@ def test_history_dates_on_both_panels_track_gx_midnight_and_persist(tmp_path):
     paths = {}
     service.__enter__.return_value = paths
     history = tmp_path / "history"
-    selector = "/SwitchableOutput/output_1/Dimming"
     info = "/GenericInput/9/"
     ui = MeterIndicators(service, 101, MeterEnergy(history, zone=zone))
 
@@ -415,108 +422,22 @@ def test_history_dates_on_both_panels_track_gx_midnight_and_persist(tmp_path):
 
     publish("2026-12-29T08:57", 100)
     check("Since 29 Dec 08:57", 1)
-    assert ui._change_period(selector, 3)
     publish("2026-12-29T11:11", 103)
     check("29 Dec 08:57–11:11", 1)
     for index in (5, 6, 8, 18):
-        assert paths[f"/GenericInput/{index}/Settings/PrimaryLabel"] == "This month"
+        assert paths[f"/GenericInput/{index}/Settings/PrimaryLabel"] == "Today"
 
     ui = MeterIndicators(service, 101, MeterEnergy(history, zone=zone))
     publish("2026-12-30T00:01", 114)
     publish("2026-12-30T12:00", 122)
-    check("29 Dec 08:57–30 Dec", 1)
-    assert paths["/GenericInput/5/Value"] == 22
-    assert ui._change_period(selector, 1)
-    check("29 Dec 08:57–24:00", 1)
-    assert paths["/GenericInput/5/Value"] == 14
-    assert ui._change_period(selector, 0)
     assert paths[info + "Settings/ShowUIInput"] == 0
     assert paths["/GenericInput/5/Value"] == 8
     publish("2026-12-31T03:00", 133)
-    assert ui._change_period(selector, 1)
-    check("30 Dec", 0)
-    assert paths["/GenericInput/5/Settings/ShowUIInput"] == 0
+    check("Since 31 Dec 03:00", 1)
+    assert paths["/GenericInput/5/Value"] == 0
     ui.publish({"State": "read-error"})
-    check("Yesterday", 0)
-
-
-@pytest.mark.parametrize("earlier_history", [False, True])
-def test_year_to_month_uses_available_history_and_relabels_both_panels(earlier_history):
-    service = MagicMock()
-    paths = {}
-    service.__enter__.return_value = paths
-    ui = MeterIndicators(service, 101, MeterEnergy(zone=UTC), language="uk")
-
-    def publish(stamp, imported, exported):
-        ui.publish(
-            {
-                **decode_meter(meter_block()),
-                "LastUpdateTimestamp": datetime.fromisoformat(stamp).timestamp(),
-                "Energy/Import": imported,
-                "Energy/Export": exported,
-            }
-        )
-
-    if earlier_history:
-        publish("2026-01-01T00:00Z", 100, 10)
-        publish("2026-12-01T00:00Z", 400, 50)
-    publish("2026-12-29T08:57Z", 450, 55)
-    publish("2026-12-30T12:00Z", 480, 60)
-
-    def check(period, label, totals):
-        assert ui._change_period("/SwitchableOutput/output_1/Dimming", period)
-        for index, value in zip((5, 6, 8, 18), (*totals, totals[-1]), strict=True):
-            root = f"/GenericInput/{index}/"
-            assert paths[root + "Settings/PrimaryLabel"] == label
-            assert paths[root + "Value"] == value
-        assert paths["/GenericInput/9/Settings/ShowUIInput"] == (
-            0 if earlier_history else 6
-        )
-        if not earlier_history:
-            assert paths["/GenericInput/9/Settings/PrimaryLabel"] == "29.12 08:57–30.12"
-
-    check(4, "Цей рік", (380, 50, 330) if earlier_history else (30, 5, 25))
-    check(3, "Цей місяць", (80, 10, 70) if earlier_history else (30, 5, 25))
-
-
-@pytest.mark.parametrize("period", range(1, 6))
-def test_history_hides_live_channels_until_today_is_selected(period):
-    service = MagicMock()
-    paths = {}
-    service.__enter__.return_value = paths
-    ui = MeterIndicators(service, 101, MeterEnergy(zone=UTC))
-    midnight = datetime(2026, 2, 7, tzinfo=UTC).timestamp()
-    sample = {**decode_meter(meter_block()), "LastUpdateTimestamp": midnight}
-    ui.publish(sample)
-    ui.publish(
-        {**sample, "LastUpdateTimestamp": midnight + 86400, "Energy/Import": 76545.21}
-    )
-    selector = "/SwitchableOutput/output_1/Dimming"
-    assert ui._change_period(selector, period)
-    for step in range(2):
-        for index in (0, 1, 2, 3, 4, 7, 11, 12, 13, 14):
-            root = f"/GenericInput/{index}/"
-            assert paths[root + "Settings/ShowUIInput"] == 0
-            assert paths[root + "Status"] == 1
-        for index in (5, 6, 8, 18):
-            assert paths[f"/GenericInput/{index}/Settings/ShowUIInput"]
-        if period == 1:
-            assert paths["/GenericInput/5/Value"] == 2
-            assert paths["/GenericInput/18/Value"] == 2
-        ui.publish(
-            {
-                **sample,
-                "LastUpdateTimestamp": midnight + 86500 + step,
-                "Power": 456,
-                "Energy/Import": 76546.21,
-            }
-        )
-    assert ui._change_period(selector, 0)
-    assert paths["/GenericInput/1/Value"] == paths["/GenericInput/11/Value"] == -456
-    assert paths["/GenericInput/0/Settings/ShowUIInput"] == 0
-    assert paths["/GenericInput/7/Settings/ShowUIInput"] == 6
-    assert paths["/GenericInput/7/Settings/PrimaryLabel"] == "Meter online"
-    assert paths["/GenericInput/5/Value"] == 1
+    assert paths[info + "Settings/ShowUIInput"] == 0
+    assert paths["/GenericInput/5/Settings/ShowUIInput"] == 0
 
 
 @pytest.mark.parametrize("flag", [2, 4], ids=["gx", "vrm"])
@@ -527,7 +448,6 @@ def test_two_columns_include_history_status_and_all_measurements(flag):
     service.__enter__.return_value = paths
     ui = MeterIndicators(service, 101, MeterEnergy(zone=UTC))
     sample = {**decode_meter(meter_block()), "LastUpdateTimestamp": 1777777777}
-    selector = "/SwitchableOutput/output_1/"
 
     def visible():
         cards = [
@@ -535,15 +455,7 @@ def test_two_columns_include_history_status_and_all_measurements(flag):
             for p, value in paths.items()
             if p.endswith("/Settings/ShowUIInput") and value & flag
         ]
-        controls = [
-            p.removesuffix("Settings/ShowUIControl")
-            for p, value in paths.items()
-            if p.endswith("/Settings/ShowUIControl") and value & flag
-        ]
-        assert len(controls) == 6
-        assert {paths[p + "Settings/Group"] for p in controls} == {
-            "Huawei · Energy period"
-        }
+        assert not any(p.startswith("/SwitchableOutput") for p in paths)
         assert len(cards) <= 10
         assert len(set(cards)) == len(cards)
         return set(cards)
@@ -573,16 +485,6 @@ def test_two_columns_include_history_status_and_all_measurements(flag):
     ui.publish({"State": "inverter-offline"})
     assert visible() == {"Meter"}
     ui.publish(sample)
-    assert visible() == today
-    for period in range(1, 6):
-        assert ui._change_period(selector + "Dimming", period)
-        assert visible() <= {
-            "Energy history",
-            "Imported energy",
-            "Exported energy",
-            "Balance (+Imp / -Exp)",
-        }
-    assert ui._change_period(selector + "Dimming", 0)
     assert visible() == today
 
 

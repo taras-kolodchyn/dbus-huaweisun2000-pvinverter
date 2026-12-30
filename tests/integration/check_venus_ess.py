@@ -165,7 +165,6 @@ def check_meter_language(address):
     """Exercise both Venus language signals on the private test bus."""
     from dbus_huaweisun2000_pvinverter.meter_indicators import (
         MeterIndicators,
-        SELECTOR,
         SERVICE_NAME,
     )
     from dbus_huaweisun2000_pvinverter.settings import HuaweiSUN2000Settings
@@ -198,109 +197,22 @@ def check_meter_language(address):
         sample = empty_snapshot("online")
         sample.update(Power=250, Frequency=50, LastUpdateTimestamp=time.time())
         indicators.publish(sample)
-        periods = item(SELECTOR + "Settings/Labels")
-        selected = item(SELECTOR + "Dimming")
+        paths = item("/").GetItems()
+        assert not any(key.startswith("/SwitchableOutput") for key in paths)
+        today = item("/GenericInput/5/Settings/PrimaryLabel")
         remote = item("/GenericInput/11/Settings/PrimaryLabel")
-        assert periods.GetValue()[0] == "Сьогодні"
+        assert today.GetValue() == "Сьогодні"
+        assert today.SetValue("Yesterday") != 0
         assert remote.GetValue() == "✳️ Експорт"
-        assert selected.SetValue(1) == 0
         local[path] = "en"
-        assert changed.wait(2) and periods.GetValue()[1] == "Yesterday"
-        assert selected.GetValue() == 1
-        assert item("/GenericInput/11/Settings/ShowUIInput").GetValue() == 0
+        assert changed.wait(2) and today.GetValue() == "Today"
+        assert remote.GetValue() == "✳️ Export"
         changed.clear()
         with local as paths:
             paths[path] = "uk"
-        assert changed.wait(2) and periods.GetValue()[1] == "Учора"
-        assert selected.GetValue() == 1
-        assert selected.SetValue(0) == 0
+        assert changed.wait(2) and today.GetValue() == "Сьогодні"
         assert remote.GetValue() == "✳️ Експорт"
         assert item("/GenericInput/1/Value").GetValue() == -250
-
-        # A lost release must not block a second press. A late release
-        # must not switch the view back after another button was pressed.
-        today = item("/SwitchableOutput/output_2/State")
-        yesterday = item("/SwitchableOutput/output_3/State")
-        assert yesterday.SetValue(1) == 0 and yesterday.GetValue() == 1
-        assert selected.GetValue() == 1
-        assert today.SetValue(1) == 0 and selected.GetValue() == 0
-        assert yesterday.GetValue() == 0
-        assert yesterday.SetValue(0) == 0 and selected.GetValue() == 0
-        assert today.SetValue(0) == 0 and today.GetValue() == 0
-        for invalid in (True, False, -1, 2, 0.5, "1"):
-            assert yesterday.SetValue(invalid) != 0
-        assert selected.GetValue() == 0
-
-        # VRM may retry a selection that the GX already applied. Even an
-        # identical write needs a coherent reply, including unchanged rows.
-        replies = []
-        received = threading.Event()
-        dim = SELECTOR + "Dimming"
-
-        def on_items(items):
-            if dim in items:
-                replies.append(items)
-                received.set()
-
-        client.add_signal_receiver(
-            on_items, "ItemsChanged", BUS_ITEM, bus_name=SERVICE_NAME, path="/"
-        )
-        for period in (0, 1):
-            if period:
-                received.clear()
-                assert selected.SetValue(period) == 0
-                assert received.wait(2)
-            received.clear()
-            assert selected.SetValue(dbus.Double(period)) == 0
-            assert received.wait(2), "No panel snapshot for repeated selection"
-            response = replies[-1]
-            assert response[dim]["Value"] == period
-            root = "/GenericInput/11/"
-            assert response[root + "Settings/ShowUIInput"]["Value"] == (
-                0 if period else 4
-            )
-            assert response[root + "Value"]["Value"] == (0 if period else -250)
-            assert response[root + "Status"]["Value"] == period
-            assert response["/GenericInput/5/Settings/PrimaryLabel"]["Value"] == (
-                "Учора" if period else "Сьогодні"
-            )
-            assert "/GenericInput/18/Value" in response
-            assert "/GenericInput/1/Value" not in response
-            assert "/Mgmt/Connection" not in response
-            for invalid in (bool(period), -1, 6, 0.5, "0"):
-                assert selected.SetValue(invalid) != 0
-            assert selected.GetValue() == period
-        assert len(replies) == 3
-        for _ in range(2):
-            received.clear()
-            assert yesterday.SetValue(1) == 0
-            assert received.wait(2)
-            assert replies[-1][dim]["Value"] == 1
-            name = "/SwitchableOutput/output_3/Settings/CustomName"
-            assert replies[-1][name]["Value"] == "2. Учора ●"
-            assert replies[-1]["/GenericInput/11/Settings/ShowUIInput"]["Value"] == 0
-        assert yesterday.SetValue(0) == 0
-
-        # A dashboard that missed Today -> Yesterday still shows live
-        # watts. Yesterday -> All time must hide them even though the GX
-        # already has ShowUIInput=0 and would normally send no delta.
-        updates = []
-        refreshed = threading.Event()
-
-        def on_selection(items):
-            label = items.get("/GenericInput/5/Settings/PrimaryLabel", {})
-            if label.get("Value") == "За весь час":
-                updates.append(items)
-                refreshed.set()
-
-        client.add_signal_receiver(
-            on_selection, "ItemsChanged", BUS_ITEM, bus_name=SERVICE_NAME, path="/"
-        )
-        assert selected.SetValue(5) == 0
-        assert refreshed.wait(2)
-        for index in (7, 11, 12, 13, 14):
-            path = f"/GenericInput/{index}/Settings/ShowUIInput"
-            assert path in updates[0] and updates[0][path]["Value"] == 0
     finally:
         loop.quit()
         worker.join(timeout=2)
@@ -311,7 +223,7 @@ def check_meter_language(address):
 def check_slow_reads(address):
     """A blocked Modbus read must not block the display on the GLib loop."""
     from dbus_huaweisun2000_pvinverter.main import DbusSun2000Service, _build_dbus_paths
-    from dbus_huaweisun2000_pvinverter.meter_indicators import SELECTOR, SERVICE_NAME
+    from dbus_huaweisun2000_pvinverter.meter_indicators import SERVICE_NAME
 
     server, panel, client = (dbus.bus.BusConnection(address) for _ in range(3))
     loop = GLib.MainLoop()
@@ -380,23 +292,17 @@ def check_slow_reads(address):
             def item(path, name=SERVICE_NAME):
                 return dbus.Interface(client.get_object(name, path), BUS_ITEM)
 
-            selected = item(SELECTOR + "Dimming")
-            assert selected.GetValue() == 0
+            today = item("/GenericInput/5/Settings/PrimaryLabel")
+            assert today.GetValue() == "Сьогодні"
             GLib.idle_add(timers[0][1])
             assert pv_started.wait(2)
-            assert selected.SetValue(1, timeout=1) == 0
-            assert selected.GetValue(timeout=1) == 1
+            assert today.GetValue(timeout=1) == "Сьогодні"
             pv_release.set()
             assert meter_started.wait(2)
             assert item("/Ac/Power", SERVICE).GetValue(timeout=1) == 1234
             assert len(timers) == 1
-            assert selected.SetValue(0, timeout=1) == 0
-            assert selected.GetValue(timeout=1) == 0
-            state = Path(tmp) / "meter.json"
-            before = state.stat()
-            assert selected.SetValue(0, timeout=1) == 0
-            assert state.stat().st_ino == before.st_ino
-            assert state.stat().st_mtime_ns == before.st_mtime_ns
+            assert today.GetValue(timeout=1) == "Сьогодні"
+            assert not (Path(tmp) / "meter.json").exists()
             meter_release.set()
             assert finished.wait(2)
             assert item("/GenericInput/11/Value").GetValue() == -350
@@ -414,15 +320,13 @@ def check_slow_reads(address):
             assert finished.wait(2)
             assert len(timers) == 3 and timers[-1][0] > 1000
             assert connected.GetValue() == 0 and visible.GetValue() == 0
-            assert selected.SetValue(1) == 0
+            assert today.GetValue() == "Сьогодні"
             finished.clear()
             GLib.idle_add(timers[-1][1])
             assert finished.wait(2)
             assert len(timers) == 4 and timers[-1][0] <= 1000
-            assert connected.GetValue() == 1 and visible.GetValue() == 0
-            assert selected.GetValue() == 1
-            assert selected.SetValue(0) == 0
-            assert visible.GetValue() == 4
+            assert connected.GetValue() == 1 and visible.GetValue() == 4
+            assert today.GetValue() == "Сьогодні"
             assert [op for op, _ in reads] == ["pv", "meter", "pv", "pv", "meter"]
             assert len({tid for _, tid in reads}) == 1
         finally:

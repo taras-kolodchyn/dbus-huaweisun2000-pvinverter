@@ -406,7 +406,7 @@ def test_shadow_failure_leaves_pv_and_meter_polling_intact():
 
 
 @pytest.mark.parametrize("shadow_mode", [0, 1])
-def test_indicator_service_reuses_samples_and_only_period_is_writable(
+def test_indicator_service_reuses_samples_and_has_no_writable_paths(
     tmp_path, monkeypatch, shadow_mode
 ):
     monkeypatch.setattr(m, "STATE_FILE", tmp_path / "meter.json")
@@ -460,35 +460,11 @@ def test_indicator_service_reuses_samples_and_only_period_is_writable(
     assert services[pv_name].paths["/DeviceInstance"] == 123
     assert ui.paths["/ProductId"] == 0xC069
     assert ui.paths["/CustomName"] == "Huawei Smart Meter"
-    selector = "/SwitchableOutput/output_1/"
-    buttons = [f"/SwitchableOutput/output_{i}/" for i in range(2, 8)]
-    commands = {selector + "Dimming", *(p + "State" for p in buttons)}
     for path, meta in ui.meta.items():
-        assert not path.startswith(("/Ac", "/Dc", "/Role", "/Settings"))
-        if path in commands:
-            assert meta["writeable"] and callable(meta["onchangecallback"])
-            continue
+        assert not path.startswith(
+            ("/Ac", "/Dc", "/Role", "/Settings", "/SwitchableOutput")
+        )
         assert not meta["writeable"] and meta["onchangecallback"] is None
-    assert ui.paths[selector + "Settings/Type"] == 6
-    assert ui.paths[selector + "Settings/ValidTypes"] == 64
-    assert ui.paths[selector + "Settings/Group"] == ui.paths["/CustomName"]
-    assert ui.paths[selector + "Settings/ShowUIControl"] == 0
-    assert ui.paths[selector + "Dimming"] == 0
-    assert ui.paths[selector + "Settings/Labels"] == [
-        "Today",
-        "Yesterday",
-        "This week",
-        "This month",
-        "This year",
-        "All time",
-    ]
-    for p, label in zip(buttons, ui.paths[selector + "Settings/Labels"]):
-        assert ui.paths[p + "Name"] == label
-        assert ui.paths[p + "Settings/ShowUIControl"] == 6
-        assert ui.paths[p + "Settings/Type"] == 0
-        assert ui.paths[p + "Settings/ValidTypes"] == 1
-        assert ui.paths[p + "State"] == 0
-        assert ui.paths[p + "Settings/Group"] == "Huawei · Energy period"
     assert not any(key.startswith("/GenericInput") for key in services[pv_name].paths)
     state = "/GenericInput/0/"
     total = "/GenericInput/1/"
@@ -506,36 +482,15 @@ def test_indicator_service_reuses_samples_and_only_period_is_writable(
     assert services[pv_name].paths["/Ac/Power"] == 42
     (language_changed,) = settings.watch_gui_language.call_args.args
     language_changed("uk")
-    assert ui.paths[selector + "Settings/Labels"][0] == "Сьогодні"
-    assert ui.paths[buttons[0] + "Settings/CustomName"] == "1. Сьогодні ●"
-    assert ui.paths[buttons[1] + "Settings/Group"] == "Huawei · Період обліку"
+    assert ui.paths["/GenericInput/5/Settings/PrimaryLabel"] == "Сьогодні"
     assert ui.paths[total + "Settings/PrimaryLabel"] == "Імпорт"
     assert ui.paths[total + "Value"] == 350
     language_changed("en")
-    assert ui.paths[selector + "Settings/Labels"][0] == "Today"
+    assert ui.paths["/GenericInput/5/Settings/PrimaryLabel"] == "Today"
     assert connector.calls == 2 and read.call_count == 1
-    for i, p in enumerate(buttons):
-        key = p + "State"
-        press = ui.meta[key]["onchangecallback"]
-        assert press(key, 1.0)
-        assert ui.paths[selector + "Dimming"] == i
-        label = ui.paths[p + "Name"]
-        assert ui.paths["/GenericInput/5/Settings/PrimaryLabel"] == label
-        names = [ui.paths[b + "Settings/CustomName"] for b in buttons]
-        assert names == sorted(names)
-        assert names[i] == f"{i + 1}. {label} ●"
-        assert sum(name.endswith("●") for name in names) == 1
-        assert press(key, 0)
-        assert ui.paths[selector + "Dimming"] == i
-        for invalid in (True, False, 2, -1, "1", 0.5, None):
-            assert not press(key, invalid)
-    assert connector.calls == 2 and read.call_count == 1
-    dim = selector + "Dimming"
-    change = ui.meta[dim]["onchangecallback"]
-    assert change(dim, 1)
     clock.return_value = 5
     svc._update()
-    assert ui.paths[total + "Value"] is None
+    assert ui.paths[total + "Value"] == -10
     pv_paths = services[pv_name].paths
     if shadow_mode:
         assert pv_paths["/Diagnostics/Shadow/State"] == "active"
@@ -544,25 +499,14 @@ def test_indicator_service_reuses_samples_and_only_period_is_writable(
         assert pv_paths["/Diagnostics/Shadow/PerPhase/Limit"] == 12
     else:
         assert not any(p.startswith("/Diagnostics/Shadow/") for p in pv_paths)
-    assert ui.paths["/GenericInput/5/Status"] == 1
-    assert ui.paths["/GenericInput/9/Value"] == 0
-    assert ui.paths["/GenericInput/9/Settings/ShowUIInput"] == 6
-    for index in (0, 1, 2, 3, 4, 5, 6, 7, 8, 11, 12, 13, 14, 18):
-        assert ui.paths[f"/GenericInput/{index}/Settings/ShowUIInput"] == 0
-    assert not change(dim, 6)
-    assert change(dim, 5)
-    assert ui.paths["/GenericInput/5/Settings/PrimaryLabel"] == "All time"
-    assert ui.paths["/GenericInput/9/Settings/ShowUIInput"] == 0
-    assert ui.paths[total + "Value"] is None
-    assert change(dim, 0)
-    assert ui.paths[total + "Value"] == -10
+    assert ui.paths["/GenericInput/5/Status"] == 0
+    assert ui.paths["/GenericInput/5/Value"] == 0
     assert read.call_count == 2
     clock.return_value = 10
     svc._update()
     assert labels[ui.paths[state + "Value"]] == "Read error"
     assert ui.paths[total + "Value"] is None
     assert ui.paths[total + "Status"] == 1
-    assert change(dim, 0)
     assert ui.paths["/GenericInput/8/Value"] is None
     assert ui.paths["/GenericInput/9/Settings/ShowUIInput"] == 0
     assert services[pv_name].paths["/Connected"] == 1
