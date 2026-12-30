@@ -171,6 +171,106 @@ def test_indicator_channels_preserve_units_signs_and_valid_zero():
     assert paths["/GenericInput/1/Settings/ShowUIInput"] == 2
 
 
+def test_ukrainian_indicators_follow_gx_language_without_touching_history(tmp_path):
+    service = MagicMock()
+    paths = {}
+    service.add_path.side_effect = lambda key, value, **kw: paths.update({key: value})
+    service.__enter__.return_value = paths
+    history = tmp_path / "history"
+    energy = MeterEnergy(history, zone=UTC)
+    ui = MeterIndicators(service, 101, energy, language="uk")
+    selector = "/SwitchableOutput/output_1/"
+    periods = [
+        "Сьогодні",
+        "Учора",
+        "Цей тиждень",
+        "Цей місяць",
+        "Цей рік",
+        "За весь час",
+    ]
+    assert paths[selector + "Settings/Labels"] == periods
+    assert paths[selector + "Name"] == "Період обліку"
+    assert paths[selector + "Settings/CustomName"] == "Період обліку"
+    assert paths["/GenericInput/0/Settings/Labels"][0] == "Очікування"
+    assert paths["/GenericInput/0/Settings/PrimaryLabel"] == "Стан"
+    assert paths["/GenericInput/9/Settings/Labels"] == ["Немає даних", "Частково"]
+    assert paths["/GenericInput/9/Name"] == "Історія обліку"
+    first = datetime(2026, 12, 29, 8, 57, tzinfo=UTC).timestamp()
+    sample = {**decode_meter(meter_block()), "LastUpdateTimestamp": first}
+    ui.publish(sample)
+    assert paths["/GenericInput/9/Settings/PrimaryLabel"] == "З 29.12 08:57"
+    assert paths["/GenericInput/7/Settings/PrimaryLabel"] == "Лічильник онлайн"
+    assert paths["/GenericInput/1/Name"] == "Загальна потужність"
+    assert paths["/GenericInput/11/Settings/CustomName"] == "Загальна потужність"
+    assert paths["/GenericInput/11/Settings/PrimaryLabel"] == "Імпорт"
+    assert paths["/GenericInput/14/Name"] == "Потужність L3"
+    assert paths["/GenericInput/14/Settings/PrimaryLabel"] == "✳️ Експорт"
+    assert paths["/GenericInput/4/Settings/PrimaryLabel"] == (
+        '<font color="#69c65e">• Експорт</font>'
+    )
+    assert paths["/GenericInput/5/Name"] == "Отримано"
+    assert paths["/GenericInput/6/Name"] == "Віддано"
+    assert paths["/GenericInput/5/Settings/Unit"] == "kWh"
+    ui.publish({**sample, "LastUpdateTimestamp": first + 60, "Power": 0})
+    assert paths["/GenericInput/1/Settings/PrimaryLabel"] == "Без обміну"
+    assert paths["/GenericInput/9/Settings/PrimaryLabel"] == "29.12 08:57–08:58"
+    assert ui._change_period(selector + "Dimming", 1)
+    assert paths["/GenericInput/9/Settings/PrimaryLabel"] == "28.12"
+    midnight = datetime(2026, 12, 30, tzinfo=UTC).timestamp()
+    ui.publish(
+        {**sample, "LastUpdateTimestamp": midnight, "Energy/Export": 12345.67 + 3}
+    )
+    assert paths["/GenericInput/9/Settings/PrimaryLabel"] == "29.12 08:57–24:00"
+    assert paths["/GenericInput/18/Settings/PrimaryLabel"] == "✳️ Учора"
+    assert paths["/GenericInput/18/Value"] == -3
+    saved = history.read_bytes()
+    original = paths.copy()
+    ui.set_language("en")
+    assert paths[selector + "Name"] == "Energy period"
+    assert paths[selector + "Settings/Labels"][1] == "Yesterday"
+    assert paths["/GenericInput/9/Settings/PrimaryLabel"] == "29 Dec 08:57–24:00"
+    assert paths["/GenericInput/18/Settings/PrimaryLabel"] == "✳️ Yesterday"
+    assert paths["/GenericInput/1/Settings/ShowUIInput"] == 0
+    assert paths["/GenericInput/14/Settings/ShowUIInput"] == 0
+    assert paths["/GenericInput/18/Value"] == -3
+    ui.set_language("uk")
+    assert paths == original
+    assert energy.period == 1 and history.read_bytes() == saved
+    service.register.assert_called_once()
+    for index, caption in enumerate(periods):
+        assert ui._change_period(selector + "Dimming", index)
+        assert paths["/GenericInput/5/Settings/PrimaryLabel"] == caption
+    assert paths["/GenericInput/18/Settings/PrimaryLabel"] == "За весь час"
+    ui.set_language(None)
+    assert paths["/GenericInput/18/Settings/PrimaryLabel"] == "All time"
+
+
+def test_language_switch_updates_offline_status_and_both_displays():
+    service = MagicMock()
+    paths = {}
+    service.add_path.side_effect = lambda key, value, **kw: paths.update({key: value})
+    service.__enter__.return_value = paths
+    ui = MeterIndicators(service, 101)
+    ui.publish({"State": "read-error"})
+    ui.set_language("uk-UA")
+    states = "/GenericInput/0/"
+    assert paths[states + "Name"] == "Лічильник"
+    assert (
+        paths[states + "Settings/Labels"][paths[states + "Value"]] == "Помилка читання"
+    )
+    ui.publish({**decode_meter(meter_block()), "State": "partial"})
+    assert paths["/GenericInput/7/Settings/PrimaryLabel"] == "Неповні дані"
+    assert paths["/GenericInput/14/Settings/PrimaryLabel"] == "✳️ Експорт"
+    ui.set_language("de")
+    assert paths["/GenericInput/14/Settings/PrimaryLabel"] == "✳️ Export"
+    assert paths["/GenericInput/4/Settings/PrimaryLabel"] == (
+        '<font color="#69c65e">• Export</font>'
+    )
+    assert paths[states + "Name"] == "Meter"
+    assert paths[states + "Settings/Labels"][paths[states + "Value"]] == "Partial"
+    assert paths["/GenericInput/7/Settings/PrimaryLabel"] == "Meter partial"
+
+
 def test_vrm_keeps_channel_metadata_through_missing_history_and_recovery():
     service = MagicMock()
     paths = {}

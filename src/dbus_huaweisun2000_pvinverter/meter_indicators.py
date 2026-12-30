@@ -41,21 +41,68 @@ MEASUREMENTS = (
 )
 ENERGY = {5: "Imported energy", 6: "Exported energy", 8: "Balance (+Imp / -Exp)"}
 
+# Translate the display strings only. Period keys and state codes are stable.
+UKRAINIAN = {
+    "Energy period": "Період обліку",
+    "Today": "Сьогодні",
+    "Yesterday": "Учора",
+    "This week": "Цей тиждень",
+    "This month": "Цей місяць",
+    "This year": "Цей рік",
+    "All time": "За весь час",
+    "Total power": "Загальна потужність",
+    "L1 power": "Потужність L1",
+    "L2 power": "Потужність L2",
+    "L3 power": "Потужність L3",
+    "Grid": "Мережа",
+    "Grid frequency": "Частота мережі",
+    "Imported energy": "Отримано",
+    "Exported energy": "Віддано",
+    "Balance (+Imp / -Exp)": "Баланс (+імп / −екс)",
+    "Import": "Імпорт",
+    "Export": "Експорт",
+    "No net flow": "Без обміну",
+    "Energy history": "Історія обліку",
+    "Period": "Період",
+    "No data": "Немає даних",
+    "Meter": "Лічильник",
+    "Status": "Стан",
+    "Waiting": "Очікування",
+    "Online": "Онлайн",
+    "Partial": "Частково",
+    "Offline": "Офлайн",
+    "Inverter offline": "Інвертор офлайн",
+    "Read error": "Помилка читання",
+    "Identifying": "Визначення",
+    "Model mismatch": "Інша модель",
+    "Unavailable": "Недоступно",
+    "Meter online": "Лічильник онлайн",
+    "Meter partial": "Неповні дані",
+}
 
-def _day(stamp):
+
+def _language(code):
+    if isinstance(code, str) and code.lower().replace("_", "-").split("-")[0] == "uk":
+        return "uk"
+    return "en"
+
+
+def _day(stamp, language):
+    if language == "uk":
+        return stamp.strftime("%d.%m")
     return f"{stamp.day} {MONTHS[stamp.month - 1]}"
 
 
-def _coverage(first, last, period):
+def _coverage(first, last, period, language):
     # Fit the GX column beside the discrete value. Yesterday ends at the
     # local midnight boundary, never at today's latest observation.
-    start = f"{_day(first)} {first:%H:%M}"
+    start = f"{_day(first, language)} {first:%H:%M}"
     if period == "Yesterday":
         return f"{start}–24:00"
     if first.date() != last.date():
-        return f"{start}–{_day(last)}"
+        return f"{start}–{_day(last, language)}"
     if (last.hour, last.minute) <= (first.hour, first.minute):
-        return f"Since {start}"
+        return f"З {start}" if language == "uk" else f"Since {start}"
     return f"{start}–{last:%H:%M}"
 
 
@@ -69,10 +116,12 @@ def _input_value(index, value):
 
 
 class MeterIndicators:
-    def __init__(self, service, instance, energy=None):
+    def __init__(self, service, instance, energy=None, *, language=None):
         self._service = service
         self._energy = energy if energy is not None else MeterEnergy()
         self._snapshot = {"State": "waiting"}
+        self._language = _language(language)
+        self._static_labels = {}
         # Keep the selector available even when the meter is offline.
         for path, value in {
             "/Mgmt/ProcessName": __file__,
@@ -107,18 +156,35 @@ class MeterIndicators:
         self._add_input(9, "Energy history", "Period", labels=HISTORY_LABELS)
         service.register()
 
+    def _translate(self, text):
+        if self._language == "en":
+            return text
+        if isinstance(text, list):
+            return [UKRAINIAN.get(label, label) for label in text]
+        return UKRAINIAN.get(text, text)
+
+    def _add_label(self, path, text):
+        self._static_labels[path] = text
+        self._service.add_path(path, self._translate(text), writeable=False)
+
+    def set_language(self, code):
+        language = _language(code)
+        if language != self._language:
+            self._language = language
+            self._refresh(relabel=True)
+
     def _add_selector(self):
+        self._add_label(SELECTOR + "Name", "Energy period")
+        self._add_label(SELECTOR + "Settings/CustomName", "Energy period")
+        self._add_label(SELECTOR + "Settings/Labels", list(PERIODS))
         for suffix, value in {
-            "Name": "Energy period",
             "Status": 0,
             "State": 0,
             "Settings/Group": GROUP,
-            "Settings/CustomName": "Energy period",
             "Settings/Type": DROPDOWN,
             "Settings/ValidTypes": 1 << DROPDOWN,
             "Settings/Adjustable": 0,
             "Settings/ShowUIControl": LOCAL_AND_REMOTE,
-            "Settings/Labels": list(PERIODS),
         }.items():
             self._service.add_path(SELECTOR + suffix, value, writeable=False)
         # Victron dropdowns use Dimming for the selected zero-based label index.
@@ -144,18 +210,18 @@ class MeterIndicators:
             )
         kind = int(labels is None)  # Discrete or numeric without a range
         root = f"/GenericInput/{index}/"
+        self._add_label(root + "Name", name)
+        self._add_label(root + "Settings/CustomName", name)
         if labels is not None:
-            self._service.add_path(root + "Settings/Labels", labels, writeable=False)
+            self._add_label(root + "Settings/Labels", labels)
         else:
             self._service.add_path(root + "Settings/Unit", unit, writeable=False)
             self._service.add_path(
                 root + "Settings/Decimals", decimals, writeable=False
             )
         for suffix, initial in {
-            "Name": name,
-            "Settings/CustomName": name,
             "Settings/Group": GROUP,
-            "Settings/PrimaryLabel": label,
+            "Settings/PrimaryLabel": self._translate(label),
             "Settings/Type": kind,
             "Settings/ValidTypes": 1 << kind,
             "Settings/ShowUIInput": LOCAL_AND_REMOTE if value is not None else 0,
@@ -176,6 +242,7 @@ class MeterIndicators:
 
     def _measurement(self, paths, index, label, value):
         # GUI-v2 and VRM render labels differently. Keep numeric values identical.
+        label = self._translate(label)
         if index in SIGNED:
             remote = index + REMOTE_OFFSET
             exporting = value is not None and value < 0
@@ -206,12 +273,12 @@ class MeterIndicators:
         history = None
         if reading.partial:
             history = 1
-            label = _coverage(summary.first, summary.last, label)
+            label = _coverage(summary.first, summary.last, label, self._language)
         elif reading.balance is None and (online or self._energy.period != 0):
             history = 0
             if summary.missing_day:
-                label = _day(summary.missing_day)
-        paths["/GenericInput/9/Settings/PrimaryLabel"] = label
+                label = _day(summary.missing_day, self._language)
+        paths["/GenericInput/9/Settings/PrimaryLabel"] = self._translate(label)
         self._show(paths, 9, history)
 
     def publish(self, snapshot):
@@ -219,7 +286,7 @@ class MeterIndicators:
         self._energy.observe(snapshot)
         self._refresh()
 
-    def _refresh(self):
+    def _refresh(self, *, relabel=False):
         # Only Today includes instantaneous readings. Repaint both interfaces
         # on a selection change without sampling the meter a second time.
         snapshot = self._snapshot
@@ -230,6 +297,12 @@ class MeterIndicators:
         # Keep the status channel valid even when its text shares the Hz card.
         combined = available and snapshot["Frequency"] is not None
         with self._service as paths:
+            if relabel:
+                for path, text in self._static_labels.items():
+                    paths[path] = self._translate(text)
+                paths["/GenericInput/0/Settings/PrimaryLabel"] = self._translate(
+                    "Status"
+                )
             code = STATE_CODES.get(state, STATE_CODES["unavailable"])
             self._show(
                 paths, 0, code if live else None, 0 if combined else LOCAL_AND_REMOTE

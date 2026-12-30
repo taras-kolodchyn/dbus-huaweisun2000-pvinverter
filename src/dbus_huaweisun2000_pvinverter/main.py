@@ -251,13 +251,18 @@ class DbusSun2000Service:
                     source=f"{identity}/{settings.get('modbus_unit')}/{zone}",
                     zone=zone,
                 )
+                language = settings.watch_gui_language(self._on_gui_language)
                 self._indicators = meter_indicators.MeterIndicators(
-                    service, instance, energy
+                    service, instance, energy, language=language
                 )
             except Exception:
                 LOG.exception("Smart Meter indicators unavailable, keeping diagnostics")
 
         self._schedule_next_update(self._update_interval_ms)
+
+    def _on_gui_language(self, language):
+        if self._indicators is not None:
+            self._indicators.set_language(language)
 
     def _schedule_next_update(self, delay_ms):
         self._timeout_add(max(int(delay_ms), 100), self._update)

@@ -158,6 +158,68 @@ def check_shadow(address):
         server.close()
 
 
+def check_meter_language(address):
+    """Exercise both Venus language signals on the private test bus."""
+    from dbus_huaweisun2000_pvinverter.meter_indicators import (
+        MeterIndicators,
+        SELECTOR,
+        SERVICE_NAME,
+    )
+    from dbus_huaweisun2000_pvinverter.settings import HuaweiSUN2000Settings
+    from dbus_huaweisun2000_pvinverter.smart_meter import empty_snapshot
+
+    gx, panel, client = (dbus.bus.BusConnection(address) for _ in range(3))
+    path = "/Settings/Gui/Language"
+    local = VeDbusService("com.victronenergy.settings", bus=gx, register=False)
+    local.add_path(path, "uk", writeable=False)
+    local.register()
+    loop = GLib.MainLoop()
+    worker = threading.Thread(target=loop.run, daemon=True)
+    worker.start()
+    try:
+        changed = threading.Event()
+
+        def switch(code):
+            indicators.set_language(code)
+            changed.set()
+
+        def item(key):
+            return dbus.Interface(client.get_object(SERVICE_NAME, key), BUS_ITEM)
+
+        # Bypass LocalSettings registration and use only the isolated bus.
+        settings = HuaweiSUN2000Settings.__new__(HuaweiSUN2000Settings)
+        settings.dbus_conn = panel
+        language = settings.watch_gui_language(switch)
+        display = VeDbusService(SERVICE_NAME, bus=panel, register=False)
+        indicators = MeterIndicators(display, 101, language=language)
+        sample = empty_snapshot("online")
+        sample.update(Power=250, Frequency=50, LastUpdateTimestamp=time.time())
+        indicators.publish(sample)
+        periods = item(SELECTOR + "Settings/Labels")
+        selected = item(SELECTOR + "Dimming")
+        remote = item("/GenericInput/11/Settings/PrimaryLabel")
+        assert periods.GetValue()[0] == "Сьогодні"
+        assert remote.GetValue() == "✳️ Експорт"
+        assert selected.SetValue(1) == 0
+        local[path] = "en"
+        assert changed.wait(2) and periods.GetValue()[1] == "Yesterday"
+        assert selected.GetValue() == 1
+        assert item("/GenericInput/11/Settings/ShowUIInput").GetValue() == 0
+        changed.clear()
+        with local as paths:
+            paths[path] = "uk"
+        assert changed.wait(2) and periods.GetValue()[1] == "Учора"
+        assert selected.GetValue() == 1
+        assert selected.SetValue(0) == 0
+        assert remote.GetValue() == "✳️ Експорт"
+        assert item("/GenericInput/1/Value").GetValue() == -250
+    finally:
+        loop.quit()
+        worker.join(timeout=2)
+        for bus in (client, panel, gx):
+            bus.close()
+
+
 def main():
     DBusGMainLoop(set_as_default=True)
     with subprocess.Popen(
@@ -171,6 +233,7 @@ def main():
                 raise RuntimeError("Expected a private Unix D-Bus address")
             check(address)
             check_shadow(address)
+            check_meter_language(address)
         finally:
             daemon.terminate()
 

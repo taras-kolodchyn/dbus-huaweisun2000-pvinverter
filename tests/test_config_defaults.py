@@ -135,6 +135,32 @@ def test_indicator_instance_is_allocated_separately_and_on_demand():
     assert settings.get_vrm_instance() == 1
 
 
+def test_gui_language_follows_only_existing_gx_setting(monkeypatch):
+    settings = HuaweiSUN2000Settings()
+    item_import = Mock()
+    item = item_import.return_value
+    item.get_value.return_value = "uk"
+    monkeypatch.setitem(
+        sys.modules, "vedbus", types.SimpleNamespace(VeDbusItemImport=item_import)
+    )
+    on_change = Mock()
+    before = settings.settings._values.copy()
+    assert settings.watch_gui_language(on_change) == "uk"
+    bus, name, path, callback = item_import.call_args.args
+    assert bus is settings.dbus_conn
+    assert (name, path) == ("com.victronenergy.settings", "/Settings/Gui/Language")
+    callback(name, path, {"Value": "en"})
+    on_change.assert_called_once_with("en")
+    callback(name, path, {"Text": "English"})
+    assert on_change.call_count == 1
+    on_change.side_effect = RuntimeError("test display failure")
+    callback(name, path, {"Value": "uk"})
+    item.set_value.assert_not_called()
+    assert settings.settings._values == before
+    item_import.side_effect = RuntimeError("unavailable")
+    assert settings.watch_gui_language(on_change) is None
+
+
 def test_periods_read_the_gx_time_zone_without_changing_settings(caplog):
     settings = HuaweiSUN2000Settings()
     settings.dbus_conn = Mock()

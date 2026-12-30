@@ -148,6 +148,10 @@ sh /data/dbus-huaweisun2000-pvinverter/configure.sh --smart-meter indicators
 
 Open **Switches → Huawei Smart Meter → Energy period** on the GX display, in Remote Console or on the VRM dashboard. All three share the same selection.
 
+The panel follows **Settings → General → Language** on the GX. Select **Українська** to show Ukrainian labels on all three displays. The driver uses English for other languages or when the GX language is unavailable. There is no separate driver language setting. The driver reads `/Settings/Gui/Language` and updates labels when it changes, without restarting, polling the meter again or changing the selected period or history.
+
+Щоб увімкнути українські підписи, виберіть **Українська** в налаштуваннях мови Cerbo GX. На панелі **Huawei Smart Meter** у списку **Період обліку** доступні **Сьогодні**, **Учора**, **Цей тиждень**, **Цей місяць**, **Цей рік** і **За весь час**. Дати в історії показано у форматі ДД.ММ. Наприклад, **29.12 08:57–24:00 · Частково** означає, що перший збережений показ за 29 грудня отримано о 08:57. Дані до цього часу в підсумок не входять.
+
 | Energy period | What the panel shows |
 | --- | --- |
 | **Today** (initial default) | Today's import, export and balance in kWh, plus live total and phase power in W, grid frequency in Hz and meter status |
@@ -412,6 +416,8 @@ Check `issues` and `profiles` before using the results. Incomplete or inconsiste
 With the project's Venus Docker image already cached, run the integration check on a fresh private bus. It exercises repeated `SetValue` calls, invalid input, readback, expiry and link loss. The simulated item handles each call because the normal change callback skips identical values.
 
 The check also runs the driver with synthetic PV and meter inputs, verifies that Shadow Mode rejects writes, captures a paired reading and replays it offline.
+
+On the same private bus, the check switches a simulated GX language between Ukrainian and English and verifies that the selected meter period and export indicator survive the change.
 
 ```bash
 docker run --rm --pull=never --network none --read-only --tmpfs /tmp --tmpfs /run \

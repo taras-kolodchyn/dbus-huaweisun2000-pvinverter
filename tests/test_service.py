@@ -415,6 +415,7 @@ def test_indicator_service_reuses_samples_and_only_period_is_writable(
     settings.set("shadow_mode", shadow_mode)
     settings.get_indicator_instance = Mock(return_value=107)
     settings.get_meter_timezone = Mock(return_value=None)
+    settings.watch_gui_language = Mock(return_value="en")
     settings.dbus_conn = object()
     services = {}
 
@@ -494,6 +495,14 @@ def test_indicator_service_reuses_samples_and_only_period_is_writable(
     assert ui.paths[total + "Value"] == 350
     assert services[pv_name].paths["/Diagnostics/SmartMeter/Power"] == -350
     assert services[pv_name].paths["/Ac/Power"] == 42
+    (language_changed,) = settings.watch_gui_language.call_args.args
+    language_changed("uk")
+    assert ui.paths[selector + "Settings/Labels"][0] == "Сьогодні"
+    assert ui.paths[total + "Settings/PrimaryLabel"] == "Імпорт"
+    assert ui.paths[total + "Value"] == 350
+    language_changed("en")
+    assert ui.paths[selector + "Settings/Labels"][0] == "Today"
+    assert connector.calls == 2 and read.call_count == 1
     dim = selector + "Dimming"
     change = ui.meta[dim]["onchangecallback"]
     assert change(dim, 1)

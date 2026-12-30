@@ -228,6 +228,32 @@ class HuaweiSUN2000Settings(object):
     def get_vrm_instance(self):
         return int(self.settings["vrm_instance"].split(":")[1])
 
+    def watch_gui_language(self, on_change):
+        """Read the GX language and follow it without registering a new setting."""
+
+        def changed(_service, _path, changes):
+            # velib exits the process if an import callback raises.
+            try:
+                if "Value" in changes:
+                    on_change(changes["Value"])
+            except Exception:
+                logging.exception("Could not refresh Smart Meter labels")
+
+        try:
+            from vedbus import VeDbusItemImport
+
+            # Keep a strong reference. The signal tracker holds weak references.
+            self._gui_language = VeDbusItemImport(
+                self.dbus_conn,
+                "com.victronenergy.settings",
+                "/Settings/Gui/Language",
+                changed,
+            )
+            return self._gui_language.get_value()
+        except Exception as exc:
+            logging.warning("Using English Smart Meter labels: %s", exc)
+            return None
+
     def get_meter_timezone(self):
         # Read the GX setting without creating or changing a global setting.
         try:
