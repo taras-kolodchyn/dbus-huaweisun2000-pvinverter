@@ -840,6 +840,35 @@ At 0 s the load changes to 1 / 1 / 1 kW and the grid opens by default. The 30 kW
 
 In the 10 s expiry example the last renewal at 11 s expires at 21 s. The surplus returns and reaches 11 kW. A different test with a 90 s timer and Cerbo restored at 25 s exposes a recovery release at 26 s before a fresh cut at 29 s. These are modeled failure paths. The simulation cannot establish protection settings, island stability or safe generator operation.
 
+#### Source-specific emergency recovery (offline only)
+
+The examples above use `--policy legacy`. Select `--policy source` to compare the [alternative recovery policy](tools/ess_source_recovery.py) on the same plant. This switch exists only in the simulator.
+
+```bash
+python3 -IS tools/simulate_ac_emergency.py --policy source --sweep --fault-at 16 --restore-s 25 --gradient 5
+python3 -IS tools/simulate_ac_emergency.py --policy source --source grid --fault meter-stale --fault-at 16
+python3 -IS tools/simulate_ac_emergency.py --policy source --fault bms --fault-at 16 --gradient 5
+python3 -IS tools/simulate_ac_emergency.py --policy source --source generator --grid-return-s 32 --gradient 5 --trace
+```
+
+| Supply seen by the simulated GX | Decision while communication is available |
+| --- | --- |
+| Established grid | Keep normal ESS timing. With no fresh demand the planner requests the ceiling 57 s after the last accepted demand, reserving 3 s to confirm it. A missing meter alone does not imply an island. |
+| Island on AC-Out | Renew the existing bound or tighten it to the local proposal. Hold through initial sample matching. Missing BMS or invalid island data requests zero. A tighter bound, including zero, stays latched until grid handoff. |
+| Generator or unknown source | Request zero and renew it. A positive proposal cannot override this decision. |
+
+The pre-event grid is assumed known. After a link gap, two consecutive matching readbacks must pass the intent, device, age and timer checks. An unexpected limit or expired journal blocks further commands and reports `ownership-conflict`. A modeled timer expiry can expose the ceiling during the outage. The controller can reapply a valid protective bound only after communication returns.
+
+`--grid-return-s` reconnects the grid at an absolute second after islanding or generator transfer. After a source change or communication gap, three consecutive fresh grid proposals and confirmation of the prior command are required to lift the bound. The first handoff uses the lowest of the three proposals. Missing data restarts the count. This sample count is an experimental assumption. Normal placement-based rises still lack feedback in this study.
+
+| 120 s AC-Out example at 5%/s, 90 s timer | Legacy | Source-specific |
+| --- | --- | --- |
+| Island, Cerbo offline from 16 to 25 s | 30 kW at 26 s, surplus returns at 28 s | 3 kW at 26 s, no second surplus |
+| Island, BMS lost at 16 s | 149.72 Wh unabsorbed, 0 Wh unmet | 20.37 Wh unabsorbed, 84.17 Wh unmet |
+| Generator at 5 s, grid returns at 32 s | Zero remains held | 3 kW at 35 s after fresh grid proposals |
+
+The generator still sees an initial 8 kW reverse peak in the last example. A zero request takes time to affect AC power. At 0.5%/s with BMS lost from 16 to 25 s, the new zero request restarts the assumed two-second response delay. Unabsorbed energy increases from 121.20 to 126.23 Wh. The model disables battery exchange during BMS loss. These trade-offs depend on the simulated plant. Neither policy controls device expiry during an outage or establishes physical protection.
+
 ### AC-coupled load rejection on AC-Out-1
 
 The [offline power-balance model](tools/simulate_ac_coupling.py) starts with a balanced load matching PV generation. At second zero the load drops to the selected values. The default case has no grid, generator, remote control or assumed frequency protection. It uses a 30 kW three-phase PV inverter producing 14 kW, one Quattro 48/10000/140 per phase, a full nominal 48 V 1,600 Ah battery, zero charge permission and zero MPPT power.

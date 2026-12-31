@@ -1,0 +1,168 @@
+"""Source-specific recovery experiment for the in-memory AC fault model only."""
+
+import json
+
+from ess_watchdog import Plan, Recovery
+from simulate_venus_ess import VenusPlanner
+
+
+class SourceRecovery:
+    """Decide the request *before* planning a command or recording its intent.
+
+    The simulated pre-event connection is a known grid. Losing source evidence
+    revokes that privilege. After an outage only the intent journal survives.
+    """
+
+    GRID_SAMPLES = 3
+    CONFIRM_S = 3
+
+    def __init__(self, device, ceiling, ttl):
+        self.device = device
+        self.ceiling = ceiling
+        self.bound = ceiling
+        self.ttl = ttl
+        self.record = None
+        self.last = None
+        self._disconnect()
+        self._start(0, ceiling)
+        self.grid = True
+
+    def _disconnect(self):
+        self.planner = None
+        self.grid = False
+        self.samples = []
+        self.previous = None
+
+    def _start(self, now, readback):
+        self.planner = VenusPlanner(
+            self.ceiling, self.ceiling, self.CONFIRM_S, self.ttl, rise_hold="placement"
+        )
+        self.planner.tick(now, readback)
+
+    def _block(self):
+        self.record = json.dumps({"blocked": True})
+        self._disconnect()
+        return Plan(None, None, "conflict")
+
+    def _recover(self, now, readback):
+        # Use the existing journal schema and age bounds, but never ask the
+        # generic recovery routine to release a cap to establish ownership.
+        self.bound = self.ceiling
+        if self.record is not None:
+            journal = Recovery(
+                self.record, self.device, self.ceiling, self.CONFIRM_S, self.ttl
+            )
+            if journal.blocked:
+                return self._block()
+            entry = journal.entry
+            age = now - entry["sent"]
+            release = entry["released"].get("40126")
+            if not 0 <= age <= journal.max_age:
+                return self._block()
+            if release is not None:
+                if release > now or readback != self.ceiling:
+                    return self._block()
+            else:
+                self.bound = entry["limit"]
+                if readback != self.bound and not (
+                    age >= self.ttl and readback == self.ceiling
+                ):
+                    return self._block()
+        elif readback != self.ceiling:
+            return self._block()
+        consecutive = self.previous == (now - 1, readback)
+        self.previous = (now, readback)
+        if not consecutive:
+            return Plan(None, None, "checking")
+        self._start(now, readback)
+        return None
+
+    def tick(self, now, request, readback, *, source, recovering=False):
+        if (
+            type(now) is not int
+            or now < 0
+            or (self.last is not None and now <= self.last)
+        ):
+            return self._block()
+        if self.last is not None and now != self.last + 1:
+            self._disconnect()
+        self.last = now
+        if readback is None:
+            self._disconnect()
+            return Plan(None, None, "offline")
+        if type(readback) is not int or not 0 <= readback <= self.ceiling:
+            return self._block()
+        if self.planner is None:
+            checking = self._recover(now, readback)
+            if checking is not None:
+                return checking
+        elif self.planner.last_command is None and readback != self.ceiling:
+            return self._block()
+
+        request, reason = self._demand(now, source, request, readback, recovering)
+        if request is not None and not self.planner.request(request):
+            # A 60 s ESS lease defers cuts while awaiting confirmation. A
+            # matching sample here already confirms the preceding command.
+            if not self.grid and request < self.bound == readback:
+                self._start(now, readback)
+                self.planner.request(request)
+        plan = self.planner.tick(now, readback)
+        if plan.state == "unconfirmed":
+            return self._block()
+        if plan.state == "confirming":
+            return plan
+        self._remember(now, readback, plan)
+        return plan._replace(state=reason) if reason else plan
+
+    def _demand(self, now, source, request, readback, recovering):
+        if type(request) is not int or not 0 <= request <= self.ceiling:
+            request = None
+        reason = None
+        if source != "grid":
+            self.grid = False
+        if source != "grid" or request is None:
+            self.samples.clear()
+        elif not self.grid:
+            self.samples.append(request)
+            self.samples = self.samples[-self.GRID_SAMPLES :]
+            # A fresh planner may raise the protected limit only after the
+            # previous command has been confirmed and grid data is continuous.
+            if len(self.samples) == self.GRID_SAMPLES and readback == self.bound:
+                self.grid = True
+                request = min(self.samples)
+                if request > self.bound:
+                    self._start(now, readback)
+                reason = "grid-handoff"
+
+        if not self.grid:
+            if source == "generator":
+                target, reason = 0, "generator-zero"
+            elif source == "island":
+                if request is None and not recovering:
+                    target, reason = 0, "island-zero"
+                else:
+                    target, reason = request, "island-hold"
+            elif source == "grid":
+                target, reason = request, "grid-check"
+            else:
+                target, reason = 0, "unknown-zero"
+            # Explicit protective demand, independent of the grid ESS timeout.
+            # Never promote a looser readback after modeled timer expiry.
+            request = min(
+                self.bound, readback, target if target is not None else self.bound
+            )
+        return request, reason
+
+    def _remember(self, now, readback, plan):
+        cmd = plan.command_watts
+        if cmd is not None and cmd < self.ceiling:
+            self.record = Recovery.checkpoint(
+                self.device, self.ceiling, cmd, now, self.ttl
+            )
+        elif cmd == self.ceiling and self.record is not None:
+            entry = json.loads(self.record)
+            entry["released"]["40126"] = now
+            self.record = json.dumps(entry)
+        elif readback == self.ceiling and plan.target_watts in (None, self.ceiling):
+            self.record = None
+        self.bound = cmd if cmd is not None else readback

@@ -28,9 +28,11 @@ from simulate_venus_ess import (  # noqa: E402
     Supervisor,
 )
 from simulate_victron_shadow import VictronShadow, gx_sample  # noqa: E402
+from ess_source_recovery import SourceRecovery  # noqa: E402
 
 FAULTS = ("none", "cerbo", "dongle", "meter", "bms", "cerbo-bms", "meter-stale")
 SOURCES = ("grid", "island", "generator")
+POLICIES = ("legacy", "source")
 TICKS = 10
 EPS = 1e-6
 
@@ -59,6 +61,8 @@ class Emergency:
     derating: str = "none"
     rise_s: float = 1.5
     trip_delay_s: float | None = None
+    policy: str = "legacy"
+    grid_return_s: int | None = None
 
     def __post_init__(self):
         def check(name, x, lo, hi, whole=False):
@@ -67,6 +71,8 @@ class Emergency:
 
         if self.source not in SOURCES or self.fault not in FAULTS:
             raise ValueError("Unknown source or fault")
+        if self.policy not in POLICIES:
+            raise ValueError("Unknown recovery policy")
         if self.priority not in ("mppt", "ac") or self.derating not in DERATING:
             raise ValueError("Unknown priority or frequency response")
         if self.fault == "meter-stale" and self.source != "grid":
@@ -82,6 +88,11 @@ class Emergency:
         check("generator time", self.generator_s, 0, 600, True)
         if self.source == "generator" and self.generator_s >= self.seconds:
             raise ValueError("Generator must connect within the study")
+        if self.grid_return_s is not None:
+            if self.source == "grid":
+                raise ValueError("Grid return requires a prior disconnection")
+            start = self.generator_s if self.source == "generator" else 0
+            check("grid return", self.grid_return_s, start + 1, self.seconds - 1, True)
         check("position", self.position, 1, 2, True)
         check("PV", self.pv_w, 0, 14000, True)
         check("initial limit", self.initial_limit_w, 0, RATING, True)
@@ -112,12 +123,16 @@ class Emergency:
 
     @property
     def island_end(self):
-        return {"island": self.seconds, "grid": 0, "generator": self.generator_s}[
-            self.source
-        ]
+        return {
+            "island": self.grid_return_s or self.seconds,
+            "grid": 0,
+            "generator": self.generator_s,
+        }[self.source]
 
     def status(self, t):
         source = "island" if t < self.island_end else self.source
+        if self.grid_return_s is not None and t >= self.grid_return_s:
+            source = "grid"
         fault = (
             self.fault
             if self.fault_at <= t and (self.restore_s is None or t < self.restore_s)
@@ -204,9 +219,12 @@ class Control:
     def __init__(self, c):
         self.c = c
         self.shadow = VictronShadow()
-        self.sup = Supervisor(
-            "lab", RATING, RATING, 3, c.device_ttl, rise_hold="placement"
-        )
+        if c.policy == "source":
+            self.sup = SourceRecovery("lab", RATING, c.device_ttl)
+        else:
+            self.sup = Supervisor(
+                "lab", RATING, RATING, 3, c.device_ttl, rise_hold="placement"
+            )
         self.inv = SimulatedInverter(
             RATING,
             RATING,
@@ -218,7 +236,8 @@ class Control:
         )
         # The last renewal is one second before the load change. The plant
         # has already reached that limit. No pre-event energy is integrated.
-        plan = self.sup.tick(0, c.initial_limit_w, RATING)
+        options = dict(source="grid") if c.policy == "source" else {}
+        plan = self.sup.tick(0, c.initial_limit_w, RATING, **options)
         self.inv.dispatch(0, plan.command_watts)
         self.inv.power = min(c.pv_w, c.initial_limit_w)
         self.inv.ramp_start = 0
@@ -248,7 +267,8 @@ class Control:
         if not off:
             if self.was_off:
                 # A restarted GX retains only the simulated intent journal.
-                self.sup.planner = self.sup.recovery = None
+                if self.c.policy == "legacy":
+                    self.sup.planner = self.sup.recovery = None
                 self.shadow = VictronShadow()
             if online:
                 flow = _flow(self.c, source, fault != "bms", pv, energy, 1)
@@ -262,9 +282,14 @@ class Control:
                     request = obs["Limit"]
             else:
                 self.shadow = VictronShadow()
-            # No grid-tied evidence for a placement rise in this experiment.
-            # The existing supervisor still owns renewals and release/recovery.
-            plan = self.sup.tick(now, request, visible if online else None)
+            options = {}
+            if self.c.policy == "source":
+                # Only the GX snapshot identifies the supply to the controller.
+                mode = None
+                if online and obs["Reason"] != "unknown-source-or-topology":
+                    mode = obs["Mode"]
+                options = dict(source=mode, recovering=state == "recovering")
+            plan = self.sup.tick(now, request, visible if online else None, **options)
             command = plan.command_watts
             planner = plan.state
         self.was_off = off
@@ -392,6 +417,8 @@ def simulate(c, trace=False):
         )
     }
     warnings = [name for name, m in summary.items() if m["peak_w"] > EPS]
+    if any(r["planner"] == "conflict" for r in rows):
+        warnings.append("ownership-conflict")
     if summary["unabsorbed"]["end_w"] > EPS:
         warnings.append("surplus-at-horizon")
     if any(r["command_w"] == RATING and r["source"] != "grid" for r in rows):
@@ -454,6 +481,8 @@ def simulate(c, trace=False):
 
 def sweep(c):
     """Cross all independent failures with the same load, battery and timing."""
+    if c.grid_return_s is not None:
+        raise ValueError("Select a single source to study grid return")
     for source in SOURCES:
         if source == "generator" and c.generator_s >= c.seconds:
             continue
@@ -480,6 +509,9 @@ def main():
     )
     parser.add_argument("--fault", choices=FAULTS)
     parser.add_argument(
+        "--policy", choices=POLICIES, help="Limit recovery model (default legacy)"
+    )
+    parser.add_argument(
         "--position", type=int, choices=(1, 2), help="1 AC-Out, 2 AC-In 2"
     )
     parser.add_argument("--loads-w", type=float, nargs=3, metavar=("L1", "L2", "L3"))
@@ -487,6 +519,7 @@ def main():
         "fault-at",
         "restore-s",
         "generator-s",
+        "grid-return-s",
         "seconds",
         "pv-w",
         "initial-limit-w",
