@@ -31,6 +31,9 @@ def snapshot(t):
 
 
 class TransferSite(Site):
+    stale_at = 55
+    meter_only = False
+
     def sample(self, second, power, available):
         self.input_state = snapshot(second)
         self.loads = (1000,) * 3 if 12 <= second < 30 else LOADS
@@ -42,14 +45,14 @@ class TransferSite(Site):
                 # Grid phase targets are not applicable to island/generator operation.
                 self.bank.last_loss = second + 1
                 self.bank.pending.clear()
-        super().sample(second, power, available)
+        feedback = super().sample(second, power, available)
         flow = self.frames[-1]
         headroom = sum(flow.grid) if self.mode == 1 else 3 * min(flow.grid)
         evidence = None
         if self.bank:
             evidence = Evidence(
                 second,
-                (second, second - 1 if second == 55 else second, second),
+                (second, second - 1 if second == self.stale_at else second, second),
                 flow.grid,
                 sum(flow.grid),
                 sum(self.loads) - sum(flow.output),
@@ -63,6 +66,7 @@ class TransferSite(Site):
             grid_w=max(0, int(power + headroom - SETPOINT)),
             island_w=max(0, int(power + sum(flow.output))),
             evidence=evidence,
+            feedback=None if self.meter_only else feedback,
         )
         return self.supply
 
@@ -86,10 +90,36 @@ class TransferSite(Site):
                         self.ve[f"/Ac/ActiveIn/L{i}/{key}"] = 0
 
 
-def check(mode, modbus=False):
+def recovery_energy(rows, start, end):
+    """Integrate samples on the same [start, end) window for both policies."""
+    window = rows[start:end]
+    if len(window) != end - start or any(
+        r["t"] != t or r["mode"] != "grid" or r["evidence"] != "valid"
+        for t, r in enumerate(window, start)
+    ):
+        raise ValueError("Incomplete grid recovery window")
+
+    def wh(values):
+        return round(sum(values) / 3600, 4)
+
+    return dict(
+        start_s=start,
+        end_s=end,
+        discharge_wh=wh(max(0, -r["battery_w"]) for r in window),
+        pv_wh=wh(r["ac"] for r in window),
+        import_wh=wh(max(0, sum(r["grid_w"])) for r in window),
+        export_wh=wh(max(0, -sum(r["grid_w"])) for r in window),
+        phase_export_wh=[wh(max(0, -r["grid_w"][i]) for r in window) for i in range(3)],
+        commands=sum(r["command"] is not None for r in window),
+    )
+
+
+def check(mode, modbus=False, *, meter_only=False, recovery_seconds=25):
     from ve_utils import unwrap_dbus_value
 
     site = TransferSite(mode, 1, LOADS, quattro=modbus)
+    site.stale_at = stale = 30 + recovery_seconds
+    site.meter_only = meter_only
     rows = []
     with power_limit_lab(
         site=site,
@@ -110,8 +140,8 @@ def check(mode, modbus=False):
             if modbus:
                 event = {
                     15: ("dongle-restart", 1),
-                    57: ("dongle-restart", 1),
-                    58: ("replace-device", 1234),
+                    stale + 2: ("dongle-restart", 1),
+                    stale + 3: ("replace-device", 1234),
                 }.get(t)
                 audit = step(dongle_event=event, lost_ack=t == 12)
             else:
@@ -140,13 +170,14 @@ def check(mode, modbus=False):
                         grid_w=frame.grid,
                         battery_w=frame.battery,
                         grid_cap_w=site.supply.grid_w,
+                        recovery_cap_w=read(DIAG + "RecoveryCapWatts"),
                         phase_control=site.bank.active,
                     )
 
         poll(0)
         with controller(site.address) as proc:
             start = time.monotonic()
-            for t in range(1, 61):
+            for t in range(1, stale + 6):
                 time.sleep(max(0, start + t - time.monotonic()))
                 assert proc.poll() is None
                 poll(t)
@@ -183,13 +214,24 @@ def check(mode, modbus=False):
             assert rows[13]["ac"] == rows[12]["ac"] > 3000
             assert rows[20]["mode"] == "generator"
             assert all(r["observed"] == 0 for r in rows[20:27])
-            assert rows[55]["evidence"] == "stale-phase" and rows[55]["command"] == 0
-            assert rows[56]["observed"] == 0
-            assert all(r["command"] is None and r["limit"] is None for r in rows[57:])
-            assert rows[58]["state"] == "identity-mismatch"
+            assert (
+                rows[stale]["evidence"] == "stale-phase" and rows[stale]["command"] == 0
+            )
+            assert rows[stale + 1]["observed"] == 0
+            assert all(
+                r["command"] is None and r["limit"] is None for r in rows[stale + 2 :]
+            )
+            assert rows[stale + 3]["state"] == "identity-mismatch"
             assert sum(r["command"] is not None for r in rows) == rows[-1]["accepted"]
             result.update(
                 transport="loopback",
+                policy="meter-only" if meter_only else "ac-output",
+                recovery=recovery_energy(rows, 30, stale),
+                last_minute=(
+                    recovery_energy(rows, stale - 60, stale)
+                    if recovery_seconds >= 60
+                    else None
+                ),
                 phase_calls=site.bank.counts,
                 active_ticks=site.bank.active_ticks,
             )
@@ -205,6 +247,20 @@ def check(mode, modbus=False):
         assert all(not r["command"] for r in rows[30:handoff]), result
         assert 0 < rows[handoff]["command"] <= expected(mode, 1, LOADS), result
         assert rows[handoff + 1]["limit"] == rows[handoff]["command"], result
+        if modbus:
+            for r in rows[handoff:stale]:
+                cmd = r["command"]
+                if cmd is not None and cmd > r["observed"]:
+                    assert r["request"] is not None
+                    assert cmd <= min(r["request"], r["recovery_cap_w"])
+                    if r["t"] > handoff:
+                        assert r["ac"] == r["observed"]
+                        assert cmd - r["observed"] <= 600
+            if not meter_only:
+                assert rows[handoff]["command"] > rows[handoff]["grid_cap_w"]
+                assert result["recovery"]["export_wh"] == 0
+                if mode == 2:
+                    assert not any(result["recovery"]["phase_export_wh"])
         assert all(
             not r["accepted"] for r in site.requests if 12 <= r["tick"] < 30
         ), result
@@ -215,5 +271,19 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--mode", type=int, choices=(1, 2), default=1)
     parser.add_argument("--modbus", action="store_true")
+    parser.add_argument("--meter-only", action="store_true")
+    parser.add_argument("--recovery-seconds", type=int, choices=(25, 90), default=25)
     args = parser.parse_args()
-    print(json.dumps(check(args.mode, args.modbus), allow_nan=False))
+    if not args.modbus and (args.meter_only or args.recovery_seconds != 25):
+        parser.error("Recovery comparisons require --modbus")
+    print(
+        json.dumps(
+            check(
+                args.mode,
+                args.modbus,
+                meter_only=args.meter_only,
+                recovery_seconds=args.recovery_seconds,
+            ),
+            allow_nan=False,
+        )
+    )

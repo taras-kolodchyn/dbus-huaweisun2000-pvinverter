@@ -23,6 +23,7 @@ from simulate_venus_ess import (  # noqa: E402
 from simulate_smart_dongle import LAB_SERIAL, private_dongle  # noqa: E402
 from ess_telemetry import Evidence  # noqa: E402
 from ess_source_recovery import SourceRecovery  # noqa: E402
+from ess_feedback import Feedback, ac_return_cap  # noqa: E402
 
 SERVICE = "com.victronenergy.pvinverter.simulation"
 BUS_ITEM = "com.victronenergy.BusItem"
@@ -43,6 +44,7 @@ class Supply:
     island_w: int | None = None
     grid_w: int | None = None
     evidence: Evidence | None = None
+    feedback: Feedback | None = None
 
     def mode(self, now):
         if (
@@ -85,6 +87,7 @@ class PowerLimitModel:
         if check_inputs and not dongle_guard:
             raise ValueError("Input checks require guarded source recovery")
         self.check_inputs = check_inputs
+        self.grid_recovery = False
         self.last_charge = None
         self.dongle_guard = dongle_guard
         if dongle_guard and not source_policy:
@@ -154,6 +157,7 @@ class PowerLimitModel:
             self.paths[DIAG + "Supply"] = "unknown"
         if check_inputs:
             self.paths[DIAG + "Evidence"] = "waiting"
+            self.paths[DIAG + "RecoveryCapWatts"] = None
 
     @contextmanager
     def loopback(self):
@@ -195,11 +199,15 @@ class PowerLimitModel:
             else "unknown"
         )
         request = None
+        feedback = None
         if self.supply == "grid" and pending is not None:
-            request = min(int(pending), sup.ceiling, snapshot.grid_w)
+            request = min(int(pending), sup.ceiling)
+            if not self.check_inputs:
+                request = min(request, snapshot.grid_w)
         elif self.supply == "island":
             request = snapshot.island_w
         if self.check_inputs:
+            self.paths[DIAG + "RecoveryCapWatts"] = None
             evidence = snapshot.evidence if isinstance(snapshot, Supply) else None
             if not identity_ok:
                 issue = "identity-mismatch"
@@ -224,7 +232,22 @@ class PowerLimitModel:
                     charge_cut = evidence.charge_w == 0 and (
                         self.last_charge or (not sup.grid and sup.bound > cap)
                     )
-                    cap = min(cap, snapshot.grid_w)
+                    grid_cap = snapshot.grid_w
+                    f = snapshot.feedback
+                    if (
+                        self.grid_recovery
+                        and not charge_cut
+                        and isinstance(f, Feedback)
+                        and f.pv == power
+                        and f.grid == evidence.phases
+                        and evidence.charge_w == 0
+                    ):
+                        verified = ac_return_cap(f, self.second, grid_cap, RATING)
+                        if verified is not None:
+                            grid_cap = verified
+                            feedback = f
+                    cap = min(cap, grid_cap)
+                    self.paths[DIAG + "RecoveryCapWatts"] = cap
                     if charge_cut:
                         self.supply = "charge-cut"
                         if request is None:
@@ -232,6 +255,8 @@ class PowerLimitModel:
                 if type(request) is int:
                     request = min(request, cap)
                 self.last_charge = evidence.charge_w
+            if self.supply != "grid":
+                self.grid_recovery = True
         self.paths[DIAG + "Supply"] = self.supply
         self.paths[DIAG + "RequestWatts"] = pending
         plan = sup.tick(
@@ -241,6 +266,7 @@ class PowerLimitModel:
             source=self.supply,
             power=power,
             identity_ok=identity_ok,
+            feedback=feedback,
         )
         self.paths[DIAG + "FallbackState"] = "grid" if sup.grid else "protected"
         return plan

@@ -69,6 +69,50 @@ def grid_import(mode, phases):
     return sum(phases) if mode == 1 else 3 * min(phases)
 
 
+def ac_return_cap(sample, now, meter_cap, rating):
+    """Bound PV replacing measured AC-Out inverter supply after grid return.
+
+    The meter sees residual demand. Only credit converter output that can be
+    displaced in the same three-phase model, with unchanged phase targets.
+    Return None when the evidence cannot support adaptive recovery.
+    A verified meter cap still allows the normal small-step filter to work
+    when phase balancing leaves no room for *additional* discharge credit.
+    """
+    if (
+        not isinstance(sample, Feedback)
+        or not sample.valid(now, rating)
+        or sample.position != 1
+        or sample.battery >= 0
+        or not isinstance(sample.ve, VEBus)
+        or sample.ve.active_input != 1
+        or sample.ve.mppt != 0
+        or sample.ve.charge_limit != 0
+    ):
+        return None
+    residual = grid_import(sample.mode, sample.grid) - sample.setpoint
+    if residual < 0 or meter_cap != int(sample.pv + residual):
+        return None
+    # Validate VE.Bus vectors and reproduce this exact grid and DC sample
+    # before using output power. Even a valid sample may have no safe rise.
+    if placement_room(sample, 0, rating) is None:
+        return None
+    ve = sample.ve
+    converter = sum(ve.output) - sum(ve.active_in)
+    # Never count DC conversion losses or a phase transfer as extra load.
+    credit = min(converter, -sample.battery)
+    room = int(
+        min(
+            rating - sample.pv,
+            residual + credit,
+            grid_import(sample.mode, ve.output) - sample.setpoint,
+        )
+    )
+    if credit <= 0 or room <= residual:
+        return meter_cap
+    allowed = placement_room(sample, room, rating)
+    return max(meter_cap, int(sample.pv + (allowed or 0)))
+
+
 def placement_room(sample, room, rating):
     """Return a whole-watt bound, or None if the topology cannot be verified."""
     # The plant imports the planner via simulate_home_day. Keep the optional

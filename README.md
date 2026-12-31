@@ -935,7 +935,24 @@ run_pv_controller --mode 2 --modbus
 
 The stock beta22 controller sends PV and phase requests on private D-Bus. The lab checks sender PIDs, runs three simulated Quattros on grid, and routes the PV service's watt commands through paired FC16/FC03 sockets. Grid phase targets are discarded during source transfers. The island and generator use synthetic source and load inputs. This checks arbitration, not electrical stability. The fixture assumes 5%/s, a 2 s AC delay and a retained cap. The timer experiment below runs separately.
 
-At second 12 the reply to the 3 kW island cut is lost. Readback at 13 must confirm the cap without another write, while AC is still higher. The dongle restarts at 15. BMS loss at 18 calls for zero through generator operation. After three new grid proposals the handoff uses the tightest proposal capped by measured grid headroom. With Quattro discharge, that headroom can be much smaller than the house load. Check `grid_w`, `battery_w`, `grid_cap_w` and `command` in each grid row. Stale L2 data at 55 calls for zero. A second restart at 57 followed by a different serial at 58 blocks further writes.
+At second 12 the reply to the 3 kW island cut is lost. Readback at 13 must confirm the cap without another write, while AC is still higher. The dongle restarts at 15. BMS loss at 18 calls for zero through generator operation. The grid returns at second 30. After three new grid proposals the handoff uses the tightest bounded proposal. By default, stale L2 data at 55 calls for zero. A second restart at 57 followed by a different serial at 58 blocks further writes.
+
+##### Battery discharge after grid return
+
+Compare the same 90 seconds after grid return in each mode. The three final faults move to seconds 120, 122 and 123. Use the recovery version of the helper above.
+
+```bash
+for mode in 1 2; do
+  run_pv_controller --mode "$mode" --modbus --recovery-seconds 90 --meter-only > "meter-$mode.json"
+  run_pv_controller --mode "$mode" --modbus --recovery-seconds 90 > "output-$mode.json"
+done
+```
+
+The meter sees residual demand after the Quattros supply part of the load. The old limit (`grid_cap_w`) added only that residual to current PV, less the import setpoint. The new AC-Out calculation (`recovery_cap_w`) checks how much measured converter output PV can replace. It uses the sum in Total and three times the least-loaded phase in Per Phase. It excludes conversion losses and checks candidate grid flow against the same VE.Bus targets and DC limits. The ESS request and independent load cap remain upper bounds.
+
+Extra allowance requires coherent grid, battery and VE.Bus measurements on AC-Out with grid on input 2, active phase control, net battery discharge, no MPPT and no charge allowance. Without that evidence the additional allowance is zero. Invalid source or meter data still invokes source protection. After handoff, fresh feedback also reaches the adaptive rise filter. The experiment assumes constant loads and phase targets during each preview and does not change the installed driver.
+
+Compare `recovery` (seconds 30–119) and `last_minute` (60–119). Both integrate one-second samples and report discharge, PV, import and export in Wh. Net export can be zero while a phase exports in Total. Controller calls can arrive on different ticks across runs. The paired tests in `tests/test_grid_return.py` use identical request times, phase targets and loads for both policies.
 
 ##### Telemetry and timer experiments
 

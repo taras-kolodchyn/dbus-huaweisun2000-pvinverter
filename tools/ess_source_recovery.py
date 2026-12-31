@@ -165,6 +165,7 @@ class SourceRecovery:
         recovering=False,
         power=None,
         identity_ok=True,
+        feedback=None,
     ):
         if identity_ok is not True:
             return self._block("identity-mismatch")
@@ -208,7 +209,12 @@ class SourceRecovery:
             if not self.grid and request < self.bound == readback:
                 self._start(now, readback)
                 self.planner.request(request)
-        plan = self.planner.tick(now, readback)
+        plan = self.planner.tick(
+            now,
+            readback,
+            power=power,
+            feedback=feedback if self.grid and source == "grid" else None,
+        )
         if plan.state == "unconfirmed":
             return self._block()
         if plan.state == "confirming":
