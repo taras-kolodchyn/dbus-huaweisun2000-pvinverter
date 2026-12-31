@@ -1,0 +1,234 @@
+"""A paired loopback-only Modbus TCP fixture for a synthetic 30 kW SUN2000.
+
+The listener closes before the first request. Only the two sockets created in
+private_dongle() participate. Register semantics are simulation assumptions.
+"""
+
+from contextlib import contextmanager
+import socket
+import socketserver
+import struct
+import threading
+
+from simulate_venus_ess import DEVICE_TIMERS, SimulatedInverter
+
+RATING = 30000
+WORDS = {30075: 2, 32080: 2, 40125: 1, 40126: 2, 42014: 1, 42017: 2, 42019: 2}
+MBAP = struct.Struct(">HHHB")
+UNIT = 1
+
+
+class _Registers:
+    def __init__(self, ceiling, available, gradient, device_ttl, retained_limit, delay):
+        if not (
+            type(ceiling) is int
+            and 0 <= ceiling <= RATING
+            and type(available) is int
+            and gradient in (0.5, 5)
+            and type(device_ttl) is int
+            and device_ttl in (0, *DEVICE_TIMERS)
+            and type(delay) is int
+            and 1 <= delay <= 60
+        ):
+            raise ValueError("Invalid simulated dongle settings")
+        self.plant = SimulatedInverter(
+            RATING, ceiling, available, gradient, readback_delay=delay
+        )
+        self.available = available
+        self.retained = retained_limit
+        self.values = {
+            30075: RATING,
+            40125: 1000,
+            42014: 1,
+            42017: int(gradient * 1000),
+            42019: device_ttl,
+        }
+        self.second = 0
+        self.pending = None
+        self.refuse = False
+
+    def advance(self):
+        plant = self.plant
+        plant.available = min(self.available, self.percent_limit)
+        plant.ramp = RATING * self.values[42017] / 100000
+        plant.device_ttl = self.values[42019]
+        plant.retained_limit = self.retained or plant.device_ttl == 0
+        plant.advance(self.second, self.pending)
+        self.pending = None
+        self.second += 1
+        plant.observe(self.second)
+
+    @property
+    def percent_limit(self):
+        return RATING * self.values[40125] // 1000
+
+    def read(self, address):
+        if address == 40126:
+            return min(self.plant.visible, self.percent_limit)
+        if address == 32080:
+            return int(self.plant.power)
+        return self.values[address]
+
+    def write(self, address, value):
+        if self.refuse:
+            self.refuse = False
+            return 4
+        if address in (40125, 40126) and not self.values[42014]:
+            return 3
+        if address == 40126:
+            if value > self.plant.ceiling:
+                return 3
+            self.pending = value
+            return 0
+        ranges = {
+            40125: range(1001),
+            42014: (0, 1),
+            42017: (500, 5000),
+            42019: (0, *DEVICE_TIMERS),
+        }
+        if address not in ranges:
+            return 2
+        if value not in ranges[address]:
+            return 3
+        if address == 42014 and value == 0:
+            # Disable discards the transient watt command, preserving 40125.
+            self.pending = None
+            self.plant.limit = self.plant.visible = self.plant.ceiling
+            self.plant.expires = None
+        self.values[address] = value
+        return 0
+
+    def respond(self, pdu):
+        function = pdu[0]
+        if function not in (3, 16):
+            return bytes([function | 128, 1])
+        if len(pdu) < 5:
+            return bytes([function | 128, 3])
+        address, count = struct.unpack(">HH", pdu[1:5])
+        # Each operation must cover exactly one complete register.
+        if WORDS.get(address) != count:
+            return bytes([function | 128, 2])
+        size = count * 2
+        if function == 3:
+            if len(pdu) != 5:
+                return bytes([131, 3])
+            return bytes([3, size]) + self.read(address).to_bytes(size, "big")
+        if len(pdu) != 6 + size or pdu[5] != size:
+            return bytes([144, 3])
+        error = self.write(address, int.from_bytes(pdu[6:], "big"))
+        return bytes([144, error]) if error else pdu[:5]
+
+
+def _frame(transaction, pdu):
+    return MBAP.pack(transaction, 0, len(pdu) + 1, UNIT) + pdu
+
+
+def _receive(stream):
+    header = stream.read(MBAP.size)
+    if len(header) != MBAP.size:
+        raise ConnectionError("Missing Modbus header")
+    transaction, protocol, length, unit = MBAP.unpack(header)
+    if protocol or unit != UNIT or not 2 <= length <= 254:
+        raise ConnectionError("Invalid Modbus header")
+    pdu = stream.read(length - 1)
+    if len(pdu) != length - 1:
+        raise ConnectionError("Truncated Modbus payload")
+    return transaction, pdu
+
+
+class _Handler(socketserver.StreamRequestHandler):
+    timeout = 10
+
+    def handle(self):
+        try:
+            while True:
+                transaction, request = _receive(self.rfile)
+                response = self.server.registers.respond(request)
+                self.wfile.write(_frame(transaction, response))
+        except OSError:
+            return
+
+
+class _Client:
+    def __init__(self, connection, stream, registers):
+        self._connection = connection
+        self._stream = stream
+        self._registers = registers
+        self._transaction = 0
+        self._lose_ack = False
+
+    def _exchange(self, request):
+        self._transaction = (self._transaction + 1) & 0xFFFF
+        self._connection.sendall(_frame(self._transaction, request))
+        transaction, response = _receive(self._stream)
+        if self._transaction != transaction:
+            raise ConnectionError("Unexpected transaction ID")
+        if response[0] == request[0] | 128 and len(response) == 2:
+            raise OSError(f"Simulated Modbus exception {response[1]}")
+        return response
+
+    def read(self, address):
+        count = WORDS[address]
+        response = self._exchange(struct.pack(">BHH", 3, address, count))
+        if response[:2] != bytes([3, count * 2]) or len(response) != 2 + count * 2:
+            raise ConnectionError("Invalid read response")
+        return int.from_bytes(response[2:], "big")
+
+    def write(self, address, value):
+        count = WORDS[address]
+        if type(value) is not int or not 0 <= value < 1 << (16 * count):
+            raise ValueError("Expected an unsigned register value")
+        header = struct.pack(">BHHB", 16, address, count, count * 2)
+        response = self._exchange(header + value.to_bytes(count * 2, "big"))
+        if response != header[:5]:
+            raise ConnectionError("Invalid acknowledgement")
+        if self._lose_ack:
+            # Discard a successful reply at the client boundary. Do not retry.
+            self._lose_ack = False
+            raise TimeoutError("Simulated lost write acknowledgement")
+        return True
+
+    def advance(self):
+        """Advance one virtual second after synchronous Modbus exchanges."""
+        self._registers.advance()
+
+    def fail_next_write(self, mode):
+        if mode not in ("refuse", "lost-ack"):
+            raise ValueError("Unknown simulated fault")
+        self._registers.refuse = mode == "refuse"
+        self._lose_ack = mode == "lost-ack"
+
+
+@contextmanager
+def private_dongle(
+    *,
+    ceiling=RATING,
+    available=12000,
+    gradient=0.5,
+    device_ttl=10,
+    retained_limit=False,
+    readback_delay=1,
+):
+    """Pair two local TCP sockets and close the listener before starting Modbus."""
+    registers = _Registers(
+        ceiling, available, gradient, device_ttl, retained_limit, readback_delay
+    )
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as client:
+        client.settimeout(3)
+        with socketserver.TCPServer(("127.0.0.1", 0), _Handler) as server:
+            server.registers = registers
+            server.socket.settimeout(3)
+            client.connect(server.server_address)
+            peer, address = server.get_request()
+        with peer, client.makefile("rb") as stream:
+            if address != client.getsockname():
+                raise ConnectionError("Unexpected peer on private Modbus connection")
+            worker = threading.Thread(
+                target=server.finish_request, args=(peer, address), daemon=True
+            )
+            worker.start()
+            try:
+                yield _Client(client, stream, registers)
+            finally:
+                client.shutdown(socket.SHUT_WR)
+                worker.join(timeout=3)

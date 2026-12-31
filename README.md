@@ -368,7 +368,7 @@ With 12 kW of available PV and the default 30 kW rating, the two example request
 
 Each CSV row samples the model **before** any proposed command that second. `request_watts` is the incoming ESS value, `target_watts` includes the independent ceiling and hold, and `command_watts` is blank unless the simulator proposes a change or renewal. `readback_watts` is the last observed limit. `model_limit_watts` and `model_power_watts` show the simulated inverter even during a link outage.
 
-- `silence` (default) repeats the same ESS value every 5 seconds through second 20. Each repetition renews the 60-second ESS deadline. With the default 10-second device timer the last renewal is at second 70 and the modeled limit expires at second 80. If readback still shows the old limit at the deadline, the planner proposes the capped fallback.
+- `silence` (default) repeats the same ESS value every 5 seconds through second 20. Each repetition renews the 60-second ESS deadline. With the default 10-second device timer the last device renewal is at second 70. The planner proposes release at second 77 to allow up to three seconds for confirmation by second 80.
 - `disconnect` removes feedback during seconds 21–35. The planner discards the old request and ignores the one at second 25. `late-disconnect` drops the link one second before the ESS deadline.
 - `lost-ack` suppresses command acknowledgements while allowing readback. `refusal` leaves the device limit unchanged. The planner tolerates the previous reading for up to three seconds by default. An unrelated limit or a missed confirmation deadline blocks commands, including after a simulated restart.
 
@@ -391,7 +391,15 @@ python3 -I -S tools/simulate_venus_ess.py --device-ttl 90 --scenario late-discon
 python3 -I -S tools/simulate_venus_ess.py --device-ttl 60 --scenario late-disconnect --retained-limit
 ```
 
-The ESS deadline stays at 60 seconds after the last accepted request. Shorter device timers can be renewed up to the last instant that still permits expiry at this deadline. With a longer timer the planner renews an unchanged cap only on a fresh request that would outlast the current timer. It explicitly releases a remaining cap at the ESS deadline if connected. A link outage can delay release. In the 90-second example the last ESS request arrives at second 20, the link is down at seconds 79 and 80, and readback resumes at 81. Two matching reads allow one release at 82. Two more readings confirm the original ceiling at 84.
+The ESS deadline stays at 60 seconds after the last accepted request. Shorter device timers can be renewed up to the last instant that still permits expiry at this deadline. With a longer timer the planner renews an unchanged cap only on a fresh request that would outlast the current timer. For a 60-second device timer, the planner rejects a tighter request during an outstanding change if applying it later would extend the device lease beyond the deadline. Retry after readback.
+
+#### Release timing and small changes
+
+Both ESS tools reserve the confirmation window for release (default 3 s). With continuous feedback this can relax the cap up to 3 seconds early. A fresh request on the release tick takes priority. An earlier held increase must leave time for both confirmations. A command acknowledgement alone cannot confirm release. Use `--release-margin 0` to reproduce dispatch at the deadline and `--confirmation-seconds` to change the allowed feedback delay.
+
+The CSV columns `deadline_second`, `confirmed_second` and `fallback_state` track the last accepted request. `pending` means the model is waiting for readback, `overdue` means the deadline has arrived without a matching reading, and `unknown` covers unavailable or untrusted feedback. `on-time` and `late` refer to verified readback of the independent ceiling. In the 90-second example above, one-second readback confirms release at 78, before the outage at 79–80. With `--readback-delay 3`, the outage hides confirmation. Two readings after reconnection verify recovery at 82, which is late. These are virtual timestamps, not a guarantee during a real outage.
+
+For rapid decreases of up to 0.1% of rated power per sample (30 W at 30 kW), the planner can request a slightly lower limit to cover the following small steps. The default `--min-interval 3` allows up to 60 W extra reduction on a grouped request. A stable target can reclaim that headroom after the 30-second rise hold. A zero request, a larger drop, recovery or a required timer renewal bypasses grouping. The interval is a grouping window, not a hard limit on all traffic. With 60 consecutive requests from 9,000 to 8,941 W, the default 10 s device timer and 1 s feedback, the first minute contains 13 simulated commands including renewals. With `--min-interval 1` it contains 60.
 
 An independent simulated watchdog takes over after three missed driver heartbeats in `hang`. In `reboot` the simulated GX is unavailable at seconds 21–35. The ESS simulation preserves an in-memory JSON record across planner replacement. A recovery record stays eligible for the longer of 60 seconds and the device timer plus 10 seconds since dispatch. This extra time only permits verification and rollback. An unexpected limit, invalid record or conflicting owner blocks new commands. A fresh ESS request is needed after recovery.
 
@@ -444,7 +452,7 @@ Check `issues` and `profiles` before using the results. Incomplete or inconsiste
 
 The [test tool](tools/simulate_dbus_power_limit.py) runs the driver's PV service with an in-memory inverter and a second D-Bus connection acting as ESS. Each run creates and stops its own private daemon. Only this simulation exports a writable `/Ac/PowerLimit`. The installed driver, including Shadow Mode, keeps the path absent as required by the [Victron PV inverter interface](https://github.com/victronenergy/venus/wiki/dbus#pv-inverters) for devices without active control. There is no switch to enable it on a GX.
 
-Run from the repository root with the Venus image already cached. The container has no network, host D-Bus socket or writable checkout.
+Run from the repository root with the Venus image already cached. The container has only loopback networking, no host D-Bus socket and a read-only checkout.
 
 ```bash
 run_venus_test() {
@@ -457,6 +465,7 @@ run_venus_test tools/simulate_dbus_power_limit.py
 run_venus_test tools/simulate_dbus_power_limit.py --available-watts 14000 --gradient 5 \
   --ceiling-watts 11000 --request 1 9000 --request 6 9000
 run_venus_test tools/simulate_dbus_power_limit.py --ceiling-watts 11000 --retained-limit
+run_venus_test tests/integration/check_smart_dongle.py
 run_venus_test tests/integration/check_venus_ess.py
 ```
 
@@ -468,14 +477,43 @@ Each `--request SECOND WATTS` sends one `SetValue` call before that simulated se
 | 2 | — | 9,000 W | 9,000 W | 11,850 W | First matching readback |
 | 6 | 9,000 W | 9,000 W | 9,000 W | 11,250 W | Same value renews the deadline |
 | 21 | — | 9,000 W | 9,000 W | 9,000 W | Modeled generation reaches the target |
-| 66 | — | 30,000 W | 30,000 W | 9,000 W | 60 seconds since the last valid request |
+| 63 | — | 30,000 W | 9,000 W | 9,000 W | Release requested 57 seconds after the last call |
+| 64 | — | — | 30,000 W | 9,150 W | Confirmed before the deadline at 66 |
 
 - The limit is one total in watts across three phases. `SetValue` returns 0 for an accepted request, including zero watts. Invalid values and requests without usable feedback return 2. A repeated valid value renews the deadline even if it equals the current reading.
 - `GetValue` reports simulated readback. The path is invalid before the first sample, during outages and recovery, and after a confirmation failure. Read-only `/Diagnostics/PowerLimit/` paths expose `RequestWatts`, `TargetWatts`, `CommandWatts`, `ReadbackWatts` and `State`. Commands only affect the model in memory.
 - The shared model assumes one-second readback, a 30-second hold on increases, a 10-second device timer and a default 0.5%/s power ramp. The second example falls back to the independent 11,000 W ceiling. The timer and ramp are assumptions. This check does not run the Venus 3.90 ESS controller or establish Huawei firmware behavior.
-- With `--retained-limit` the model ignores timer expiry. At second 66 the planner requests an explicit release to 11,000 W while `/Ac/PowerLimit` still reads 9,000 W. Readback confirms 11,000 W at second 67. In this case a release request at the 60-second deadline cannot demonstrate confirmed fallback within 60 seconds.
+- With `--retained-limit` the model ignores timer expiry. The third example confirms 11,000 W at second 64. Adding `--release-margin 0` delays confirmation to second 67, one second late.
 
 The integration check covers D-Bus change signals, zero and repeated requests, invalid input, expiry, link loss, recovery and refusal. It also checks read-only Shadow Mode, capture and replay, GX language changes, the daily meter panel and slow polling. Expected warnings come from simulated polling failures.
+
+#### Smart Dongle emulator
+
+Add `--modbus` to send the simulated service's commands through the [local Smart Dongle emulator](tools/simulate_smart_dongle.py). It pairs a TCP client and server on an ephemeral port on `127.0.0.1` and closes the listener before exchanging frames. It takes no host, port or GX settings. The only writable destination is the paired in-memory model. Each virtual second the test client reads power and limit with FC03 and sends any proposed watt command with FC16.
+
+```bash
+run_venus_test tools/simulate_dbus_power_limit.py --modbus --retained-limit \
+  --device-ttl 90 --readback-delay 3 --ceiling-watts 11000
+run_venus_test tools/simulate_dbus_power_limit.py --modbus --fault lost-ack
+run_venus_test tools/simulate_dbus_power_limit.py --modbus --fault reboot --fault-second 8
+run_venus_test tools/simulate_dbus_power_limit.py --modbus --device-ttl 90 \
+  --retained-limit --fault refuse --fault-second 63
+```
+
+The following register behavior is specific to the emulator. A single operation must cover one whole register, most significant word first.
+
+| Address | Words | Model |
+| --- | ---: | --- |
+| 30075 / 32080 | 2 each | Read-only rating and modeled output in watts |
+| 40125 | 1 | Independent cap from 0 to 1,000 in tenths of a percent |
+| 40126 | 2 | Watt limit with delayed readback, bounded by the configured ceiling and percentage cap |
+| 42014 | 1 | Starts enabled. Disabling drops the temporary watt limit and rejects changes to both limits |
+| 42017 | 2 | Raw 500 or 5,000 for 0.5%/s or 5%/s |
+| 42019 | 2 | Timer in seconds, 0 retains the cap in this model |
+
+`--fault` affects the first request second unless overridden. `lost-ack` discards a successful reply. `refuse` rejects the command without changing the cap. Both require a command on that tick. `disconnect` removes feedback for one tick. `reboot` replaces the simulated planner while retaining the recovery record and inverter state. Neither restarts a real service.
+
+Compare `set_value_result` (D-Bus return code), `result` (simulated transport outcome), `limit_watts` (usable readback) and `power_watts` (output). `command_count` includes renewals and attempts without an acknowledgement. The diagnostics group also exposes `Transport`, `Result`, `CommandCount`, `DeadlineSecond`, `ConfirmedSecond` and `FallbackState`.
 
 ### AC-coupled load rejection on AC-Out-1
 

@@ -2,7 +2,7 @@
 
 import argparse
 from concurrent.futures import Future
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 import csv
 from pathlib import Path
 import subprocess
@@ -13,7 +13,13 @@ from types import SimpleNamespace
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 sys.path.insert(0, "/opt/victronenergy/dbus-systemcalc-py/ext/velib_python")
 
-from simulate_venus_ess import ESS_TIMEOUT, SimulatedInverter, Supervisor  # noqa: E402
+from simulate_venus_ess import (  # noqa: E402
+    ESS_TIMEOUT,
+    SimulatedInverter,
+    Supervisor,
+    add_control_options,
+)
+from simulate_smart_dongle import private_dongle  # noqa: E402
 
 SERVICE = "com.victronenergy.pvinverter.simulation"
 BUS_ITEM = "com.victronenergy.BusItem"
@@ -27,12 +33,39 @@ class PowerLimitModel:
     """A request received before tick N belongs to simulated second N."""
 
     def __init__(
-        self, *, ceiling=RATING, available=12000, gradient=0.5, retained_limit=False
+        self,
+        *,
+        ceiling=RATING,
+        available=12000,
+        gradient=0.5,
+        retained_limit=False,
+        readback_delay=1,
+        confirmation_seconds=3,
+        device_ttl=10,
+        release_margin=None,
+        min_interval=3,
     ):
-        self.supervisor = Supervisor("synthetic-sun2000", RATING, ceiling, 3)
-        self.inverter = SimulatedInverter(
-            RATING, ceiling, available, gradient, retained_limit=retained_limit
+        if type(readback_delay) is not int or not 1 <= readback_delay <= 60:
+            raise ValueError("Expected a readback delay of 1 to 60 seconds")
+        self.supervisor = Supervisor(
+            "synthetic-sun2000",
+            RATING,
+            ceiling,
+            confirmation_seconds,
+            device_ttl,
+            release_margin=release_margin,
+            min_interval=min_interval,
         )
+        self.options = dict(
+            ceiling=ceiling,
+            available=available,
+            gradient=gradient,
+            retained_limit=retained_limit,
+            device_ttl=device_ttl,
+            readback_delay=readback_delay,
+        )
+        self.inverter = SimulatedInverter(RATING, **self.options)
+        self._dongle = None
         self.second = -1
         self.pv = None
         self.paths = {
@@ -42,7 +75,26 @@ class PowerLimitModel:
             DIAG + "TargetWatts": None,
             DIAG + "CommandWatts": None,
             DIAG + "ReadbackWatts": None,
+            DIAG + "DeadlineSecond": None,
+            DIAG + "ConfirmedSecond": None,
+            DIAG + "FallbackState": "idle",
+            DIAG + "CommandCount": 0,
+            DIAG + "Transport": "memory",
+            DIAG + "Result": "none",
         }
+
+    @contextmanager
+    def loopback(self):
+        """Attach only the paired test server, never a configured Modbus host."""
+        if self.second != -1 or self._dongle is not None:
+            raise RuntimeError("Choose a transport before the first sample")
+        with private_dongle(**self.options) as dongle:
+            self._dongle = dongle
+            self.paths[DIAG + "Transport"] = "loopback"
+            try:
+                yield
+            finally:
+                self._dongle = None
 
     def request(self, watts):
         # The offline supervisor starts seeded with the assumed ceiling. Wait
@@ -50,24 +102,39 @@ class PowerLimitModel:
         planner = self.supervisor.planner
         return self.second >= 0 and planner is not None and planner.request(watts)
 
-    def step(self, *, online=True, refuse=False):
+    def step(self, *, online=True, refuse=False, lost_ack=False, reboot=False):
+        if self._dongle is None and self.paths[DIAG + "Transport"] == "loopback":
+            raise RuntimeError("Loopback session ended")
         self.second += 1
-        observed = self.inverter.observe(self.second)
-        readback = observed if online else None
-        planner = self.supervisor.planner
-        request = planner.pending if planner is not None else None
-        plan = self.supervisor.tick(self.second, None, readback)
+        if reboot:
+            online = False
+        readback = None
+        if self._dongle is None:
+            observed = self.inverter.observe(self.second)
+            readback = observed if online else None
+            power = self.inverter.power
+        elif online:
+            try:
+                power = self._dongle.read(32080)
+                readback = self._dongle.read(40126)
+            except OSError:
+                online = False
+        plan = self.supervisor.tick(
+            self.second, None, readback, failure="reboot" if reboot else None
+        )
         planner = self.supervisor.planner
         ready = planner is not None and planner.online and not planner.blocked
         self.paths[LIMIT] = readback if ready else None
         self.paths[DIAG + "State"] = plan.state
-        self.paths[DIAG + "RequestWatts"] = request
+        self.paths[DIAG + "RequestWatts"] = self.supervisor.accepted
         self.paths[DIAG + "TargetWatts"] = plan.target_watts
         self.paths[DIAG + "CommandWatts"] = plan.command_watts
         self.paths[DIAG + "ReadbackWatts"] = readback
+        self.paths[DIAG + "DeadlineSecond"] = self.supervisor.deadline
+        self.paths[DIAG + "ConfirmedSecond"] = self.supervisor.confirmed_at
+        self.paths[DIAG + "FallbackState"] = self.supervisor.fallback_state
         self.pv = None
         if online:
-            power = self.inverter.power
             self.pv = {
                 "/Ac/Power": power,
                 "/Ac/MaxPower": RATING,
@@ -76,7 +143,25 @@ class PowerLimitModel:
                 "/StatusCode": 7,
                 **dict.fromkeys(PHASE_POWERS, power / 3),
             }
-        self.inverter.advance(self.second, None if refuse else plan.command_watts)
+        result = "none" if online else "offline"
+        command = plan.command_watts
+        if command is not None:
+            self.paths[DIAG + "CommandCount"] += 1
+            result = "refused" if refuse else "lost-ack" if lost_ack else "ack"
+            if self._dongle is not None:
+                if refuse or lost_ack:
+                    self._dongle.fail_next_write("refuse" if refuse else "lost-ack")
+                try:
+                    self._dongle.write(40126, command)
+                except TimeoutError:
+                    result = "lost-ack"
+                except OSError:
+                    result = "refused"
+        self.paths[DIAG + "Result"] = result
+        if self._dongle is None:
+            self.inverter.advance(self.second, None if refuse else command)
+        else:
+            self._dongle.advance()
 
 
 @contextmanager
@@ -100,7 +185,7 @@ def private_bus():
 
 
 @contextmanager
-def power_limit_lab(**options):
+def power_limit_lab(*, modbus=False, **options):
     """Run the driver's PV service and an independent client on a private bus."""
     import dbus
     from gi.repository import GLib
@@ -172,7 +257,7 @@ def power_limit_lab(**options):
         update_time_ms=1000,
         custom_name="SUN2000 simulation",
     )
-    with private_bus() as address:
+    with private_bus() as address, model.loopback() if modbus else nullcontext():
         server = dbus.bus.BusConnection(address)
         client = dbus.bus.BusConnection(address)
         loop = GLib.MainLoop()
@@ -201,11 +286,19 @@ def main():
     parser.add_argument("--ceiling-watts", type=int, default=RATING)
     parser.add_argument("--available-watts", type=int, default=12000)
     parser.add_argument("--gradient", type=float, choices=(0.5, 5), default=0.5)
+    add_control_options(parser)
+    parser.add_argument("--readback-delay", type=int, choices=range(1, 6), default=1)
     parser.add_argument(
-        "--retained-limit",
+        "--modbus",
         action="store_true",
-        help="Keep the cap until the model receives an explicit release",
+        help="Use only the built-in loopback Modbus TCP emulator",
     )
+    parser.add_argument(
+        "--fault",
+        choices=("refuse", "lost-ack", "disconnect", "reboot"),
+        help="Inject a fault on one simulated second",
+    )
+    parser.add_argument("--fault-second", type=int, help="Default: first request")
     parser.add_argument(
         "--request",
         type=int,
@@ -222,6 +315,11 @@ def main():
         parser.error("Expected positive seconds and 0–30000 watts")
     if not all(0 <= w <= RATING for w in (args.ceiling_watts, args.available_watts)):
         parser.error("Ceiling and available power must be within 0–30000 watts")
+    fault_second = min(calls) if args.fault_second is None else args.fault_second
+    if args.fault_second is not None and (
+        not args.fault or not 1 <= fault_second <= max(calls) + ESS_TIMEOUT
+    ):
+        parser.error("Use --fault-second with a fault within the simulation")
 
     from ve_utils import unwrap_dbus_value
 
@@ -230,6 +328,12 @@ def main():
         available=args.available_watts,
         gradient=args.gradient,
         retained_limit=args.retained_limit,
+        confirmation_seconds=args.confirmation_seconds,
+        device_ttl=args.device_ttl,
+        readback_delay=args.readback_delay,
+        release_margin=args.release_margin,
+        min_interval=args.min_interval,
+        modbus=args.modbus,
     ) as (item, step):
         limit = item(LIMIT)
         fields = {
@@ -239,15 +343,26 @@ def main():
             "limit_watts": limit,
             "power_watts": item("/Ac/Power"),
             "state": item(DIAG + "State"),
+            "transport": item(DIAG + "Transport"),
+            "result": item(DIAG + "Result"),
+            "command_count": item(DIAG + "CommandCount"),
+            "deadline_second": item(DIAG + "DeadlineSecond"),
+            "confirmed_second": item(DIAG + "ConfirmedSecond"),
+            "fallback_state": item(DIAG + "FallbackState"),
         }
         writer = csv.writer(sys.stdout)
-        writer.writerow(["second", *fields])
-        for second in range(max(calls) + ESS_TIMEOUT + 2):
-            if second in calls and limit.SetValue(calls[second]) != 0:
-                raise RuntimeError(f"Rejected ESS request at {second}s")
-            step()
+        writer.writerow(["second", *fields, "set_value_result"])
+        for second in range(max(calls) + ESS_TIMEOUT + 10):
+            status = limit.SetValue(calls[second]) if second in calls else None
+            fault = args.fault if second == fault_second else None
+            step(
+                online=fault != "disconnect",
+                refuse=fault == "refuse",
+                lost_ack=fault == "lost-ack",
+                reboot=fault == "reboot",
+            )
             values = [unwrap_dbus_value(p.GetValue()) for p in fields.values()]
-            writer.writerow([second, *values])
+            writer.writerow([second, *values, status])
 
 
 if __name__ == "__main__":

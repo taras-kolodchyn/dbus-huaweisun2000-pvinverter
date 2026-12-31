@@ -44,9 +44,11 @@ def test_renewals_do_not_keep_ess_alive_and_release_respects_external_limit():
     rows = list(simulate(ceiling_watts=11000))
     assert [r.second for r in rows if r.request_watts] == [0, 5, 10, 15, 20]
     assert [r.second for r in rows if r.command_watts == 9000] == list(range(0, 71, 5))
-    assert all(r.readback_watts == 9000 for r in rows[1:80])
-    assert rows[80].state == "fallback"
-    assert rows[80].command_watts is None
+    assert all(r.readback_watts == 9000 for r in rows[1:78])
+    assert rows[77].state == "fallback"
+    assert rows[77].command_watts == 11000
+    assert rows[78].confirmed_second == 78
+    assert rows[80].deadline_second == 80
     assert rows[80].readback_watts == rows[81].readback_watts == 11000
     assert rows[81].command_watts is None
 
@@ -119,11 +121,14 @@ def test_timeout_prevents_silent_retries_if_confirmation_arrives_too_late():
     assert all(not r["command_watts"] for r in rows[1:])
 
 
-def test_late_disconnect_with_sticky_limit_needs_a_verified_release():
-    rows = run_scenario("--scenario", "late-disconnect", "--retained-limit")
+def test_late_disconnect_without_margin_needs_a_verified_release():
+    rows = run_scenario(
+        "--scenario", "late-disconnect", "--retained-limit", "--release-margin", "0"
+    )
     assert rows[80]["model_limit_watts"] == "9000"
     assert rows[82]["command_watts"] == "30000"
     assert rows[84]["state"] == "restored"
+    assert rows[84]["fallback_state"] == "late"
 
 
 def test_restart_during_release_cannot_replay_or_confirm_stale_data():
@@ -243,7 +248,9 @@ def test_lost_ack_does_not_duplicate_a_command_confirmed_by_readback():
 
 
 def test_disconnect_one_second_before_ess_timeout_never_extends_device_lease():
-    rows = list(simulate(scenario="late-disconnect", ceiling_watts=10500))
+    rows = list(
+        simulate(scenario="late-disconnect", ceiling_watts=10500, release_margin=0)
+    )
     assert rows[79].state == rows[80].state == "offline"
     assert rows[79].model_limit_watts == 9000
     assert rows[80].model_limit_watts == rows[81].readback_watts == 10500
@@ -253,7 +260,7 @@ def test_disconnect_one_second_before_ess_timeout_never_extends_device_lease():
 
 
 def test_heartbeat_off_the_refresh_schedule_aligns_last_renewal_to_ess_deadline():
-    planner = VenusPlanner(30000, 30000)
+    planner = VenusPlanner(30000, 30000, release_margin=0)
     planner.tick(0, 30000)
     assert planner.request(1000)
     assert planner.tick(0, 30000).command_watts == 1000
@@ -269,7 +276,7 @@ def test_heartbeat_off_the_refresh_schedule_aligns_last_renewal_to_ess_deadline(
 
 
 def test_queued_rise_one_second_before_expiry_cannot_start_a_new_device_lease():
-    planner = VenusPlanner(30000, 30000)
+    planner = VenusPlanner(30000, 30000, release_margin=0)
     planner.tick(0, 30000)
     readback = 30000
     for second in range(62):
@@ -291,10 +298,10 @@ def test_request_requires_feedback_and_invalid_values_do_not_renew_it():
     for bad in (-1, 30001, True, "2400", None, float("nan"), float("inf")):
         assert not planner.request(bad)
     assert planner.tick(0, 30000) == Plan(5400, 5400, "tighten")
-    for second in range(1, 60):
+    for second in range(1, 57):
         assert not planner.request(False)
         assert planner.tick(second, 5400).target_watts == 5400
-    assert planner.tick(60, 5400) == Plan(30000, 30000, "fallback")
+    assert planner.tick(57, 5400) == Plan(30000, 30000, "fallback")
 
 
 def test_pending_rise_does_not_bypass_hold_and_is_cancelled_by_feedback_loss():
@@ -339,7 +346,9 @@ def test_cli_without_dbus_or_modbus():
 @pytest.mark.parametrize("ttl", [10, 30, 60, 90, 120])
 @pytest.mark.parametrize("sticky", [True, False])
 def test_device_timer_does_not_extend_ess_or_invalidate_its_own_recovery(ttl, sticky):
-    options = dict(device_ttl=ttl, retained_limit=sticky, ceiling_watts=11000)
+    options = dict(
+        device_ttl=ttl, retained_limit=sticky, ceiling_watts=11000, release_margin=0
+    )
     online = list(simulate(**options))
     assert all(r.model_limit_watts == 9000 for r in online[1:80])
     assert online[80].state == "fallback"
@@ -363,9 +372,11 @@ def test_device_ttl_must_be_one_of_the_supported_integer_values(ttl):
 
 def test_cli_long_timer_and_independent_ess_deadline():
     rows = run_scenario("--device-ttl", "90", "--scenario", "late-disconnect")
-    assert rows[81]["model_limit_watts"] == "9000"
-    assert rows[82]["command_watts"] == "30000"
-    assert rows[84]["state"] == "restored"
+    assert rows[77]["command_watts"] == "30000"
+    assert rows[78]["confirmed_second"] == "78"
+    assert rows[80]["fallback_state"] == "on-time"
+    assert rows[81]["model_limit_watts"] == "30000"
+    assert all(not r["command_watts"] for r in rows[78:])
 
 
 @pytest.mark.parametrize("ttl", [90, 120])
@@ -373,21 +384,21 @@ def test_long_device_timer_does_not_freeze_raising_or_renew_after_silence(ttl):
     planner = VenusPlanner(30000, 30000, device_ttl=ttl)
     planner.tick(0, 30000)
     readback = 30000
-    for second in range(201):
+    for second in range(198):
         if second <= 140 and second % 5 == 0:
             assert planner.request(9000 if second < 5 else 11000)
         plan = planner.tick(second, readback)
         if plan.command_watts is not None:
-            assert second <= 140 or second == 200
+            assert second <= 140 or second == 197
             readback = plan.command_watts
-        if 35 <= second < 200:
+        if 35 <= second < 197:
             assert readback == 11000
             assert second - planner.last_command[0] < ttl
     assert plan == Plan(30000, 30000, "fallback")
 
 
 def test_heartbeat_just_before_half_ttl_and_late_outage():
-    owner = Supervisor("pv", 30000, 30000, 3, 90)
+    owner = Supervisor("pv", 30000, 30000, 3, 90, release_margin=0)
     for second in range(103):
         plan = owner.tick(
             second, 9000 if second in (0, 44) else None, 30000 if second == 0 else 9000
@@ -401,7 +412,7 @@ def test_heartbeat_just_before_half_ttl_and_late_outage():
 
 
 def test_fallback_intent_prevents_duplicate_after_restart_with_stale_feedback():
-    owner = Supervisor("pv", 30000, 30000, 3, 90)
+    owner = Supervisor("pv", 30000, 30000, 3, 90, release_margin=0)
     for second in range(81):
         plan = owner.tick(
             second, 9000 if second in (0, 20) else None, 30000 if second == 0 else 9000
@@ -436,7 +447,7 @@ def test_returning_hung_planner_cannot_race_watchdog_even_after_second_failure()
 
 
 def test_delayed_confirmation_cannot_create_a_late_sixty_second_lease():
-    planner = VenusPlanner(30000, 30000, device_ttl=60)
+    planner = VenusPlanner(30000, 30000, device_ttl=60, release_margin=0)
     planner.tick(0, 30000)
     for second in range(62):
         if second in (0, 1):
@@ -447,3 +458,56 @@ def test_delayed_confirmation_cannot_create_a_late_sixty_second_lease():
         proposed = planner.tick(second, readback)
         assert proposed.command_watts == (9000 if second == 0 else None)
     assert proposed == Plan(30000, None, "fallback")
+
+
+@pytest.mark.parametrize("ttl", [10, 30, 60, 90, 120])
+@pytest.mark.parametrize("retained", [False, True])
+@pytest.mark.parametrize("delay", [1, 2, 3])
+def test_release_reserves_confirmation_time_for_all_timers(ttl, retained, delay):
+    rows = list(
+        simulate(
+            device_ttl=ttl,
+            retained_limit=retained,
+            readback_delay=delay,
+            ceiling_watts=11000,
+        )
+    )
+    assert rows[77].command_watts == 11000
+    assert rows[77].deadline_second == 80
+    assert rows[77].fallback_state == "pending"
+    assert rows[77].readback_watts == 9000
+    assert rows[77 + delay].readback_watts == 11000
+    assert rows[-1].confirmed_second == 77 + delay
+    assert rows[-1].fallback_state == "on-time"
+    assert all(r.command_watts is None for r in rows[78:])
+
+
+def test_late_unknown_and_unconfirmed_are_distinct_from_on_time():
+    rows = list(simulate(device_ttl=90, release_margin=0, readback_delay=2))
+    assert rows[80].fallback_state == "overdue"
+    assert rows[82].fallback_state == "late"
+    assert rows[82].confirmed_second == 82
+    rows = list(simulate(device_ttl=90, scenario="late-disconnect", readback_delay=3))
+    assert rows[80].fallback_state == "unknown"
+    assert rows[81].confirmed_second is None
+    assert rows[82].confirmed_second == 82
+    assert rows[82].fallback_state == "late"
+    assert [r.command_watts for r in rows[77:] if r.command_watts is not None] == [
+        30000
+    ]
+
+
+@pytest.mark.parametrize(
+    "option",
+    [
+        {"min_interval": False},
+        {"min_interval": 0},
+        {"min_interval": 6},
+        {"release_margin": True},
+        {"release_margin": -1},
+        {"release_margin": 6},
+    ],
+)
+def test_invalid_policy_options_are_rejected(option):
+    with pytest.raises(ValueError):
+        next(simulate(**option))

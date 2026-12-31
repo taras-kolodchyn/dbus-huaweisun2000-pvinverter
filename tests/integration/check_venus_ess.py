@@ -77,16 +77,22 @@ def check_power_limit():
         subscription.remove()
         assert limit.GetValue() == 9000 and power.GetValue() == 11850
         assert limit.GetText() == "9000 W"
-        for second in range(3, 66):
+        for second in range(3, 63):
             if second == 6:
                 assert limit.SetValue(9000) == 0  # Same value renews the request.
-            if second == 65:
+            if second == 62:
                 assert limit.SetValue(-1) == 2  # Rejection must not renew it.
             step()
         assert limit.GetValue() == 9000 and power.GetValue() == 9000
         step()
         assert state.GetValue() == "fallback"
-        assert limit.GetValue() == 30000 and power.GetValue() == 9000
+        assert item(DIAG + "DeadlineSecond").GetValue() == 66
+        assert item(DIAG + "FallbackState").GetValue() == "pending"
+        assert limit.GetValue() == 9000 and power.GetValue() == 9000
+        step()
+        assert item(DIAG + "ConfirmedSecond").GetValue() == 64
+        assert item(DIAG + "FallbackState").GetValue() == "on-time"
+        assert limit.GetValue() == 30000 and power.GetValue() == 9150
         assert limit.SetValue(0) == 0
         step()
         step()
@@ -118,6 +124,70 @@ def check_power_limit():
         assert item(DIAG + "ReadbackWatts").GetValue() == 11000
         assert unwrap_dbus_value(limit.GetValue()) is None
         assert limit.SetValue(9000) == 2
+
+
+def check_dongle():
+    """Exercise D-Bus → FC16 → FC03 → D-Bus, including an ambiguous reply."""
+    with power_limit_lab(
+        modbus=True,
+        ceiling=11000,
+        device_ttl=90,
+        readback_delay=3,
+        retained_limit=True,
+    ) as (item, step):
+        limit = item(LIMIT)
+        step()
+        assert item(DIAG + "Transport").GetValue() == "loopback"
+        assert limit.SetValue(9000) == 0
+        step(lost_ack=True)
+        assert item(DIAG + "Result").GetValue() == "lost-ack"
+        for _ in range(2):
+            step()
+            assert limit.GetValue() == 11000
+        step()
+        assert limit.GetValue() == 9000
+        assert item("/Ac/Power").GetValue() == 10550
+        assert item(DIAG + "CommandCount").GetValue() == 1
+        for _ in range(54):
+            step()
+        assert item(DIAG + "Result").GetValue() == "ack"
+        assert item(DIAG + "CommandWatts").GetValue() == 11000
+        assert item(DIAG + "FallbackState").GetValue() == "pending"
+        assert limit.GetValue() == 9000
+        for _ in range(3):
+            step()
+        assert item(DIAG + "ConfirmedSecond").GetValue() == 61
+        assert item(DIAG + "FallbackState").GetValue() == "on-time"
+        assert limit.GetValue() == 11000
+        assert item(DIAG + "CommandCount").GetValue() == 2
+        assert limit.SetValue(0) == 0
+        step(refuse=True)
+        assert item(DIAG + "Result").GetValue() == "refused"
+        for _ in range(3):
+            step()
+        assert item(DIAG + "State").GetValue() == "unconfirmed"
+        assert unwrap_dbus_value(limit.GetValue()) is None
+        assert limit.SetValue(8000) == 2
+
+    with power_limit_lab(modbus=True) as (item, step):
+        limit = item(LIMIT)
+        step()
+        for t in range(60):
+            assert limit.SetValue(9000 - t) == 0
+            step()
+        assert item(DIAG + "CommandCount").GetValue() == 13
+        assert limit.SetValue(0) == 0
+        step()
+        assert item(DIAG + "CommandWatts").GetValue() == 0
+        step()
+        assert limit.GetValue() == 0
+        step(online=False)
+        assert unwrap_dbus_value(limit.GetValue()) is None
+        assert limit.SetValue(1000) == 2
+        for _ in range(6):
+            step()
+        assert limit.GetValue() == 30000
+        assert item(DIAG + "State").GetValue() == "idle"
 
 
 def check_shadow(address):
@@ -376,6 +446,7 @@ def check_slow_reads(address):
 
 def main():
     check_power_limit()
+    check_dongle()
     with private_bus() as address:
         check_shadow(address)
         check_meter_language(address)

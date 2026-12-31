@@ -52,7 +52,16 @@ class VenusPlanner:
     timeout blocks new commands for the rest of the run.
     """
 
-    def __init__(self, max_watts, ceiling_watts, confirmation_seconds=3, device_ttl=10):
+    def __init__(
+        self,
+        max_watts,
+        ceiling_watts,
+        confirmation_seconds=3,
+        device_ttl=10,
+        *,
+        release_margin=None,
+        min_interval=3,
+    ):
         if type(max_watts) is not int or max_watts <= 0:
             raise ValueError("Expected a positive integer rating")
         if type(ceiling_watts) is not int or not 0 <= ceiling_watts <= max_watts:
@@ -60,6 +69,16 @@ class VenusPlanner:
         self.device_ttl = validate_timer(device_ttl)
         if type(confirmation_seconds) is not int or not 1 <= confirmation_seconds <= 5:
             raise ValueError("Confirmation window must be 1 to 5 seconds")
+        if release_margin is None:
+            release_margin = confirmation_seconds
+        if type(release_margin) is not int or not 0 <= release_margin <= 5:
+            raise ValueError("Release margin must be 0 to 5 seconds")
+        if type(min_interval) is not int or not 1 <= min_interval <= 5:
+            raise ValueError("Small-change interval must be 1 to 5 seconds")
+        self.release_margin = release_margin
+        self.min_interval = min_interval
+        self.small_change = max_watts // 1000
+        self.last_request = self.group_floor = None
         self.max_watts = max_watts
         self.ceiling = ceiling_watts
         self.limiter = None
@@ -67,6 +86,7 @@ class VenusPlanner:
         self.confirmation_seconds = confirmation_seconds
         self.previous = None
         self.renew_until = None
+        self.change_until = None
         self.pending = None
         self.blocked = False
         self.online = False
@@ -80,8 +100,48 @@ class VenusPlanner:
             or not 0 <= watts <= self.max_watts
         ):
             return False
+        if (
+            self.device_ttl == ESS_TIMEOUT
+            and self.previous is not None
+            and int(watts) < self.last_command[1]
+        ):
+            # A full 60-second device lease cannot start on a later tick. The
+            # caller must retry a tighter request after the pending readback.
+            return False
         self.pending = watts
         return True
+
+    def _filter(self, now, request):
+        """Leave room for a burst of tiny decreases without exceeding a request.
+
+        Allow up to 0.1% of rating per remaining one-second tick. The normal
+        rise hold applies when this reserve turns out to be unnecessary.
+        """
+        if request is None or self.min_interval == 1:
+            return request
+        last = self.last_request
+        watts = int(request)
+        self.last_request = (now, watts)
+        reserve = self.small_change * (self.min_interval - 1)
+        if (
+            last is not None
+            and now - last[0] < self.min_interval
+            and 0 < watts < last[1] <= self.ceiling
+            and last[1] - watts <= self.small_change
+        ):
+            if (
+                self.group_floor is None
+                or not watts - reserve <= self.group_floor <= watts
+            ):
+                self.group_floor = max(1, watts - reserve)
+            return self.group_floor
+        # A repeated input is a heartbeat, not a new burst. Pass it through
+        # so a sustained plateau can still start the ordinary 30 s rise hold.
+        if self.group_floor is not None and not (
+            self.group_floor <= watts <= self.group_floor + reserve + self.small_change
+        ):
+            self.group_floor = None
+        return request
 
     def tick(self, now, readback_watts):
         request_watts, self.pending = self.pending, None
@@ -90,6 +150,8 @@ class VenusPlanner:
         )
         if not self.online:
             self.limiter = self.last_command = self.renew_until = None
+            self.change_until = None
+            self.last_request = self.group_floor = None
             self.previous = None
             return Plan(None, None, "offline")
         waiting = False
@@ -107,32 +169,44 @@ class VenusPlanner:
             return Plan(None, None, "unconfirmed")
 
         if self.limiter is None:
-            if waiting:
-                return Plan(self.last_command[1], None, "confirming")
             if request_watts is None:
+                if waiting:
+                    return Plan(self.last_command[1], None, "confirming")
                 return Plan(None, None, "idle")
+            # A new call while release is in flight starts a fresh lease. Keep
+            # its target, but only dispatch once the release has been observed.
             self.limiter = PowerLimiter(
-                self.max_watts, ceiling_watts=self.ceiling, timeout_seconds=ESS_TIMEOUT
+                self.max_watts,
+                ceiling_watts=self.ceiling,
+                timeout_seconds=ESS_TIMEOUT - self.release_margin,
             )
 
-        decision = self.limiter.update(now, request_watts)
+        filtered = self._filter(now, request_watts)
+        decision = self.limiter.update(now, filtered)
+        if decision.reason in ("raise", "fallback"):
+            self.group_floor = None
         if request_watts is not None:
             # Short timers can be aligned to the ESS deadline. Longer timers
             # require explicit release and may only renew on a fresh request.
             self.renew_until = now + ESS_TIMEOUT - self.device_ttl
+            self.change_until = (
+                now + ESS_TIMEOUT - self.release_margin - self.confirmation_seconds
+            )
         target = decision.limit_watts
         if waiting:
             return Plan(target, None, "confirming")
-        state = decision.reason
+        state = "coalesced" if filtered != request_watts else decision.reason
         command = None
         if (
-            self.device_ttl <= ESS_TIMEOUT
-            and now > self.renew_until
-            and target < self.ceiling
+            target < self.ceiling
             and target != readback_watts
+            and (
+                now > self.change_until
+                or (self.device_ttl <= ESS_TIMEOUT and now > self.renew_until)
+            )
         ):
-            # A queued change or delayed confirmation can leave too little
-            # time for another full device timer before the ESS deadline.
+            # A held rise must leave time both for its own readback and
+            # for the release. A short device lease must still fit as well.
             return Plan(readback_watts, None, "hold")
         if target != readback_watts:
             command = target
@@ -140,7 +214,13 @@ class VenusPlanner:
             age = now - self.last_command[0] if self.last_command else self.device_ttl
             if self.device_ttl <= ESS_TIMEOUT:
                 renew = now <= self.renew_until and (
-                    age >= self.device_ttl // 2 or now == self.renew_until
+                    age >= self.device_ttl // 2
+                    or (
+                        now == self.renew_until
+                        and (
+                            self.device_ttl < ESS_TIMEOUT or age >= self.release_margin
+                        )
+                    )
                 )
             else:
                 renew = (
@@ -160,17 +240,51 @@ class VenusPlanner:
 class Supervisor:
     """Keep the model journal separate from the replaceable ESS planner."""
 
-    def __init__(self, device, rating, ceiling, confirmation_seconds, device_ttl=10):
+    def __init__(
+        self,
+        device,
+        rating,
+        ceiling,
+        confirmation_seconds,
+        device_ttl=10,
+        *,
+        release_margin=None,
+        min_interval=3,
+    ):
         self.device = device
         self.ceiling = ceiling
         self.device_ttl = device_ttl
         self.options = (rating, ceiling, confirmation_seconds, device_ttl)
+        self.policy = dict(release_margin=release_margin, min_interval=min_interval)
         self.watchdog = Watchdog()
-        self.planner = VenusPlanner(*self.options)
+        self.planner = VenusPlanner(*self.options, **self.policy)
+        self.release_margin = self.planner.release_margin
+        self.deadline = self.confirmed_at = None
+        self.fallback_state = "idle"
         self.planner.tick(0, ceiling)
         self.record = self.recovery = None
 
     def tick(self, now, incoming, readback, failure=None):
+        self.accepted = None
+        plan = self._plan(now, incoming, readback, failure)
+        if self.accepted is not None:
+            self.deadline = now + ESS_TIMEOUT
+            self.confirmed_at = None
+            self.fallback_state = "active"
+        if self.deadline is None or self.confirmed_at is not None:
+            return plan
+        # Recovery may restore the ceiling before the planned release. Keep
+        # the real verification time even if the link disappears afterwards.
+        if readback == self.ceiling and plan.state in ("idle", "fallback", "restored"):
+            self.confirmed_at = now
+            self.fallback_state = "on-time" if now <= self.deadline else "late"
+        elif self.planner is None or self.planner.blocked or not self.planner.online:
+            self.fallback_state = "unknown"
+        elif now >= self.deadline - self.release_margin:
+            self.fallback_state = "pending" if now < self.deadline else "overdue"
+        return plan
+
+    def _plan(self, now, incoming, readback, failure):
         if self.watchdog.tick(now, heartbeat=failure != "hang"):
             self.planner = None
         elif failure == "hang":
@@ -199,10 +313,11 @@ class Supervisor:
                 return plan
             self.recovery = None
             self.watchdog = Watchdog(now)
-            self.planner = VenusPlanner(*self.options)
+            self.planner = VenusPlanner(*self.options, **self.policy)
             self.planner.tick(now, readback)
         if incoming is not None:
             self.planner.request(incoming)
+        self.accepted = self.planner.pending
         plan = self.planner.tick(now, readback)
         if plan.state == "unconfirmed":
             # Preserve the refusal across driver replacement.
@@ -216,7 +331,10 @@ class Supervisor:
             entry = json.loads(self.record)
             entry["released"]["40126"] = now
             self.record = json.dumps(entry)
-        elif readback == self.ceiling and plan.state in ("idle", "fallback"):
+        elif readback == self.ceiling and (
+            plan.state in ("idle", "fallback")
+            or (plan.state == "steady" and plan.target_watts == self.ceiling)
+        ):
             self.record = None
         return plan
 
@@ -280,6 +398,9 @@ class Sample(NamedTuple):
     readback_watts: int | None
     model_limit_watts: int
     model_power_watts: float
+    deadline_second: int | None
+    confirmed_second: int | None
+    fallback_state: str
     grid_l1_watts: float
     grid_l2_watts: float
     grid_l3_watts: float
@@ -300,11 +421,19 @@ def simulate(
     confirmation_seconds=3,
     retained_limit=False,
     device_ttl=10,
+    release_margin=None,
+    min_interval=3,
 ):
     """Sample before each command. Readback and physical response can lag."""
     ceiling = max_watts if ceiling_watts is None else ceiling_watts
     supervisor = Supervisor(
-        "synthetic-sun2000", max_watts, ceiling, confirmation_seconds, device_ttl
+        "synthetic-sun2000",
+        max_watts,
+        ceiling,
+        confirmation_seconds,
+        device_ttl,
+        release_margin=release_margin,
+        min_interval=min_interval,
     )
     if not 1 <= readback_delay <= 60 or not 0 <= response_delay <= 60:
         raise ValueError("Invalid readback or response delay")
@@ -362,11 +491,43 @@ def simulate(
             readback,
             inverter.limit,
             round(power, 3),
+            supervisor.deadline,
+            supervisor.confirmed_at,
+            supervisor.fallback_state,
             *(round(load - power / 3, 3) for load in loads),
         )
         if plan.command_watts is not None and scenario != "lost-ack":
             ack_at = second + max(1, math.ceil(ack_delay))
         inverter.advance(second, None if scenario == "refusal" else plan.command_watts)
+
+
+def add_control_options(parser):
+    parser.add_argument(
+        "--confirmation-seconds", type=int, choices=range(1, 6), default=3
+    )
+    parser.add_argument(
+        "--release-margin",
+        type=int,
+        choices=range(6),
+        help="Seconds reserved for fallback readback (default: confirmation window)",
+    )
+    parser.add_argument(
+        "--min-interval",
+        type=int,
+        choices=range(1, 6),
+        default=3,
+        help="Group small reductions over this many seconds (1 disables grouping)",
+    )
+    parser.add_argument(
+        "--device-ttl",
+        type=int,
+        choices=DEVICE_TIMERS,
+        default=10,
+        help="Assumed 42019 duration in seconds",
+    )
+    parser.add_argument(
+        "--retained-limit", action="store_true", help="Disable assumed device expiry"
+    )
 
 
 def main():
@@ -379,21 +540,11 @@ def main():
     parser.add_argument("--ceiling-watts", type=int)
     parser.add_argument("--available-watts", type=int, default=12000)
     parser.add_argument("--gradient", type=float, help="Rated %% per second")
-    parser.add_argument(
-        "--device-ttl",
-        type=int,
-        choices=DEVICE_TIMERS,
-        default=10,
-        help="Assumed 42019 duration in seconds",
-    )
+    add_control_options(parser)
     parser.add_argument("--scenario", choices=SCENARIOS, default="silence")
-    parser.add_argument(
-        "--retained-limit", action="store_true", help="Disable assumed device expiry"
-    )
     parser.add_argument("--readback-delay", type=int, help="Seconds")
     parser.add_argument("--ack-delay", type=float, help="Seconds")
     parser.add_argument("--response-delay", type=float, help="Seconds")
-    parser.add_argument("--confirmation-seconds", type=int, default=3)
     parser.add_argument("--trial", type=Path, help="Copied A/B trial directory")
     parser.add_argument("--leg", choices=("A", "B"))
     args = vars(parser.parse_args())
