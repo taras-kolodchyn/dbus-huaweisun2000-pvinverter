@@ -13,6 +13,22 @@ class OutputMonitor:
     def __init__(self):
         self.best = None
         self.stalled = 0
+        self.last_output = None
+        self.rises = 0
+
+    def rising_above_limit(self, now, power, limit):
+        last = self.last_output
+        self.last_output = (now, power, limit)
+        if (
+            last
+            and last[0] == now - 1
+            and last[2] == limit
+            and power > max(limit, last[1]) + TOLERANCE
+        ):
+            self.rises += 1
+        else:
+            self.rises = 0
+        return self.rises >= 2
 
     def stalled_above_limit(self, power, limit):
         if power <= limit + TOLERANCE:
@@ -139,7 +155,19 @@ class SourceRecovery:
             self.planner.last_command = (entry["sent"], readback)
         return None
 
-    def tick(self, now, request, readback, *, source, recovering=False, power=None):
+    def tick(
+        self,
+        now,
+        request,
+        readback,
+        *,
+        source,
+        recovering=False,
+        power=None,
+        identity_ok=True,
+    ):
+        if identity_ok is not True:
+            return self._block("identity-mismatch")
         if (
             type(now) is not int
             or now < 0
@@ -164,6 +192,10 @@ class SourceRecovery:
         if self.monitor is not None:
             if type(power) not in (float, int) or not 0 <= power <= self.ceiling:
                 return self._block()
+            if readback == self.bound and self.monitor.rising_above_limit(
+                now, power, readback
+            ):
+                return self._block("ac-rising")
             if readback == self.bound and self.monitor.stalled_above_limit(
                 power, readback
             ):
@@ -213,6 +245,8 @@ class SourceRecovery:
         if not self.grid:
             if source == "generator":
                 target, reason = 0, "generator-zero"
+            elif source == "charge-cut":
+                target, reason = request, "charge-cut"
             elif source == "island":
                 if request is None and not recovering:
                     target, reason = 0, "island-zero"

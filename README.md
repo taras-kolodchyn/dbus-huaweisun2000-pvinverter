@@ -799,6 +799,7 @@ The following register behavior is specific to the emulator. A single operation 
 
 | Address | Words | Model |
 | --- | ---: | --- |
+| 30015 | 10 | Read-only synthetic serial, checked on each guarded loopback poll |
 | 30075 / 32080 | 2 each | Read-only rating and modeled output in watts |
 | 40125 | 1 | Independent cap from 0 to 1,000 in tenths of a percent |
 | 40126 | 2 | Watt limit with delayed readback, bounded by the configured ceiling and percentage cap |
@@ -922,6 +923,43 @@ The generator still sees an initial 8 kW reverse peak in the last example. A zer
 The 60 s test verifies the sender PID of real hub4control calls on private D-Bus. It injects synthetic AC-Out telemetry, with grid on input 2, islanding at 12 s, a simulated controller interruption at 15 s, loss of BMS at 18 s, generator at 20 s, contradictory inputs at 27 s and grid return at 30 s. The interruption exercises loss of state and readback in the model. The Victron executable stays running. The fixture checks command arbitration and readback, without simulating electrical stability or opening a Modbus connection.
 
 Only the opt-in laboratory service uses this interface. A stale or inconsistent snapshot or missing BMS requests zero. Grid calls cannot override local island demand or a generator cut. After transfer, three fresh proposals are required, each capped by synchronized phase measurements. Actual requests can arrive five seconds apart, so this lab and daily replay allow up to six seconds between proposals while valid grid evidence continues. The one-second emergency sweep still requires consecutive proposals.
+
+##### Stock controller through the Smart Dongle
+
+For the end-to-end variant, use the same verified local files and Docker isolation as above. In the definition of `run_pv_controller`, replace `check_venus_controller.py` with `check_venus_recovery.py`, then run both modes.
+
+```bash
+run_pv_controller --mode 1 --modbus
+run_pv_controller --mode 2 --modbus
+```
+
+The stock beta22 controller sends PV and phase requests on private D-Bus. The lab checks sender PIDs, runs three simulated Quattros on grid, and routes the PV service's watt commands through paired FC16/FC03 sockets. Grid phase targets are discarded during source transfers. The island and generator use synthetic source and load inputs. This checks arbitration, not electrical stability. The fixture assumes 5%/s, a 2 s AC delay and a retained cap. The timer experiment below runs separately.
+
+At second 12 the reply to the 3 kW island cut is lost. Readback at 13 must confirm the cap without another write, while AC is still higher. The dongle restarts at 15. BMS loss at 18 calls for zero through generator operation. After three new grid proposals the handoff uses the tightest proposal capped by measured grid headroom. With Quattro discharge, that headroom can be much smaller than the house load. Check `grid_w`, `battery_w`, `grid_cap_w` and `command` in each grid row. Stale L2 data at 55 calls for zero. A second restart at 57 followed by a different serial at 58 blocks further writes.
+
+##### Telemetry and timer experiments
+
+Use the earlier `run_venus_test` helper with the cached image and loopback only.
+
+```bash
+run_venus_test tools/simulate_telemetry_faults.py
+run_venus_test tools/simulate_dongle_timers.py --device-ttl 90
+run_venus_test tools/simulate_dongle_timers.py
+run_venus_test tests/integration/check_dongle_evidence.py
+```
+
+The [telemetry matrix](tools/simulate_telemetry_faults.py) covers 11 cases at both ramp rates. The opt-in lab requires matching one-second timestamps for the BMS and, on grid, the meter and each phase. It compares phase sums against total power and a synthetic Victron PV estimate against FC03, with 50 W tolerance. An unchanged value with a fresh timestamp is allowed. Data frozen behind a falsely updated timestamp can escape detection. Invalid site data requests zero only when the device is identified and the recovery policy permits a command. Three new grid calls are required before raising the cap. A 3 kW charge budget falling to zero cuts the 9 kW request to the 6 kW load, preserving stricter requests. Two consecutive rises over 10 W above a confirmed cap block the run, as does a serial mismatch. These thresholds and synthetic measurements are for testing only.
+
+The [timer matrix](tools/simulate_dongle_timers.py) uses a single accepted 9 kW command at second 0. It compares five timer settings under continuous polling, an open but silent connection, Cerbo loss, Ethernet loss, a dongle restart and a two-second outage. Interruptions start at 7 s after the last read at 6 s. A restart here interrupts communication, leaving the inverter running. Each scenario ends at the configured timer plus 12 s.
+
+| Assumed 42019 behavior at 90 s | Continuous reads | Open, silent | Sustained link loss |
+| --- | ---: | ---: | ---: |
+| From last watt command | 90 s | 90 s | 90 s |
+| Reset on any successful FC03 | Held | 96 s | 96 s |
+| Start on disconnect, cancel on reconnect | Held | Held | 97 s |
+| Retain regardless of timer | Held | Held | Held |
+
+`expires_s` records the hidden device transition. `observed_s` records the first successful read of the ceiling. A missing observation cannot establish retention. Continuous polling alone cannot distinguish the last three hypotheses if the limit stays in place. None of these runs identifies the behavior of a physical inverter.
 
 #### Compare device timer hypotheses
 

@@ -15,6 +15,8 @@ from check_venus_controller import (
     expected,
 )
 from simulate_dbus_power_limit import DIAG, LIMIT, Supply, power_limit_lab
+from ess_telemetry import Evidence
+from quattro_balance import PHASES
 
 
 def snapshot(t):
@@ -32,16 +34,37 @@ class TransferSite(Site):
     def sample(self, second, power, available):
         self.input_state = snapshot(second)
         self.loads = (1000,) * 3 if 12 <= second < 30 else LOADS
-        self.input = replace(self.input, loads=self.loads)
+        self.input = replace(
+            self.input, loads=self.loads, connected=self.input_state.bms
+        )
+        if self.bank:
+            if self.input_state.source != 1 or self.input_state.active != 1:
+                # Grid phase targets are not applicable to island/generator operation.
+                self.bank.last_loss = second + 1
+                self.bank.pending.clear()
         super().sample(second, power, available)
         flow = self.frames[-1]
         headroom = sum(flow.grid) if self.mode == 1 else 3 * min(flow.grid)
+        evidence = None
+        if self.bank:
+            evidence = Evidence(
+                second,
+                (second, second - 1 if second == 55 else second, second),
+                flow.grid,
+                sum(flow.grid),
+                sum(self.loads) - sum(flow.output),
+                second,
+                self.bank.charge_limit,
+                sum(self.loads),
+            )
         # Matched measurements, full battery, zero MPPT and no charge allowance.
-        return replace(
+        self.supply = replace(
             self.input_state,
             grid_w=max(0, int(power + headroom - SETPOINT)),
             island_w=max(0, int(power + sum(flow.output))),
+            evidence=evidence,
         )
+        return self.supply
 
     def publish(self, model):
         super().publish(model)
@@ -63,14 +86,17 @@ class TransferSite(Site):
                         self.ve[f"/Ac/ActiveIn/L{i}/{key}"] = 0
 
 
-def check(mode):
+def check(mode, modbus=False):
     from ve_utils import unwrap_dbus_value
 
-    site = TransferSite(mode, 1, LOADS)
+    site = TransferSite(mode, 1, LOADS, quattro=modbus)
     rows = []
     with power_limit_lab(
         site=site,
         source_policy=True,
+        modbus=modbus,
+        dongle_guard=modbus,
+        check_inputs=modbus,
         device_ttl=90,
         gradient=5,
         response_delay=2,
@@ -81,7 +107,15 @@ def check(mode):
             return unwrap_dbus_value(item(path).GetValue(timeout=2))
 
         def poll(t):
-            step(reboot=t == 15)
+            if modbus:
+                event = {
+                    15: ("dongle-restart", 1),
+                    57: ("dongle-restart", 1),
+                    58: ("replace-device", 1234),
+                }.get(t)
+                audit = step(dongle_event=event, lost_ack=t == 12)
+            else:
+                step(reboot=t == 15)
             rows.append(
                 dict(
                     t=t,
@@ -92,6 +126,22 @@ def check(mode):
                     request=read(DIAG + "RequestWatts"),
                 )
             )
+            if modbus:
+                rows[-1].update(
+                    accepted=audit["accepted"],
+                    result=read(DIAG + "Result"),
+                    ac=read("/Ac/Power"),
+                    evidence=read(DIAG + "Evidence"),
+                    observed=read(DIAG + "ReadbackWatts"),
+                )
+                if rows[-1]["mode"] == "grid":
+                    frame = site.frames[-1]
+                    rows[-1].update(
+                        grid_w=frame.grid,
+                        battery_w=frame.battery,
+                        grid_cap_w=site.supply.grid_w,
+                        phase_control=site.bank.active,
+                    )
 
         poll(0)
         with controller(site.address) as proc:
@@ -102,6 +152,7 @@ def check(mode):
                 poll(t)
             senders = {sender for sender, _ in site.calls}
             assert senders
+            senders.update(site.phase_senders)
             senders.add(site.client.get_name_owner(HUB))
             for name in senders:
                 pid = site.client.call_blocking(
@@ -122,6 +173,26 @@ def check(mode):
             handoff=next((r["t"] for r in rows if r["state"] == "grid-handoff"), None),
         )
         assert [v for _, v in site.calls] == [r["watts"] for r in site.requests], result
+        if modbus:
+            assert read(DIAG + "Transport") == "loopback"
+            assert site.phase_senders and site.bank.active_ticks
+            assert all(site.bank.counts[p] for p in PHASES)
+            assert max(abs(f.error) for f in site.frames) < 1e-6
+            assert rows[12]["result"] == "lost-ack"
+            assert rows[13]["observed"] == 3000 and rows[13]["command"] is None
+            assert rows[13]["ac"] == rows[12]["ac"] > 3000
+            assert rows[20]["mode"] == "generator"
+            assert all(r["observed"] == 0 for r in rows[20:27])
+            assert rows[55]["evidence"] == "stale-phase" and rows[55]["command"] == 0
+            assert rows[56]["observed"] == 0
+            assert all(r["command"] is None and r["limit"] is None for r in rows[57:])
+            assert rows[58]["state"] == "identity-mismatch"
+            assert sum(r["command"] is not None for r in rows) == rows[-1]["accepted"]
+            result.update(
+                transport="loopback",
+                phase_calls=site.bank.counts,
+                active_ticks=site.bank.active_ticks,
+            )
         assert any(r["accepted"] and r["tick"] < 11 for r in site.requests), result
         assert rows[12]["command"] == 3000, result
         assert rows[15]["limit"] is None and rows[16]["state"] == "checking", result
@@ -143,4 +214,6 @@ def check(mode):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--mode", type=int, choices=(1, 2), default=1)
-    print(json.dumps(check(parser.parse_args().mode), allow_nan=False))
+    parser.add_argument("--modbus", action="store_true")
+    args = parser.parse_args()
+    print(json.dumps(check(args.mode, args.modbus), allow_nan=False))

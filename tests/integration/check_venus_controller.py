@@ -98,6 +98,7 @@ class Site:
         self.active_input = 1
         self.bank = QuattroBank(soc, priority) if quattro else None
         self.phase_senders = set()
+        self.next_tick = 0
         self.frames = []
         self.responses = []
         self.mode, self.position, self.loads = mode, position, loads
@@ -217,6 +218,8 @@ class Site:
         self.grid = self.service("grid.lab", grid)
 
     def sample(self, second, power, available):
+        # A failed Modbus poll can leave a gap in the recorded frames.
+        self.next_tick = second + 1
         if self.scenario:
             self.input = point(self.scenario, second)
         x = self.input
@@ -332,7 +335,7 @@ class Site:
                 target_w=model.paths[DIAG + "TargetWatts"],
                 readback_w=model.paths[LIMIT],
                 command_w=model.paths[DIAG + "CommandWatts"],
-                request_w=model.supervisor.accepted,
+                request_w=model.paths[DIAG + "RequestWatts"],
             )
         )
 
@@ -342,7 +345,7 @@ class Site:
         path = message.get_path()
         if path in PHASES and message.get_member() == "SetValue":
             self.phase_senders.add(message.get_sender())
-            self.bank.receive(len(self.frames), path, float(message.get_args_list()[0]))
+            self.bank.receive(self.next_tick, path, float(message.get_args_list()[0]))
         return HANDLER_RESULT_NOT_YET_HANDLED
 
     def observe(self, connection, message):

@@ -20,7 +20,8 @@ from simulate_venus_ess import (  # noqa: E402
     Supervisor,
     add_control_options,
 )
-from simulate_smart_dongle import private_dongle  # noqa: E402
+from simulate_smart_dongle import LAB_SERIAL, private_dongle  # noqa: E402
+from ess_telemetry import Evidence  # noqa: E402
 from ess_source_recovery import SourceRecovery  # noqa: E402
 
 SERVICE = "com.victronenergy.pvinverter.simulation"
@@ -41,6 +42,7 @@ class Supply:
     bms: bool
     island_w: int | None = None
     grid_w: int | None = None
+    evidence: Evidence | None = None
 
     def mode(self, now):
         if (
@@ -78,7 +80,13 @@ class PowerLimitModel:
         response_delay=0,
         source_policy=False,
         dongle_guard=False,
+        check_inputs=False,
     ):
+        if check_inputs and not dongle_guard:
+            raise ValueError("Input checks require guarded source recovery")
+        self.check_inputs = check_inputs
+        self.last_charge = None
+        self.dongle_guard = dongle_guard
         if dongle_guard and not source_policy:
             raise ValueError("Dongle guard requires source recovery")
         if type(readback_delay) is not int or not 1 <= readback_delay <= 60:
@@ -144,15 +152,17 @@ class PowerLimitModel:
         }
         if source_policy:
             self.paths[DIAG + "Supply"] = "unknown"
+        if check_inputs:
+            self.paths[DIAG + "Evidence"] = "waiting"
 
     @contextmanager
     def loopback(self):
         """Attach only the paired test server, never a configured Modbus host."""
-        if self.inverter.response_delay:
-            raise ValueError("AC delay requires the in-memory model")
         if self.second != -1 or self._dongle is not None:
             raise RuntimeError("Choose a transport before the first sample")
-        with private_dongle(**self.options) as dongle:
+        with private_dongle(
+            **self.options, response_delay=self.inverter.response_delay
+        ) as dongle:
             self._dongle = dongle
             self.paths[DIAG + "Transport"] = "loopback"
             try:
@@ -176,7 +186,7 @@ class PowerLimitModel:
             return True
         return self.second >= 0 and planner is not None and planner.request(watts)
 
-    def source_step(self, snapshot, readback, power):
+    def source_step(self, snapshot, readback, power, identity_ok):
         sup = self.supervisor
         pending, self.pending = self.pending, None
         self.supply = (
@@ -184,14 +194,54 @@ class PowerLimitModel:
             if isinstance(snapshot, Supply) and readback is not None
             else "unknown"
         )
-        self.paths[DIAG + "Supply"] = self.supply
         request = None
         if self.supply == "grid" and pending is not None:
             request = min(int(pending), sup.ceiling, snapshot.grid_w)
         elif self.supply == "island":
             request = snapshot.island_w
+        if self.check_inputs:
+            evidence = snapshot.evidence if isinstance(snapshot, Supply) else None
+            if not identity_ok:
+                issue = "identity-mismatch"
+            elif readback is None:
+                issue = "offline"
+            elif self.supply == "unknown":
+                issue = "invalid-source"
+            elif not isinstance(evidence, Evidence):
+                issue = "missing-evidence"
+            else:
+                issue = evidence.issue(
+                    self.second, power, RATING, grid=self.supply == "grid"
+                )
+            self.paths[DIAG + "Evidence"] = issue or "valid"
+            if issue:
+                self.supply, request = "unknown", None
+            else:
+                cap = min(RATING, evidence.load_cap_w + int(evidence.charge_w))
+                if self.supply == "grid":
+                    # The first matching sample after an outage is only a
+                    # journal check. Keep a BMS cut active on the second one.
+                    charge_cut = evidence.charge_w == 0 and (
+                        self.last_charge or (not sup.grid and sup.bound > cap)
+                    )
+                    cap = min(cap, snapshot.grid_w)
+                    if charge_cut:
+                        self.supply = "charge-cut"
+                        if request is None:
+                            request = cap
+                if type(request) is int:
+                    request = min(request, cap)
+                self.last_charge = evidence.charge_w
+        self.paths[DIAG + "Supply"] = self.supply
         self.paths[DIAG + "RequestWatts"] = pending
-        plan = sup.tick(self.second, request, readback, source=self.supply, power=power)
+        plan = sup.tick(
+            self.second,
+            request,
+            readback,
+            source=self.supply,
+            power=power,
+            identity_ok=identity_ok,
+        )
         self.paths[DIAG + "FallbackState"] = "grid" if sup.grid else "protected"
         return plan
 
@@ -205,6 +255,7 @@ class PowerLimitModel:
         sample_site=None,
         available=None,
         supply=None,
+        dongle_event=None,
     ):
         if available is not None:
             if (
@@ -218,8 +269,13 @@ class PowerLimitModel:
         if self._dongle is None and self.paths[DIAG + "Transport"] == "loopback":
             raise RuntimeError("Loopback session ended")
         self.second += 1
+        if dongle_event is not None:
+            if self._dongle is None:
+                raise ValueError("Fault injection requires loopback")
+            self._dongle.inject(*dongle_event)
         if reboot:
             online = False
+        identity_ok = True
         readback = power = None
         if self._dongle is None:
             observed = self.inverter.observe(self.second)
@@ -229,14 +285,21 @@ class PowerLimitModel:
             try:
                 power = self._dongle.read(32080)
                 readback = self._dongle.read(40126)
+                if self.dongle_guard and self._dongle.read(30015) != LAB_SERIAL:
+                    identity_ok = online = False
+                    power = readback = None
             except OSError:
                 online = False
+                power = readback = None
         feedback = None
         if sample_site is not None and online:
             feedback = sample_site(self.second, power, self.inverter.available)
         if self.source_policy:
             plan = self.source_step(
-                feedback if sample_site is not None else supply, readback, power
+                feedback if sample_site is not None else supply,
+                readback,
+                power,
+                identity_ok,
             )
         else:
             plan = self.supervisor.tick(
@@ -386,13 +449,13 @@ def power_limit_lab(
                             service[path] = None
                 if site is not None and model.pv is not None:
                     site.publish(model)
-                done.set_result(None)
+                done.set_result(model._dongle.snapshot() if modbus else None)
             except Exception as exc:
                 done.set_exception(exc)
             return False
 
         GLib.idle_add(poll)
-        done.result(timeout=5)
+        return done.result(timeout=5)
 
     settings = dict(
         smart_meter=0,

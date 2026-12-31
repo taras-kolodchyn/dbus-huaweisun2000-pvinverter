@@ -13,13 +13,34 @@ import threading
 from simulate_venus_ess import DEVICE_TIMERS, SimulatedInverter
 
 RATING = 30000
-WORDS = {30075: 2, 32080: 2, 40125: 1, 40126: 2, 42014: 1, 42017: 2, 42019: 2}
+WORDS = {
+    30015: 10,
+    30075: 2,
+    32080: 2,
+    40125: 1,
+    40126: 2,
+    42014: 1,
+    42017: 2,
+    42019: 2,
+}
+LAB_SERIAL = int.from_bytes(b"LAB-SUN2000-00000001", "big")
+TIMER_MODES = ("write", "read", "disconnect", "retain")
 MBAP = struct.Struct(">HHHB")
 UNIT = 1
 
 
 class _Registers:
-    def __init__(self, ceiling, available, gradient, device_ttl, retained_limit, delay):
+    def __init__(
+        self,
+        ceiling,
+        available,
+        gradient,
+        device_ttl,
+        retained_limit,
+        delay,
+        timer_mode="write",
+        response_delay=0,
+    ):
         if not (
             type(ceiling) is int
             and 0 <= ceiling <= RATING
@@ -29,14 +50,27 @@ class _Registers:
             and device_ttl in (0, *DEVICE_TIMERS)
             and type(delay) is int
             and 1 <= delay <= 60
+            and timer_mode in TIMER_MODES
+            and (not retained_limit or timer_mode in ("write", "retain"))
+            and type(response_delay) is int
+            and 0 <= response_delay <= 10
         ):
             raise ValueError("Invalid simulated dongle settings")
         self.plant = SimulatedInverter(
-            RATING, ceiling, available, gradient, readback_delay=delay
+            RATING,
+            ceiling,
+            available,
+            gradient,
+            readback_delay=delay,
+            response_delay=response_delay,
+            device_ttl=device_ttl,
         )
         self.available = available
         self.retained = retained_limit
+        self.timer_mode = "retain" if retained_limit else timer_mode
+        self.link_down = False
         self.values = {
+            30015: LAB_SERIAL,
             30075: RATING,
             40125: 1000,
             42014: 1,
@@ -55,10 +89,21 @@ class _Registers:
         if self.pending is not None or type(value) is not int:
             raise ValueError("Expected an integer event before any watt write")
         plant = self.plant
+        if event == "ac-output":
+            if not 0 <= value <= self.available:
+                raise ValueError("Invalid synthetic AC output")
+            plant.power = value
+            return
+        if event == "replace-device":
+            if not 0 < value < 1 << 160:
+                raise ValueError("Expected a simulated serial number")
+            self.values[30015] = value
+            return
         if event == "external-limit":
             if not 0 <= value <= plant.ceiling:
                 raise ValueError("External watt limit outside the fixture")
             plant.dispatch(self.second, value)
+            self.arm_timer()
             plant.visible = value
             plant.visible_at = self.second
             return
@@ -74,6 +119,9 @@ class _Registers:
         if event not in ("outage", "dongle-restart", "inverter-restart"):
             raise ValueError("Unknown dongle event")
         self.offline_until = max(self.offline_until, until)
+        if not self.link_down and self.timer_mode == "disconnect":
+            self.link_down = True
+            self.arm_timer()
         if event == "inverter-restart":
             self.tripped_until = max(self.tripped_until, until)
             plant.power = 0
@@ -81,17 +129,29 @@ class _Registers:
                 plant.limit = plant.visible = plant.ceiling
                 plant.expires = None
 
+    def arm_timer(self):
+        plant = self.plant
+        ttl = self.values[42019]
+        armed = self.timer_mode in ("read", "write") or (
+            self.timer_mode == "disconnect" and self.link_down
+        )
+        plant.expires = (
+            self.second + ttl if armed and ttl and plant.limit < plant.ceiling else None
+        )
+
     def advance(self):
         plant = self.plant
         plant.available = min(self.available, self.percent_limit)
         plant.ramp = RATING * self.values[42017] / 100000
         plant.device_ttl = self.values[42019]
-        plant.retained_limit = self.retained or plant.device_ttl == 0
+        plant.retained_limit = self.timer_mode == "retain" or plant.device_ttl == 0
         if self.second < max(self.frozen_until, self.tripped_until):
             # Command acceptance and timer expiry still run with AC stopped.
             plant.dispatch(self.second, self.pending)
         else:
             plant.advance(self.second, self.pending)
+        if self.pending is not None:
+            self.arm_timer()
         self.pending = None
         self.second += 1
         plant.observe(self.second)
@@ -153,10 +213,16 @@ class _Registers:
                 return bytes([131, 3])
             if address == 40126 and self.second < self.missing_limit_until:
                 return bytes([131, 4])
+            if self.timer_mode == "read" or self.link_down:
+                self.link_down = False
+                self.arm_timer()
             return bytes([3, size]) + self.read(address).to_bytes(size, "big")
         if len(pdu) != 6 + size or pdu[5] != size:
             return bytes([144, 3])
         error = self.write(address, int.from_bytes(pdu[6:], "big"))
+        if not error and self.link_down:
+            self.link_down = False
+            self.arm_timer()
         return bytes([144, error]) if error else pdu[:5]
 
 
@@ -266,10 +332,19 @@ def private_dongle(
     device_ttl=10,
     retained_limit=False,
     readback_delay=1,
+    timer_mode="write",
+    response_delay=0,
 ):
     """Pair two local TCP sockets and close the listener before starting Modbus."""
     registers = _Registers(
-        ceiling, available, gradient, device_ttl, retained_limit, readback_delay
+        ceiling,
+        available,
+        gradient,
+        device_ttl,
+        retained_limit,
+        readback_delay,
+        timer_mode,
+        response_delay,
     )
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as client:
         client.settimeout(3)
