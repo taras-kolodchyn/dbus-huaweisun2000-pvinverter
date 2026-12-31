@@ -135,9 +135,10 @@ def report(rows, mode, rate, policy, soc):
     )
 
 
-def run(mode, rate, policy, soc=85):
+def run(mode, rate, policy, soc=85, *, forecast=False):
     """Repeatable synthetic requests, distinct from the stock controller run."""
     m = PowerLimitModel(
+        forecast=forecast,
         source_policy=True,
         dongle_guard=True,
         check_inputs=True,
@@ -204,7 +205,14 @@ def run(mode, rate, policy, soc=85):
             m.request(14000)
         m.step(sample_site=sample, available=x.available)
         rows.append(record(t, bank, frames[-1], m.pv["/Ac/Power"], m.paths))
-    return report(rows, mode, rate, policy, soc)
+        if forecast:
+            rows[-1]["forecast"] = m.prediction
+    result = report(rows, mode, rate, policy, soc)
+    if forecast:
+        from ess_forecast import evaluate
+
+        result["prediction"] = evaluate(rows)
+    return result
 
 
 def full_shed(mode, rate):
@@ -269,7 +277,10 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--trace", action="store_true")
     parser.add_argument("--full-shed", action="store_true")
+    parser.add_argument("--forecast", action="store_true")
     args = parser.parse_args()
+    if args.full_shed and args.forecast:
+        parser.error("The full-shed fixture has no grid recovery")
     if args.full_shed:
         print(
             json.dumps(
@@ -282,7 +293,7 @@ def main():
         for mode in (1, 2):
             for rate in (0.5, 5):
                 for policy in POLICIES:
-                    r = run(mode, rate, policy, soc)
+                    r = run(mode, rate, policy, soc, forecast=args.forecast)
                     if not args.trace:
                         del r["rows"]
                     results.append(r)

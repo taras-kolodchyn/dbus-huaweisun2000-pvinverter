@@ -118,9 +118,18 @@ class PowerLimitModel:
         source_policy=False,
         dongle_guard=False,
         check_inputs=False,
+        forecast=False,
     ):
         if check_inputs and not dongle_guard:
             raise ValueError("Input checks require guarded source recovery")
+        if type(forecast) is not bool or (forecast and not check_inputs):
+            raise ValueError("Forecast requires checked source recovery")
+        self.prediction = None
+        self.forecast = None
+        if forecast:
+            from ess_forecast import PowerForecast
+
+            self.forecast = PowerForecast(RATING)
         self.check_inputs = check_inputs
         self.grid_recovery = False
         self.return_start = None
@@ -149,6 +158,7 @@ class PowerLimitModel:
                 device_ttl,
                 proposal_gap=6,
                 dongle_guard=dongle_guard,
+                forecast=self.forecast,
             )
         else:
             self.supervisor = Supervisor(
@@ -196,6 +206,8 @@ class PowerLimitModel:
             self.paths[DIAG + "Evidence"] = "waiting"
             self.paths[DIAG + "RecoveryCapWatts"] = None
             self.paths[DIAG + "Recovering"] = False
+        if forecast:
+            self.paths[DIAG + "ForecastStepWatts"] = None
 
     @contextmanager
     def loopback(self):
@@ -353,6 +365,8 @@ class PowerLimitModel:
                 self.last_charge = evidence.charge_w
         self.paths[DIAG + "Supply"] = self.supply
         self.paths[DIAG + "RequestWatts"] = pending
+        if self.forecast:
+            self.forecast.observe(self.second, feedback, readback)
         plan = sup.tick(
             self.second,
             request,
@@ -470,6 +484,17 @@ class PowerLimitModel:
                     self.paths[DIAG + "State"] = blocked.state
                     self.paths[DIAG + "FallbackState"] = "protected"
         self.paths[DIAG + "Result"] = result
+        if self.forecast:
+            self.forecast.sent(command, result)
+            prediction = self.forecast.decision
+            self.prediction = (
+                prediction
+                if prediction and command == readback + prediction["step_w"]
+                else None
+            )
+            self.paths[DIAG + "ForecastStepWatts"] = (
+                self.prediction["step_w"] if self.prediction else None
+            )
         if self._dongle is None:
             self.inverter.advance(self.second, None if refuse else command)
         else:

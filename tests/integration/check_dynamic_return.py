@@ -36,9 +36,11 @@ class DynamicSite(TransferSite):
                 model.paths,
             )
         )
+        if model.forecast:
+            self.rows[-1]["forecast"] = model.prediction
 
 
-def check(mode, rate, policy, soc):
+def check(mode, rate, policy, soc, forecast=False):
     site = DynamicSite(mode, policy, soc)
     with power_limit_lab(
         site=site,
@@ -46,6 +48,7 @@ def check(mode, rate, policy, soc):
         source_policy=True,
         dongle_guard=True,
         check_inputs=True,
+        forecast=forecast,
         device_ttl=90,
         gradient=rate,
         response_delay=2,
@@ -89,12 +92,21 @@ def check(mode, rate, policy, soc):
         if cmd is not None and cmd > r["observed"]:
             assert cmd <= min(r["request"], r["cap"]), r
             if r["state"] != "grid-handoff":
-                assert cmd - r["observed"] <= 600 and r["pv_w"] == r["observed"], r
-    return dict(
+                assert r["pv_w"] == r["observed"], r
+                if forecast and r["forecast"]:
+                    assert cmd - r["observed"] == r["forecast"]["step_w"] <= 3000, r
+                else:
+                    assert cmd - r["observed"] <= 600, r
+    result = dict(
         build=BUILD,
         requests=site.requests,
         **trial.report(rows, mode, rate, policy, soc),
     )
+    if forecast:
+        from ess_forecast import evaluate
+
+        result["prediction"] = evaluate(rows)
+    return result
 
 
 if __name__ == "__main__":
@@ -103,9 +115,11 @@ if __name__ == "__main__":
     parser.add_argument("--gradient", type=float, choices=(0.5, 5), required=True)
     parser.add_argument("--priority", choices=trial.POLICIES, default="adaptive")
     parser.add_argument("--soc", type=int, choices=(85, 100), default=85)
+    parser.add_argument("--forecast", action="store_true")
     args = parser.parse_args()
     print(
         json.dumps(
-            check(args.mode, args.gradient, args.priority, args.soc), allow_nan=False
+            check(args.mode, args.gradient, args.priority, args.soc, args.forecast),
+            allow_nan=False,
         )
     )

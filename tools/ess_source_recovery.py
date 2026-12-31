@@ -87,11 +87,13 @@ class SourceRecovery:
         proposal_gap=1,
         grid_hold="placement",
         dongle_guard=False,
+        forecast=None,
     ):
         if type(proposal_gap) is not int or not 1 <= proposal_gap <= 6:
             raise ValueError("Expected 1..6 seconds between fresh proposals")
         self.proposal_gap = proposal_gap
         self.grid_hold = grid_hold
+        self.forecast = forecast
         self.device = device
         self.ceiling = ceiling
         self.bound = ceiling
@@ -122,6 +124,7 @@ class SourceRecovery:
             rise_hold=self.grid_hold,
             allow_zero=True,
         )
+        self.planner.guard.forecast = self.forecast
         self.planner.tick(now, readback)
 
     def _block(self, reason=None):

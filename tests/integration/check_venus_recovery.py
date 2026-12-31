@@ -72,6 +72,7 @@ class TransferSite(Site):
 
     def publish(self, model):
         super().publish(model)
+        self.prediction = model.prediction
         supply = self.input_state
         self.system["/Ac/ActiveIn/Source"] = supply.source
         self.ve["/Ac/ActiveIn/ActiveInput"] = supply.active
@@ -114,7 +115,7 @@ def recovery_energy(rows, start, end):
     )
 
 
-def check(mode, modbus=False, *, meter_only=False, recovery_seconds=25):
+def check(mode, modbus=False, *, meter_only=False, recovery_seconds=25, forecast=False):
     from ve_utils import unwrap_dbus_value
 
     site = TransferSite(mode, 1, LOADS, quattro=modbus)
@@ -127,6 +128,7 @@ def check(mode, modbus=False, *, meter_only=False, recovery_seconds=25):
         modbus=modbus,
         dongle_guard=modbus,
         check_inputs=modbus,
+        forecast=forecast,
         device_ttl=90,
         gradient=5,
         response_delay=2,
@@ -164,6 +166,9 @@ def check(mode, modbus=False, *, meter_only=False, recovery_seconds=25):
                     evidence=read(DIAG + "Evidence"),
                     observed=read(DIAG + "ReadbackWatts"),
                 )
+                if forecast:
+                    rows[-1]["forecast"] = site.prediction
+                    rows[-1]["forecast_step_w"] = read(DIAG + "ForecastStepWatts")
                 if rows[-1]["mode"] == "grid":
                     frame = site.frames[-1]
                     rows[-1].update(
@@ -205,6 +210,13 @@ def check(mode, modbus=False, *, meter_only=False, recovery_seconds=25):
         )
         assert [v for _, v in site.calls] == [r["watts"] for r in site.requests], result
         if modbus:
+            from ess_forecast import evaluate, recovery_time
+
+            result["recovery_s"] = recovery_time(rows[30:stale])
+            if forecast:
+                result["prediction"] = evaluate(
+                    [dict(r, pv_w=r["ac"]) for r in rows[30:stale]]
+                )
             assert read(DIAG + "Transport") == "loopback"
             assert site.phase_senders and site.bank.active_ticks
             assert all(site.bank.counts[p] for p in PHASES)
@@ -225,7 +237,11 @@ def check(mode, modbus=False, *, meter_only=False, recovery_seconds=25):
             assert sum(r["command"] is not None for r in rows) == rows[-1]["accepted"]
             result.update(
                 transport="loopback",
-                policy="meter-only" if meter_only else "ac-output",
+                policy=(
+                    "forecast"
+                    if forecast
+                    else ("meter-only" if meter_only else "ac-output")
+                ),
                 recovery=recovery_energy(rows, 30, stale),
                 last_minute=(
                     recovery_energy(rows, stale - 60, stale)
@@ -255,7 +271,11 @@ def check(mode, modbus=False, *, meter_only=False, recovery_seconds=25):
                     assert cmd <= min(r["request"], r["recovery_cap_w"])
                     if r["t"] > handoff:
                         assert r["ac"] == r["observed"]
-                        assert cmd - r["observed"] <= 600
+                        step_w = cmd - r["observed"]
+                        if forecast and r["forecast_step_w"] is not None:
+                            assert step_w == r["forecast_step_w"] <= 3000
+                        else:
+                            assert step_w <= 600
             if not meter_only:
                 assert rows[handoff]["command"] > rows[handoff]["grid_cap_w"]
                 assert result["recovery"]["export_wh"] == 0
@@ -273,7 +293,10 @@ if __name__ == "__main__":
     parser.add_argument("--modbus", action="store_true")
     parser.add_argument("--meter-only", action="store_true")
     parser.add_argument("--recovery-seconds", type=int, choices=(25, 90), default=25)
+    parser.add_argument("--forecast", action="store_true")
     args = parser.parse_args()
+    if args.forecast and (not args.modbus or args.meter_only):
+        parser.error("Use --forecast only with --modbus and AC output feedback")
     if not args.modbus and (args.meter_only or args.recovery_seconds != 25):
         parser.error("Recovery comparisons require --modbus")
     print(
@@ -282,6 +305,7 @@ if __name__ == "__main__":
                 args.mode,
                 args.modbus,
                 meter_only=args.meter_only,
+                forecast=args.forecast,
                 recovery_seconds=args.recovery_seconds,
             ),
             allow_nan=False,

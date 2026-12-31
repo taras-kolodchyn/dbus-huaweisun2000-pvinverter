@@ -213,6 +213,7 @@ class ResponseGuard:
 
     def __init__(self, rating, *, placement=False):
         self.placement = placement
+        self.forecast = None
         self.rating = rating
         self.history = deque(maxlen=max(HOLDS) + 1)
         self.last_tick = self.context = None
@@ -290,6 +291,20 @@ class ResponseGuard:
             self.reset()
             info["action"] = "tighten" if request < limit else "equal"
             return request
+        if (
+            self.forecast is not None
+            and info["response"] == "settled"
+            and request is not None
+            and request > limit
+        ):
+            target = request
+            if self.floor is not None and now - self.last_request <= MAX_REQUEST_GAP:
+                target = min(target, self.floor)
+            step = self.forecast.suggest(target, limit)
+            if step is not None:
+                self.reset()
+                info.update(action="forecast" if step else "forecast-hold")
+                return limit + step
         if room <= 0:
             self.reset()
             info["action"] = "no-margin" if info["response"] == "settled" else "wait"

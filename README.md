@@ -981,6 +981,25 @@ The 190 one-second samples include generator transfer at 5 s, grid at 10 s, isla
 - Every transfer revokes previous proposals. A grid handoff needs three fresh ones. Extra discharge allowance ends after five consecutive confirmed, settled samples without discharge or 180 s on a continuous return. A new interruption restarts qualification. A tighter load or DC budget can trigger a cut before the next proposal.
 - The AC-Out lab compares fresh VE.Bus input against each meter phase with 50 W tolerance. Balanced phase errors can cancel in the total. Matching stale values on both sources cannot be detected this way. Invalid evidence revokes pending proposals. A confirmed rise with verified feedback, sufficient simulated sun and no progress above 10 W for 12 s rolls back to the preceding limit or a stricter pending request. This diagnostic depends on available sunlight known to the simulator.
 
+##### Six-second Huawei power forecast (offline experiment)
+
+The [forecast](tools/ess_forecast.py) estimates AC output after a proposed limit increase during grid recovery on AC-Out. It is off by default and only exists in the checked simulation. The first handoff, tighter requests, source protection and command lease still use the existing logic.
+
+```bash
+python3 -IS tools/compare_power_forecast.py --trace > pairs.json
+python3 -IS tools/simulate_grid_return.py --forecast --trace > mixed.json
+```
+
+The [paired comparison](tools/compare_power_forecast.py) repeats 24 scenarios with the usual 600 W step ceiling and the experimental policy. Each 90 s grid window follows a generator interval. Load starts at 2, 3 and 4 kW on the three phases. Half the trials drop to 1 kW total after 35 s. Both runs receive the same 5.4 kW proposals for handoff, then 9 kW proposals every five seconds. Targets stay at 225 W per phase with zero charge allowance. The plant varies ramp rate (0.5 or 5%/s) and response delay (1, 2 or 4 s) independently of the estimator.
+
+For the isolated beta22 controller, use the recovery helper above with `check_venus_recovery.py` and `--mode 1 --modbus --recovery-seconds 90 --forecast`. Repeat with `--mode 2`. The mixed-source helper with `check_dynamic_return.py` also accepts `--forecast`. Omit the flag for a baseline. Controller request timing can vary between runs.
+
+- Only acknowledged, settled rises with readback and at least two interior slope samples qualify. Estimates expire 60 s after the measured command. A gap, changed solar or DC budget, failed command, tighter limit or conflicting response invalidates the estimate. The lab knows currently available PV. It never reads future samples to select a command.
+- A fresh request and three settled observations are required. A normal 600 W rise must fit within a five-second interval including the larger of the measured AC and readback delays. Otherwise the original rise filter applies. The forecast can authorize up to 3 kW on this 30 kW model. It checks the request, recovery cap, available PV, measured discharge, charge room after MPPT and projected grid flow each second. A drop above 50 W/s on any phase pauses a qualified rise. Smaller declines are extrapolated over six seconds.
+- `recovery_s` counts seconds from grid return until discharge stays within 1 W of zero or the battery charges, with at least five final samples. It is null for an incomplete recovery or the paired load rejection. `prediction` scores AC output up to a gap or superseding command. Missing forecasts yield null errors. Zero error on a deterministic ramp says nothing about unexpected load changes.
+
+**Load rejection remains a limitation.** At 5%/s and 2 s delay, the paired Total case recovers in 25 s instead of 69 s under constant load. With the abrupt 9 to 1 kW drop, peak net export rises from 5 to 7.4 kW and exported energy from 5.83 to 10.22 Wh. Both policies issue the cut on the first changed sample. More PV is already flowing before that sample. This experiment provides no zero-export guarantee.
+
 ##### Telemetry and timer experiments
 
 Use the earlier `run_venus_test` helper with the cached image and loopback only.
