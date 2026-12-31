@@ -13,6 +13,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from dbus_huaweisun2000_pvinverter.power_limiter import PowerLimiter  # noqa: E402
 
+from ess_feedback import HOLDS, ResponseGuard  # noqa: E402
 from ess_watchdog import (  # noqa: E402
     ESS_TIMEOUT,
     DEVICE_TIMERS,
@@ -61,6 +62,7 @@ class VenusPlanner:
         *,
         release_margin=None,
         min_interval=3,
+        rise_hold=30,
     ):
         if type(max_watts) is not int or max_watts <= 0:
             raise ValueError("Expected a positive integer rating")
@@ -75,6 +77,14 @@ class VenusPlanner:
             raise ValueError("Release margin must be 0 to 5 seconds")
         if type(min_interval) is not int or not 1 <= min_interval <= 5:
             raise ValueError("Small-change interval must be 1 to 5 seconds")
+        if rise_hold != "adaptive" and (
+            type(rise_hold) is not int or rise_hold not in HOLDS
+        ):
+            raise ValueError("Expected a supported rise hold or adaptive")
+        self.adaptive = rise_hold == "adaptive"
+        self.hold = 0 if self.adaptive else rise_hold
+        self.guard = ResponseGuard(max_watts)
+        self.limit = ceiling_watts
         self.release_margin = release_margin
         self.min_interval = min_interval
         self.small_change = max_watts // 1000
@@ -108,6 +118,9 @@ class VenusPlanner:
             # A full 60-second device lease cannot start on a later tick. The
             # caller must retry a tighter request after the pending readback.
             return False
+        # Never let a rebound hide a same-tick cut in the adaptive experiment.
+        if self.adaptive and self.pending is not None:
+            watts = min(self.pending, watts)
         self.pending = watts
         return True
 
@@ -143,7 +156,7 @@ class VenusPlanner:
             self.group_floor = None
         return request
 
-    def tick(self, now, readback_watts):
+    def tick(self, now, readback_watts, *, feedback=None, power=None):
         request_watts, self.pending = self.pending, None
         self.online = (
             type(readback_watts) is int and 0 <= readback_watts <= self.max_watts
@@ -153,6 +166,8 @@ class VenusPlanner:
             self.change_until = None
             self.last_request = self.group_floor = None
             self.previous = None
+            self.guard.reset()
+            self.limit = self.ceiling
             return Plan(None, None, "offline")
         waiting = False
         if self.last_command and readback_watts != self.last_command[1]:
@@ -179,10 +194,27 @@ class VenusPlanner:
                 self.max_watts,
                 ceiling_watts=self.ceiling,
                 timeout_seconds=ESS_TIMEOUT - self.release_margin,
+                hold_seconds=self.hold,
             )
 
         filtered = self._filter(now, request_watts)
+        coalesced = filtered != request_watts
+        if self.adaptive or feedback is not None:
+            guarded = self.guard.filter(
+                now,
+                None if filtered is None else min(int(filtered), self.ceiling),
+                self.limit,
+                readback_watts,
+                power,
+                feedback,
+                waiting,
+            )
+            if self.adaptive:
+                filtered = guarded
         decision = self.limiter.update(now, filtered)
+        self.limit = decision.limit_watts
+        if decision.reason == "fallback":
+            self.guard.reset()
         if decision.reason in ("raise", "fallback"):
             self.group_floor = None
         if request_watts is not None:
@@ -195,7 +227,7 @@ class VenusPlanner:
         target = decision.limit_watts
         if waiting:
             return Plan(target, None, "confirming")
-        state = "coalesced" if filtered != request_watts else decision.reason
+        state = "coalesced" if coalesced else decision.reason
         command = None
         if (
             target < self.ceiling
@@ -250,12 +282,17 @@ class Supervisor:
         *,
         release_margin=None,
         min_interval=3,
+        rise_hold=30,
     ):
         self.device = device
         self.ceiling = ceiling
         self.device_ttl = device_ttl
         self.options = (rating, ceiling, confirmation_seconds, device_ttl)
-        self.policy = dict(release_margin=release_margin, min_interval=min_interval)
+        self.policy = dict(
+            release_margin=release_margin,
+            min_interval=min_interval,
+            rise_hold=rise_hold,
+        )
         self.watchdog = Watchdog()
         self.planner = VenusPlanner(*self.options, **self.policy)
         self.release_margin = self.planner.release_margin
@@ -264,9 +301,9 @@ class Supervisor:
         self.planner.tick(0, ceiling)
         self.record = self.recovery = None
 
-    def tick(self, now, incoming, readback, failure=None):
+    def tick(self, now, incoming, readback, failure=None, *, feedback=None, power=None):
         self.accepted = None
-        plan = self._plan(now, incoming, readback, failure)
+        plan = self._plan(now, incoming, readback, failure, feedback, power)
         if self.accepted is not None:
             self.deadline = now + ESS_TIMEOUT
             self.confirmed_at = None
@@ -284,7 +321,7 @@ class Supervisor:
             self.fallback_state = "pending" if now < self.deadline else "overdue"
         return plan
 
-    def _plan(self, now, incoming, readback, failure):
+    def _plan(self, now, incoming, readback, failure, feedback, power):
         if self.watchdog.tick(now, heartbeat=failure != "hang"):
             self.planner = None
         elif failure == "hang":
@@ -318,7 +355,7 @@ class Supervisor:
         if incoming is not None:
             self.planner.request(incoming)
         self.accepted = self.planner.pending
-        plan = self.planner.tick(now, readback)
+        plan = self.planner.tick(now, readback, feedback=feedback, power=power)
         if plan.state == "unconfirmed":
             # Preserve the refusal across driver replacement.
             self.record = json.dumps({"blocked": True})

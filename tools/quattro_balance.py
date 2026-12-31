@@ -59,6 +59,7 @@ class QuattroBank:
         self.pending = {}
         self.counts = dict.fromkeys(PHASES, 0)
         self.active_ticks = 0
+        self.active = False
 
     @property
     def soc(self):
@@ -75,7 +76,8 @@ class QuattroBank:
 
     def step(self, tick, mode, position, loads, pv):
         targets = None
-        if self.commands and 0 <= tick - self.commands[-1][0] < 5:
+        self.active = bool(self.commands and 0 <= tick - self.commands[-1][0] < 5)
+        if self.active:
             targets = self.commands[-1][1]
             self.active_ticks += 1
         discharge = min(DC_V * DISCHARGE_A, max(0, self.energy_ws - 0.2 * CAPACITY_WS))

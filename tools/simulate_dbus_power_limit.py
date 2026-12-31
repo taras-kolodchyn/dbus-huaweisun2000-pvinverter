@@ -44,6 +44,7 @@ class PowerLimitModel:
         device_ttl=10,
         release_margin=None,
         min_interval=3,
+        rise_hold=30,
     ):
         if type(readback_delay) is not int or not 1 <= readback_delay <= 60:
             raise ValueError("Expected a readback delay of 1 to 60 seconds")
@@ -55,6 +56,7 @@ class PowerLimitModel:
             device_ttl,
             release_margin=release_margin,
             min_interval=min_interval,
+            rise_hold=rise_hold,
         )
         self.options = dict(
             ceiling=ceiling,
@@ -102,13 +104,21 @@ class PowerLimitModel:
         planner = self.supervisor.planner
         return self.second >= 0 and planner is not None and planner.request(watts)
 
-    def step(self, *, online=True, refuse=False, lost_ack=False, reboot=False):
+    def step(
+        self,
+        *,
+        online=True,
+        refuse=False,
+        lost_ack=False,
+        reboot=False,
+        sample_site=None,
+    ):
         if self._dongle is None and self.paths[DIAG + "Transport"] == "loopback":
             raise RuntimeError("Loopback session ended")
         self.second += 1
         if reboot:
             online = False
-        readback = None
+        readback = power = None
         if self._dongle is None:
             observed = self.inverter.observe(self.second)
             readback = observed if online else None
@@ -119,8 +129,16 @@ class PowerLimitModel:
                 readback = self._dongle.read(40126)
             except OSError:
                 online = False
+        feedback = None
+        if sample_site is not None and online:
+            feedback = sample_site(self.second, power, self.inverter.available)
         plan = self.supervisor.tick(
-            self.second, None, readback, failure="reboot" if reboot else None
+            self.second,
+            None,
+            readback,
+            failure="reboot" if reboot else None,
+            feedback=feedback,
+            power=power,
         )
         planner = self.supervisor.planner
         ready = planner is not None and planner.online and not planner.blocked
@@ -240,7 +258,9 @@ def power_limit_lab(
 
         def poll():
             try:
-                model.step(**kwargs)
+                model.step(
+                    sample_site=site.sample if site is not None else None, **kwargs
+                )
                 driver._update()
                 with driver._dbusservice as service:
                     if expose_limit:
@@ -250,7 +270,7 @@ def power_limit_lab(
                         for path in ("/Ac/Power", *PHASE_POWERS):
                             service[path] = None
                 if site is not None and model.pv is not None:
-                    site.update(model.pv["/Ac/Power"])
+                    site.publish(model)
                 done.set_result(None)
             except Exception as exc:
                 done.set_exception(exc)

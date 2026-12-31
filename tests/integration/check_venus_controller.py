@@ -11,6 +11,7 @@ import time
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "tools"))
 
+from ess_feedback import Feedback, HOLDS  # noqa: E402
 from quattro_balance import (  # noqa: E402
     CAPACITY_WS,
     DC_V,
@@ -83,6 +84,7 @@ class Site:
         self.bank = QuattroBank() if quattro else None
         self.phase_senders = set()
         self.frames = []
+        self.responses = []
         self.mode, self.position, self.loads = mode, position, loads
         self.services = []
         self.buses = []
@@ -196,10 +198,27 @@ class Site:
             self.buses[-1].add_message_filter(self.observe_phase)
         self.grid = self.service("grid.lab", grid)
 
-    def update(self, power):
+    def sample(self, second, power, available):
         args = self.mode, self.position, self.loads, power
-        flow = self.bank.step(len(self.frames), *args) if self.bank else balance(*args)
+        flow = self.bank.step(second, *args) if self.bank else balance(*args)
         self.frames.append(flow)
+        if not self.bank:
+            return None
+        return Feedback(
+            second,
+            self.position,
+            self.mode,
+            power,
+            available,
+            flow.grid,
+            flow.battery,
+            SETPOINT,
+            True,
+            self.bank.active,
+        )
+
+    def publish(self, model):
+        flow = self.frames[-1]
         grid, ve = measurements(flow)
         updates = [(self.grid, grid), (self.ve, ve)]
         if self.bank:
@@ -226,6 +245,26 @@ class Site:
                 for path, value in items.items():
                     service[path] = value
 
+        if not self.bank:
+            return
+        planner = model.supervisor.planner
+        status = {}
+        if planner and planner.limiter:
+            status = planner.guard.status.copy()
+            if not planner.adaptive:
+                for key in ("hold_s", "action"):
+                    status.pop(key, None)
+        self.responses.append(
+            dict(
+                **status,
+                state=model.paths[DIAG + "State"],
+                target_w=model.paths[DIAG + "TargetWatts"],
+                readback_w=model.paths[LIMIT],
+                command_w=model.paths[DIAG + "CommandWatts"],
+                request_w=model.supervisor.accepted,
+            )
+        )
+
     def observe_phase(self, connection, message):
         from dbus.lowlevel import HANDLER_RESULT_NOT_YET_HANDLED
 
@@ -244,9 +283,17 @@ class Site:
         return HANDLER_RESULT_NOT_YET_HANDLED
 
     def request(self, second, value, accepted):
+        # Capture the state at SetValue, before the next poll can finish a ramp.
+        current = self.responses[-1] if self.responses else {}
+        prior = current.get("target_w")
         self.requests.append(
             dict(
                 tick=second,
+                overlap=prior is not None
+                and (
+                    current["readback_w"] != prior
+                    or current.get("response") in ("above-limit", "below-limit")
+                ),
                 watts=float(value),
                 accepted=accepted,
                 value_type=type(value).__name__,
@@ -344,9 +391,12 @@ def check(
     seconds=13,
     quattro=False,
     trace=False,
+    rise_hold=30,
 ):
     from ve_utils import unwrap_dbus_value
 
+    if rise_hold == "adaptive" and (not quattro or monitor):
+        raise ValueError("Adaptive mode needs active --quattro feedback")
     site = Site(mode, position, (0, 0, 0) if zero else LOADS, quattro)
     target = expected(mode, position, site.loads)
     with power_limit_lab(
@@ -355,6 +405,7 @@ def check(
         expose_limit=not monitor,
         retained_limit=True,
         gradient=gradient,
+        rise_hold=rise_hold,
     ) as (item, step):
         step()
 
@@ -397,6 +448,7 @@ def check(
         report = dict(
             build=BUILD,
             controller="1.4.6",
+            rise_hold=rise_hold,
             mode=mode,
             position=position,
             loads=site.loads,
@@ -416,6 +468,7 @@ def check(
             report["trace"] = [
                 dict(
                     t=t,
+                    **(site.responses[t] if site.bank else {}),
                     pv_w=PV if monitor or not t else samples[t - 1][1],
                     grid_w=[round(w, 2) for w in f.grid],
                     converter_w=[round(w, 2) for w in f.converter],
@@ -425,6 +478,29 @@ def check(
                 for t, f in enumerate(site.frames)
             ]
         if site.bank:
+            report["response"] = dict(
+                overlapping_requests=sum(r["overlap"] for r in site.requests),
+                discharge_while_limited_wh=round(
+                    sum(r.get("discharge_w", 0) for r in site.responses) / 3600, 4
+                ),
+                commands=sum(r["command_w"] is not None for r in site.responses),
+            )
+            if rise_hold == "adaptive":
+                for row, flow in zip(site.responses, site.frames):
+                    cmd, limit = row["command_w"], row["readback_w"]
+                    if cmd is None or cmd <= limit:
+                        continue
+                    assert (
+                        row["action"] == "raise" and row["response"] == "settled"
+                    ), row
+                    assert cmd <= row["request_w"] and cmd <= RATING, row
+                    margin = sum(flow.grid) if mode == 1 else 3 * min(flow.grid)
+                    assert cmd - limit <= margin - SETPOINT + 1e-6, row
+                report["response"]["raises"] = [
+                    [t, r["hold_s"], r["command_w"]]
+                    for t, r in enumerate(site.responses)
+                    if r.get("action") == "raise" and r["command_w"] is not None
+                ]
             bank = site.bank
             assert site.phase_senders and bank.active_ticks and len(bank.commands) >= 2
             assert (
@@ -513,7 +589,7 @@ if __name__ == "__main__":
     parser.add_argument("--mode", type=int, choices=(1, 2), default=1)
     parser.add_argument("--position", type=int, choices=(1, 2), default=1)
     parser.add_argument("--gradient", type=float, choices=(0.5, 5), default=0.5)
-    parser.add_argument("--seconds", type=int, choices=(13, 48, 78), default=13)
+    parser.add_argument("--seconds", type=int, choices=(13, 48, 78, 158), default=13)
     parser.add_argument("--monitor", action="store_true")
     parser.add_argument(
         "--quattro",
@@ -523,5 +599,11 @@ if __name__ == "__main__":
     parser.add_argument(
         "--trace", action="store_true", help="Include one-second power flows in JSON"
     )
+    parser.add_argument(
+        "--rise-hold", choices=(*map(str, HOLDS), "adaptive"), default="30"
+    )
     parser.add_argument("--zero", action="store_true")
-    print(json.dumps(check(**vars(parser.parse_args())), allow_nan=False))
+    args = parser.parse_args()
+    if args.rise_hold != "adaptive":
+        args.rise_hold = int(args.rise_hold)
+    print(json.dumps(check(**vars(args)), allow_nan=False))

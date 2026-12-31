@@ -57,3 +57,20 @@ def test_refuse_host_system_bus():
     with pytest.raises(RuntimeError, match="private Venus"):
         with lab.controller("system"):
             pytest.fail("unexpected controller")
+
+
+def test_site_marks_setvalue_during_a_ramp_before_the_next_poll():
+    site = lab.Site(2, 2, lab.LOADS, quattro=True)
+    site.responses.append(dict(target_w=5950, readback_w=5950, response="above-limit"))
+    site.request(10, 1589.5, True)
+    site.responses.append(dict(target_w=5950, readback_w=5950, response="settled"))
+    site.request(11, 1589.5, True)
+    assert [r["overlap"] for r in site.requests] == [True, False]
+
+
+def test_phase_commands_expire_before_feedback_can_authorize_a_rise():
+    site = lab.Site(2, 2, lab.LOADS, quattro=True)
+    for path in lab.PHASES:
+        site.bank.receive(0, path, 2000)
+    assert site.sample(4, 5000, 12000).phase_control
+    assert not site.sample(5, 5000, 12000).phase_control

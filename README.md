@@ -657,6 +657,46 @@ Example beta22 AC-Out runs with the same 2/3/4 kW load and full battery. Power v
 
 At 5%/s, Per Phase reduced the sum of individual phase exports from 25.06 Wh in Total to 5.48 Wh. Net export barely changed. Per Phase still exported on L1 during startup and drew energy from the battery while the PV limit recovered. The 50 W site setting and the controller's evolving phase targets are distinct. These samples capture a transient, so timing and final values can vary across runs.
 
+##### Compare fixed and adaptive PV limit increases
+
+The [response guard](tools/ess_feedback.py) runs only in the offline lab. The default remains a fixed 30 s delay. To compare policies with the stock controller, use the private `run_pv_controller` function above.
+
+```bash
+for hold in 3 5 10 15 30 adaptive; do
+  run_pv_controller --quattro --position 2 --mode 2 --gradient 5 \
+    --rise-hold "$hold" --seconds 78 --trace
+done
+```
+
+Use position 1 for AC-Out, mode 1 for Total, gradient 0.5 for a slower ramp or 158 seconds for a longer observation. Compare runs with matching initial requests and timing. Controller scheduling can change the second request substantially. Check battery discharge, net export **and** individual phase exports over the same interval.
+
+The adaptive experiment samples the modeled site before deciding on each tick. A higher limit needs a repeated ESS request, confirmed register, AC power at the limit, fresh grid and phase control data, unused simulated PV and sustained import margin. Invalid data, missing ticks, a change in topology or an ESS request gap over six seconds discard the accumulated evidence. Total uses net import. Per Phase uses three times the smallest signed phase import. The increase cannot exceed the ESS request, independent ceiling, available PV, observed margin above the site target or 2% of rating per step.
+
+| Sustained discharge overlapping curtailed PV | Minimum observation |
+| --- | ---: |
+| At least 2,000 W | 3 s |
+| At least 1,000 W | 5 s |
+| At least 500 W | 10 s |
+| At least 200 W | 15 s |
+| Below 200 W | 30 s |
+
+These thresholds are experimental. The controller must send a new request to raise the limit, so actual waits can be longer. Reductions bypass this delay. The lowest same-tick request wins in adaptive mode. Existing confirmation and watchdog rules still apply. In particular, the simulated 60 s device lease rejects a tighter request during pending readback and needs a retry. Expiry and recovery remain separate from normal increases.
+
+`requests[].overlap` flags a request arriving before previous register or AC feedback settled. The trace also records the response at the following decision tick. `response.raises` lists the tick, observation window and new watt limit. `response.discharge_while_limited_wh` integrates the smaller of battery discharge and unused PV while AC output matches a confirmed limit. This is a diagnostic estimate. The simulation knows available sunlight exactly and assumes synchronous one-second measurements. Neither assumption has been validated on hardware. The experiment cannot guarantee zero export or protect an islanded system.
+
+In one 78 s AC-In 2 Per Phase comparison at 5%/s, all six runs had the same second request (about 2,694 W). The shortest hold drew the least battery energy but exported more during recovery.
+
+| Rise hold | Battery discharge (Wh) | Net export (Wh) | Sum of phase exports (Wh) |
+| --- | ---: | ---: | ---: |
+| 3 s | 51.99 | 4.913 | 5.395 |
+| 5 s | 75.92 | 4.702 | 5.184 |
+| 10 s | 89.92 | 4.597 | 5.079 |
+| 15 s | 96.17 | 4.583 | 5.065 |
+| 30 s | 101.86 | 4.583 | 5.065 |
+| Adaptive | 81.36 | 4.583 | 5.065 |
+
+In separate 158 s Per Phase comparisons, switching from 30 s to adaptive reduced battery discharge from 259.72 to 172.04 Wh on AC-In 2 and from 31.79 to 18.97 Wh on AC-Out. Net export was unchanged within each pair. AC-In 2 was still drawing 2.13 kW from the battery at the end. In a 78 s Total comparison, L1 export increased from 18.95 to 19.05 Wh despite identical net export. These are examples from the synthetic site, not settings for an installation.
+
 #### Smart Dongle emulator
 
 Add `--modbus` to send the simulated service's commands through the [local Smart Dongle emulator](tools/simulate_smart_dongle.py). It pairs a TCP client and server on an ephemeral port on `127.0.0.1` and closes the listener before exchanging frames. It takes no host, port or GX settings. The only writable destination is the paired in-memory model. Each virtual second the test client reads power and limit with FC03 and sends any proposed watt command with FC16.
