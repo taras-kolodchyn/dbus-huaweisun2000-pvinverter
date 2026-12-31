@@ -108,7 +108,14 @@ class Emergency:
         check("delay", self.delay_s, 0, 60, True)
         if (
             type(self.device_ttl) is not int
-            or self.device_ttl not in DEVICE_TIMERS
+            or (
+                self.device_ttl not in DEVICE_TIMERS
+                and not (
+                    self.device_ttl == 0
+                    and self.policy == "source"
+                    and not self.retained_limit
+                )
+            )
             or type(self.retained_limit) is not bool
         ):
             raise ValueError("Unknown timer or expiry behavior")
@@ -531,7 +538,7 @@ def main():
         parser.add_argument("--" + key, type=float)
     parser.add_argument("--derating", choices=DERATING)
     parser.add_argument("--priority", choices=("mppt", "ac"))
-    parser.add_argument("--device-ttl", choices=DEVICE_TIMERS, type=int)
+    parser.add_argument("--device-ttl", choices=(*DEVICE_TIMERS, 0), type=int)
     parser.add_argument("--retained-limit", action="store_true")
     group = parser.add_mutually_exclusive_group()
     group.add_argument("--trace", action="store_true")

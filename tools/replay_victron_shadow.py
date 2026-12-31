@@ -19,6 +19,7 @@ from dbus_huaweisun2000_pvinverter.victron_shadow import VictronShadow  # noqa: 
 from simulate_venus_ess import DEVICE_TIMERS, Supervisor  # noqa: E402
 from shadow_quality import Quality, number  # noqa: E402
 from shadow_dynamics import Dynamics, GridRun  # noqa: E402
+from shadow_daily import DayReport, daily_table, trial_windows  # noqa: E402
 
 
 def inputs(record):
@@ -199,7 +200,9 @@ class Strategy:
         )
 
 
-def replay(lines, ttl=10, pump_w=0, trace=None, *, dynamics=None):
+def replay(
+    lines, ttl=10, pump_w=0, trace=None, *, dynamics=None, daily=None, windows=()
+):
     if type(pump_w) is not int or pump_w < 0 or pump_w > 100000:
         raise ValueError("Expected a balanced load of 0..100000 W")
     if ttl not in DEVICE_TIMERS:
@@ -213,6 +216,7 @@ def replay(lines, ttl=10, pump_w=0, trace=None, *, dynamics=None):
             }
         )
     quality = Quality()
+    day = DayReport(daily, ttl, windows) if daily is not None else None
     native = Strategy(None, ttl)
     runs = {}
     if dynamics is not None:
@@ -244,11 +248,17 @@ def replay(lines, ttl=10, pump_w=0, trace=None, *, dynamics=None):
                 for model in strategies.values():
                     model.reset()
             sample = inputs(data)
+            native_row = native.step(now, sample, 0)
+            trial = day is not None and day.excluded(now, last, sample)
+            if trial:
+                sample = None
             output = {
                 name: model.step(now, sample, shed)
                 for (name, shed), model in strategies.items()
             }
-            quality.add(data, native.step(now, sample, 0), gap)
+            quality.add(data, native_row, gap)
+            if day:
+                day.add(data, sample, output, trial, gap)
             for (name, shed), cases in runs.items():
                 for case in cases:
                     case.step(now, sample, output[name], shed)
@@ -291,6 +301,8 @@ def replay(lines, ttl=10, pump_w=0, trace=None, *, dynamics=None):
                 for (name, _), cases in runs.items()
             },
         )
+    if day:
+        report["daily"] = day.report()
     return report
 
 
@@ -342,6 +354,21 @@ def main():
     )
     parser.add_argument("--device-ttl", type=int, choices=DEVICE_TIMERS, default=10)
     parser.add_argument(
+        "--table",
+        action="store_true",
+        help="Print the daily comparison as a Ukrainian Markdown table",
+    )
+    parser.add_argument(
+        "--daily",
+        action="store_true",
+        help="Paired source-aware daily report at one gradient",
+    )
+    parser.add_argument(
+        "--trial-dir",
+        type=Path,
+        help="Local controller.log directory to exclude actual trial sessions",
+    )
+    parser.add_argument(
         "--dynamics",
         action="store_true",
         help="Compare grid response with and without the rise guard",
@@ -349,8 +376,20 @@ def main():
     add_dynamics_options(parser)
     args = parser.parse_args()
     try:
+        if (args.table or args.trial_dir) and not args.daily:
+            parser.error("--table and --trial-dir require --daily")
+        if args.daily and (
+            args.dynamics or args.pump_w or args.deadband_w != Dynamics.deadband_w
+        ):
+            parser.error(
+                "Run --daily separately from pump, deadband and dynamics experiments"
+            )
+        if args.daily and args.gradients == Dynamics.gradients:
+            args.gradients = (0.5,)
+        if args.daily and len(args.gradients) != 1:
+            parser.error("Select one gradient for --daily")
         settings = dynamics_options(args)
-        if not args.dynamics and settings != Dynamics():
+        if not args.daily and not args.dynamics and settings != Dynamics():
             parser.error("Use --dynamics with response settings")
         with ExitStack() as stack:
             opener = gzip.open if args.capture.suffix == ".gz" else open
@@ -366,8 +405,13 @@ def main():
                 args.pump_w,
                 trace,
                 dynamics=settings if args.dynamics else None,
+                daily=settings if args.daily else None,
+                windows=trial_windows(args.trial_dir),
             )
-        print(json.dumps(result, indent=2, allow_nan=False))
+        if args.table:
+            print(daily_table(result, args.trial_dir is not None))
+        else:
+            print(json.dumps(result, indent=2, allow_nan=False))
     except (ValueError, OSError, EOFError, zlib.error) as error:
         parser.error(str(error))
 

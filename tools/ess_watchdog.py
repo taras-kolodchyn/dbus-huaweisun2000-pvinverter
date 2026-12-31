@@ -15,8 +15,10 @@ class Plan(NamedTuple):
     state: str
 
 
-def validate_timer(seconds):
-    if type(seconds) is not int or seconds not in DEVICE_TIMERS:
+def validate_timer(seconds, *, allow_zero=False):
+    if type(seconds) is not int or (
+        seconds not in DEVICE_TIMERS and not (allow_zero and seconds == 0)
+    ):
         raise ValueError("Unsupported device timer")
     return seconds
 
@@ -50,7 +52,9 @@ class Recovery:
     """
 
     @staticmethod
-    def checkpoint(device, ceiling, limit, now, device_ttl=10, *, trial=False):
+    def checkpoint(
+        device, ceiling, limit, now, device_ttl=10, *, trial=False, allow_zero=False
+    ):
         original = TRIAL_ORIGINAL if trial else {"40126": ceiling}
         return json.dumps(
             dict(
@@ -58,7 +62,7 @@ class Recovery:
                 original=original,
                 limit=limit,
                 sent=now,
-                ttl=validate_timer(device_ttl),
+                ttl=validate_timer(device_ttl, allow_zero=allow_zero and not trial),
                 released={},
             )
         )
@@ -72,13 +76,14 @@ class Recovery:
         device_ttl=10,
         *,
         trial=False,
+        allow_zero=False,
     ):
         self.record = record
         self.grace = confirmation_seconds
         self.last_sample = None
         self.action = None
         self.blocked = True
-        validate_timer(device_ttl)
+        validate_timer(device_ttl, allow_zero=allow_zero and not trial)
         # Do not keep an ESS request alive while awaiting confirmation. Bound
         # the separate recovery window even when a limit is retained forever.
         self.max_age = (

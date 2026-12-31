@@ -63,12 +63,13 @@ class VenusPlanner:
         release_margin=None,
         min_interval=3,
         rise_hold=30,
+        allow_zero=False,
     ):
         if type(max_watts) is not int or max_watts <= 0:
             raise ValueError("Expected a positive integer rating")
         if type(ceiling_watts) is not int or not 0 <= ceiling_watts <= max_watts:
             raise ValueError("Expected an integer ceiling within the rating")
-        self.device_ttl = validate_timer(device_ttl)
+        self.device_ttl = validate_timer(device_ttl, allow_zero=allow_zero)
         if type(confirmation_seconds) is not int or not 1 <= confirmation_seconds <= 5:
             raise ValueError("Confirmation window must be 1 to 5 seconds")
         if release_margin is None:
@@ -174,7 +175,11 @@ class VenusPlanner:
             age = now - self.last_command[0]
             if readback_watts == self.previous and age < self.confirmation_seconds:
                 waiting = True
-            elif age >= self.device_ttl and readback_watts == self.ceiling:
+            elif (
+                self.device_ttl
+                and age >= self.device_ttl
+                and readback_watts == self.ceiling
+            ):
                 self.last_command = None
             else:
                 self.blocked = True
@@ -242,7 +247,7 @@ class VenusPlanner:
             return Plan(readback_watts, None, "hold")
         if target != readback_watts:
             command = target
-        elif target < self.ceiling:
+        elif target < self.ceiling and self.device_ttl:
             age = now - self.last_command[0] if self.last_command else self.device_ttl
             if self.device_ttl <= ESS_TIMEOUT:
                 renew = now <= self.renew_until and (
@@ -420,7 +425,7 @@ class SimulatedInverter:
                 self.limit = command
                 self.visible_at = second + self.readback_delay
                 self.ramp_start = second + self.response_delay
-            self.expires = second + self.device_ttl
+            self.expires = second + self.device_ttl if self.device_ttl else None
 
     def advance(self, second, command):
         self.dispatch(second, command)

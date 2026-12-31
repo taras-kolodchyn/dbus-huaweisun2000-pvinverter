@@ -343,6 +343,22 @@ The one-second model holds the last paired readings between observations. It tre
 
 **Stability scenarios.** The CSV simulator uses five minutes each of heat pump cycling, clouds, phase imbalance and two MPPTs sharing a battery charge budget with AC. The 9 kW pump step is synthetic. The default matrix contains 64 cases. `commands` includes both setpoint changes and renewals. `reversals` counts changes of direction in dispatched limits. `output_reversals` also includes weather-driven output changes of at least 1 W. A lower count can come at the cost of higher imports. These simulations run locally and cannot enable control on a GX.
 
+#### Daily Total and Per Phase comparison
+
+Use a completed **local copy** of the extended capture. The optional trial directory contains a copy of `controller.log`. No connection to a GX is opened.
+
+```bash
+python3 -IS tools/replay_victron_shadow.py samples.jsonl.gz --daily --device-ttl 90 --gradients 0.5 --trial-dir ./trial
+python3 -IS tools/replay_victron_shadow.py samples.jsonl.gz --daily --device-ttl 90 --gradients 5 --trial-dir ./trial --table
+```
+
+Read the JSON `daily` section or use `--table` for the Ukrainian summary. The existing top-level strategies remain the ideal reference. The daily model uses one ramp (default 0.5%/s), the source recovery policy, a 30 s grid rise hold, queued AC response, one-second simulation ticks and a balanced inverter. The default timer is 10 s. Use separate invocations to compare slopes.
+
+- Check UTC timestamps, span, gaps and `grid_compared_s`. The report uses the supplied time range without extrapolating a partial day. It separates zero generation and idle rows, bus outages, invalid observations and excluded sessions. Intervals over five seconds break continuity. A complete one-second capture has about 86,399 s between its first and last samples.
+- Only grid intervals covered by both strategies contribute to energy. Phase exports are measured before offsetting other phases. Estimated commands, renewals and entries into protective states include usable island and generator samples. A break in coverage starts a new segment at the assumed ceiling. No commands or energy are inferred inside the break.
+- `max_settling_s` measures virtual time from a binding cut to the first tick at its cap. Superseded, interrupted and unfinished reductions are counted separately. No completed cut yields a blank. These times do not measure Huawei latency.
+- A test worker excludes the preceding ready event through monitor recovery, including straddling intervals and cached pairs. An unfinished takeover excludes the remaining capture. A controller waiting for sunlight excludes nothing. Without the trial log, overlap is unknown.
+
 ## Power control diagnostics
 
 The optional probe is **off by default** and independent of Shadow Mode. `configure.sh --power-probe 1` changes only the GX driver setting `/Settings/HuaweiSUN2000/PowerProbe` and restarts the driver. Use `--power-probe 0` to disable it. This option adds FC03 reads on the existing inverter connection. A slow reply may delay the next PV poll.
@@ -868,6 +884,28 @@ The pre-event grid is assumed known. After a link gap, two consecutive matching 
 | Generator at 5 s, grid returns at 32 s | Zero remains held | 3 kW at 35 s after fresh grid proposals |
 
 The generator still sees an initial 8 kW reverse peak in the last example. A zero request takes time to affect AC power. At 0.5%/s with BMS lost from 16 to 25 s, the new zero request restarts the assumed two-second response delay. Unabsorbed energy increases from 121.20 to 126.23 Wh. The model disables battery exchange during BMS loss. These trade-offs depend on the simulated plant. Neither policy controls device expiry during an outage or establishes physical protection.
+
+#### Source transfers with the stock controller
+
+[check_venus_recovery.py](tests/integration/check_venus_recovery.py) uses the same pinned beta22 lab as the controller check above. With the verified local root and isolated Docker options from `run_pv_controller`, replace the script name with `tests/integration/check_venus_recovery.py`. Run once with `--mode 1` and once with `--mode 2`.
+
+The 60 s test verifies the sender PID of real hub4control calls on private D-Bus. It injects synthetic AC-Out telemetry, with grid on input 2, islanding at 12 s, a simulated controller interruption at 15 s, loss of BMS at 18 s, generator at 20 s, contradictory inputs at 27 s and grid return at 30 s. The interruption exercises loss of state and readback in the model. The Victron executable stays running. The fixture checks command arbitration and readback, without simulating electrical stability or opening a Modbus connection.
+
+Only the opt-in laboratory service uses this interface. A stale or inconsistent snapshot or missing BMS requests zero. Grid calls cannot override local island demand or a generator cut. After transfer, three fresh proposals are required, each capped by synchronized phase measurements. Actual requests can arrive five seconds apart, so this lab and daily replay allow up to six seconds between proposals while valid grid evidence continues. The one-second emergency sweep still requires consecutive proposals.
+
+#### Compare device timer hypotheses
+
+```bash
+python3 -IS tools/compare_ess_timers.py --gradient 5 --cut 16
+python3 -IS tools/compare_ess_timers.py --gradient 0.5 --cut 16
+python3 -IS tools/simulate_ac_emergency.py --policy source --device-ttl 0 --fault cerbo --fault-at 16
+```
+
+Each comparison runs 121 synthetic 180 s cases. The model tests 10, 30, 60, 90 and 120 s with automatic expiry and with retention despite scheduled renewals. The separate zero setting models a persistent command without renewals. The normal grid ESS timeout still applies while connected. The zero option is confined to simulation and cannot be selected for a daylight trial.
+
+Each supply includes continuous control, Cerbo loss at the selected second and a 15 s link outage. The grid adds a frozen meter. The island adds a pre-existing 1.5 kW cap. At 14 kW available PV and 1 kW demand per phase the unrestricted reference requires zero battery discharge. Commands exclude the pre-event setup. The report distinguishes hidden expiry, observed readback, grid export, unabsorbed power, generator backfeed and additional battery discharge.
+
+`eligible_by_behavior` orders timers by command count within each hypothesis. `screened` requires no modeled deadline miss, off-grid expiry or release, or ownership conflict under every applicable hypothesis. This screen does not guarantee adequate power balance. With Cerbo lost at 16 s, no timer met the grid deadline across both expiry assumptions. A persistent command avoided off-grid expiry but sustained the tight cap, drawing 78.95 Wh from the battery in 180 s. No result changes a hardware setting.
 
 ### AC-coupled load rejection on AC-Out-1
 

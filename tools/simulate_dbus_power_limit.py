@@ -3,6 +3,7 @@
 import argparse
 from concurrent.futures import Future
 from contextlib import contextmanager, nullcontext
+from dataclasses import dataclass
 import csv
 from pathlib import Path
 import subprocess
@@ -20,6 +21,7 @@ from simulate_venus_ess import (  # noqa: E402
     add_control_options,
 )
 from simulate_smart_dongle import private_dongle  # noqa: E402
+from ess_source_recovery import SourceRecovery  # noqa: E402
 
 SERVICE = "com.victronenergy.pvinverter.simulation"
 BUS_ITEM = "com.victronenergy.BusItem"
@@ -27,6 +29,34 @@ LIMIT = "/Ac/PowerLimit"
 DIAG = "/Diagnostics/PowerLimit/"
 RATING = 30000
 PHASE_POWERS = ("/Ac/L1/Power", "/Ac/L2/Power", "/Ac/L3/Power")
+
+
+@dataclass(frozen=True)
+class Supply:
+    """A single GX snapshot for the AC-Out lab with grid on input 2."""
+
+    tick: int
+    source: int
+    active: int
+    bms: bool
+    island_w: int | None = None
+    grid_w: int | None = None
+
+    def mode(self, now):
+        if (
+            any(type(v) is not int for v in (self.tick, self.source, self.active))
+            or self.tick != now
+            or self.bms is not True
+        ):
+            return "unknown"
+        mode = {(1, 1): "grid", (240, 240): "island", (2, 0): "generator"}.get(
+            (self.source, self.active), "unknown"
+        )
+        if mode == "grid" and (
+            type(self.grid_w) is not int or not 0 <= self.grid_w <= RATING
+        ):
+            return "unknown"
+        return mode
 
 
 class PowerLimitModel:
@@ -46,19 +76,36 @@ class PowerLimitModel:
         min_interval=3,
         rise_hold=30,
         response_delay=0,
+        source_policy=False,
     ):
         if type(readback_delay) is not int or not 1 <= readback_delay <= 60:
             raise ValueError("Expected a readback delay of 1 to 60 seconds")
-        self.supervisor = Supervisor(
-            "synthetic-sun2000",
-            RATING,
-            ceiling,
-            confirmation_seconds,
-            device_ttl,
-            release_margin=release_margin,
-            min_interval=min_interval,
-            rise_hold=rise_hold,
-        )
+        self.source_policy = source_policy
+        self.pending = self.supply = None
+        if source_policy:
+            if ceiling != RATING or not device_ttl:
+                raise ValueError("Source lab requires the rated ceiling and a timer")
+            if (confirmation_seconds, release_margin, min_interval, rise_hold) != (
+                3,
+                None,
+                3,
+                30,
+            ):
+                raise ValueError("Source mode uses its own fixed planner settings")
+            self.supervisor = SourceRecovery(
+                "synthetic-sun2000", ceiling, device_ttl, proposal_gap=6
+            )
+        else:
+            self.supervisor = Supervisor(
+                "synthetic-sun2000",
+                RATING,
+                ceiling,
+                confirmation_seconds,
+                device_ttl,
+                release_margin=release_margin,
+                min_interval=min_interval,
+                rise_hold=rise_hold,
+            )
         self.options = dict(
             ceiling=ceiling,
             available=available,
@@ -88,6 +135,8 @@ class PowerLimitModel:
             DIAG + "Transport": "memory",
             DIAG + "Result": "none",
         }
+        if source_policy:
+            self.paths[DIAG + "Supply"] = "unknown"
 
     @contextmanager
     def loopback(self):
@@ -108,7 +157,36 @@ class PowerLimitModel:
         # The offline supervisor starts seeded with the assumed ceiling. Wait
         # for the first sample, and never queue work while recovery owns it.
         planner = self.supervisor.planner
+        if self.source_policy:
+            if (
+                self.paths[LIMIT] is None
+                or self.supply != "grid"
+                or type(watts) not in (int, float)
+                or not 0 <= watts <= RATING
+            ):
+                return False
+            self.pending = watts if self.pending is None else min(self.pending, watts)
+            return True
         return self.second >= 0 and planner is not None and planner.request(watts)
+
+    def source_step(self, snapshot, readback):
+        sup = self.supervisor
+        pending, self.pending = self.pending, None
+        self.supply = (
+            snapshot.mode(self.second)
+            if isinstance(snapshot, Supply) and readback is not None
+            else "unknown"
+        )
+        self.paths[DIAG + "Supply"] = self.supply
+        request = None
+        if self.supply == "grid" and pending is not None:
+            request = min(int(pending), sup.ceiling, snapshot.grid_w)
+        elif self.supply == "island":
+            request = snapshot.island_w
+        self.paths[DIAG + "RequestWatts"] = pending
+        plan = sup.tick(self.second, request, readback, source=self.supply)
+        self.paths[DIAG + "FallbackState"] = "grid" if sup.grid else "protected"
+        return plan
 
     def step(
         self,
@@ -119,6 +197,7 @@ class PowerLimitModel:
         reboot=False,
         sample_site=None,
         available=None,
+        supply=None,
     ):
         if available is not None:
             if (
@@ -148,25 +227,30 @@ class PowerLimitModel:
         feedback = None
         if sample_site is not None and online:
             feedback = sample_site(self.second, power, self.inverter.available)
-        plan = self.supervisor.tick(
-            self.second,
-            None,
-            readback,
-            failure="reboot" if reboot else None,
-            feedback=feedback,
-            power=power,
-        )
+        if self.source_policy:
+            plan = self.source_step(
+                feedback if sample_site is not None else supply, readback
+            )
+        else:
+            plan = self.supervisor.tick(
+                self.second,
+                None,
+                readback,
+                failure="reboot" if reboot else None,
+                feedback=feedback,
+                power=power,
+            )
+            self.paths[DIAG + "RequestWatts"] = self.supervisor.accepted
+            self.paths[DIAG + "DeadlineSecond"] = self.supervisor.deadline
+            self.paths[DIAG + "ConfirmedSecond"] = self.supervisor.confirmed_at
+            self.paths[DIAG + "FallbackState"] = self.supervisor.fallback_state
         planner = self.supervisor.planner
         ready = planner is not None and planner.online and not planner.blocked
         self.paths[LIMIT] = readback if ready else None
         self.paths[DIAG + "State"] = plan.state
-        self.paths[DIAG + "RequestWatts"] = self.supervisor.accepted
         self.paths[DIAG + "TargetWatts"] = plan.target_watts
         self.paths[DIAG + "CommandWatts"] = plan.command_watts
         self.paths[DIAG + "ReadbackWatts"] = readback
-        self.paths[DIAG + "DeadlineSecond"] = self.supervisor.deadline
-        self.paths[DIAG + "ConfirmedSecond"] = self.supervisor.confirmed_at
-        self.paths[DIAG + "FallbackState"] = self.supervisor.fallback_state
         self.pv = None
         if online:
             self.pv = {
@@ -229,6 +313,8 @@ def power_limit_lab(
     from vedbus import VeDbusItemExport, VeDbusService
     from dbus_huaweisun2000_pvinverter.main import DbusSun2000Service, _build_dbus_paths
 
+    if options.get("source_policy") and (position != 1 or not expose_limit):
+        raise ValueError("Source recovery lab requires the AC-Out limit path")
     model = PowerLimitModel(**options)
 
     class LimitItem(VeDbusItemExport):

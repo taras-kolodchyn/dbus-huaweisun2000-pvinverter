@@ -117,6 +117,9 @@ class GridRun:
             start = due
         self.ramp(end - start)
 
+    def decide(self, second, request, visible):
+        return self.controller.tick(second, request, visible)
+
     def plan(self, second, request):
         before = self.pv.limit
         visible = self.pv.observe(second)
@@ -131,7 +134,7 @@ class GridRun:
             if filtered < request:
                 self.counts["guarded_requests"] += 1
             request = filtered
-        plan = self.controller.tick(second, request, visible)
+        plan = self.decide(second, request, visible)
         self.state = plan.state
         cmd = plan.command_watts
         previous = self.pv.limit
@@ -160,6 +163,8 @@ class GridRun:
         lost = self.available - power
         grid = self.grid + lost
         phases = [x + lost / 3 for x in self.phases]
+        for i, w in enumerate(phases, 1):
+            self.energy[f"l{i}_export"] += max(0, -w) * duration
         self.covered += duration
         if self.state == "unconfirmed":
             self.unconfirmed += duration

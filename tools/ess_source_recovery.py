@@ -16,7 +16,11 @@ class SourceRecovery:
     GRID_SAMPLES = 3
     CONFIRM_S = 3
 
-    def __init__(self, device, ceiling, ttl):
+    def __init__(self, device, ceiling, ttl, *, proposal_gap=1, grid_hold="placement"):
+        if type(proposal_gap) is not int or not 1 <= proposal_gap <= 6:
+            raise ValueError("Expected 1..6 seconds between fresh proposals")
+        self.proposal_gap = proposal_gap
+        self.grid_hold = grid_hold
         self.device = device
         self.ceiling = ceiling
         self.bound = ceiling
@@ -31,11 +35,17 @@ class SourceRecovery:
         self.planner = None
         self.grid = False
         self.samples = []
+        self.last_proposal = None
         self.previous = None
 
     def _start(self, now, readback):
         self.planner = VenusPlanner(
-            self.ceiling, self.ceiling, self.CONFIRM_S, self.ttl, rise_hold="placement"
+            self.ceiling,
+            self.ceiling,
+            self.CONFIRM_S,
+            self.ttl,
+            rise_hold=self.grid_hold,
+            allow_zero=True,
         )
         self.planner.tick(now, readback)
 
@@ -50,7 +60,12 @@ class SourceRecovery:
         self.bound = self.ceiling
         if self.record is not None:
             journal = Recovery(
-                self.record, self.device, self.ceiling, self.CONFIRM_S, self.ttl
+                self.record,
+                self.device,
+                self.ceiling,
+                self.CONFIRM_S,
+                self.ttl,
+                allow_zero=True,
             )
             if journal.blocked:
                 return self._block()
@@ -65,7 +80,7 @@ class SourceRecovery:
             else:
                 self.bound = entry["limit"]
                 if readback != self.bound and not (
-                    age >= self.ttl and readback == self.ceiling
+                    self.ttl and age >= self.ttl and readback == self.ceiling
                 ):
                     return self._block()
         elif readback != self.ceiling:
@@ -75,6 +90,9 @@ class SourceRecovery:
         if not consecutive:
             return Plan(None, None, "checking")
         self._start(now, readback)
+        if not self.ttl and readback < self.ceiling:
+            # No renewal will seed this planner for a persistent cap.
+            self.planner.last_command = (entry["sent"], readback)
         return None
 
     def tick(self, now, request, readback, *, source, recovering=False):
@@ -120,9 +138,15 @@ class SourceRecovery:
         reason = None
         if source != "grid":
             self.grid = False
-        if source != "grid" or request is None:
+        # SetValue can be slower than the one-second synthetic GX samples.
+        # Never count ticks without a call or retain evidence across a gap.
+        if source != "grid" or (
+            self.last_proposal is not None
+            and now - self.last_proposal > self.proposal_gap
+        ):
             self.samples.clear()
-        elif not self.grid:
+        if source == "grid" and not self.grid and request is not None:
+            self.last_proposal = now
             self.samples.append(request)
             self.samples = self.samples[-self.GRID_SAMPLES :]
             # A fresh planner may raise the protected limit only after the
@@ -157,7 +181,7 @@ class SourceRecovery:
         cmd = plan.command_watts
         if cmd is not None and cmd < self.ceiling:
             self.record = Recovery.checkpoint(
-                self.device, self.ceiling, cmd, now, self.ttl
+                self.device, self.ceiling, cmd, now, self.ttl, allow_zero=True
             )
         elif cmd == self.ceiling and self.record is not None:
             entry = json.loads(self.record)
