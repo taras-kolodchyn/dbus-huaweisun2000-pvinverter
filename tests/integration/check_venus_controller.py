@@ -754,7 +754,8 @@ if __name__ == "__main__":
         "--rise-hold", choices=(*map(str, HOLDS), *ADAPTIVE_MODES), default="30"
     )
     parser.add_argument("--zero", action="store_true")
-    parser.add_argument("--scenario", choices=tuple(PROFILES))
+    # Source transfers need the guarded service in check_dynamic_return.py.
+    parser.add_argument("--scenario", choices=("house", "bms"))
     parser.add_argument("--start-soc", type=float)
     parser.add_argument("--priority", choices=("mppt", "ac"), default="mppt")
     parser.add_argument("--response-delay", type=int, default=0)

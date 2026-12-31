@@ -15,6 +15,32 @@ class OutputMonitor:
         self.stalled = 0
         self.last_output = None
         self.rises = 0
+        self.rise = None
+        self.progress = None
+
+    def cancel_rise(self):
+        self.rise = self.progress = None
+
+    def track_rise(self, old, new):
+        self.rise = (old, new) if new > old else None
+        self.progress = None
+
+    def stalled_rise(self, now, readback, power, available):
+        """Return the previous cap after a confirmed but unresponsive rise."""
+        if not self.rise:
+            return None
+        old, target = self.rise
+        if readback != target or available is None or available < target:
+            self.progress = None
+            return None
+        if power >= target - TOLERANCE:
+            self.cancel_rise()
+        elif self.progress is None or power > self.progress[1] + TOLERANCE:
+            self.progress = (now, power)
+        elif now - self.progress[0] >= TIMEOUT:
+            self.cancel_rise()
+            return old
+        return None
 
     def rising_above_limit(self, now, power, limit):
         last = self.last_output
@@ -79,6 +105,8 @@ class SourceRecovery:
         self.grid = True
 
     def _disconnect(self):
+        if self.monitor:
+            self.monitor.cancel_rise()
         self.planner = None
         self.grid = False
         self.samples = []
@@ -202,6 +230,14 @@ class SourceRecovery:
             ):
                 return self._block("ac-stalled")
 
+            if source != "grid":
+                self.monitor.cancel_rise()
+            rollback = self.monitor.stalled_rise(
+                now, readback, power, feedback.available if feedback else None
+            )
+            if rollback is not None:
+                request = min(rollback, request if request is not None else rollback)
+                source = "rise-stalled"
         request, reason = self._demand(now, source, request, readback, recovering)
         if request is not None and not self.planner.request(request):
             # A 60 s ESS lease defers cuts while awaiting confirmation. A
@@ -219,6 +255,12 @@ class SourceRecovery:
             return self._block()
         if plan.state == "confirming":
             return plan
+        if (
+            self.monitor
+            and plan.command_watts is not None
+            and plan.command_watts != readback
+        ):
+            self.monitor.track_rise(readback, plan.command_watts)
         self._remember(now, readback, plan)
         return plan._replace(state=reason) if reason else plan
 
@@ -251,8 +293,8 @@ class SourceRecovery:
         if not self.grid:
             if source == "generator":
                 target, reason = 0, "generator-zero"
-            elif source == "charge-cut":
-                target, reason = request, "charge-cut"
+            elif source in ("charge-cut", "rise-stalled"):
+                target, reason = request, source
             elif source == "island":
                 if request is None and not recovering:
                     target, reason = 0, "island-zero"

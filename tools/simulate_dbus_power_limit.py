@@ -21,9 +21,9 @@ from simulate_venus_ess import (  # noqa: E402
     add_control_options,
 )
 from simulate_smart_dongle import LAB_SERIAL, private_dongle  # noqa: E402
-from ess_telemetry import Evidence  # noqa: E402
+from ess_telemetry import AGREEMENT_W, Evidence, valid  # noqa: E402
 from ess_source_recovery import SourceRecovery  # noqa: E402
-from ess_feedback import Feedback, ac_return_cap  # noqa: E402
+from ess_feedback import Feedback, VEBus, ac_return_cap, placement_room  # noqa: E402
 
 SERVICE = "com.victronenergy.pvinverter.simulation"
 BUS_ITEM = "com.victronenergy.BusItem"
@@ -46,6 +46,38 @@ class Supply:
     evidence: Evidence | None = None
     feedback: Feedback | None = None
 
+    def feedback_issue(self, now):
+        """On AC-Out the grid meter and VE.Bus see the same three inputs."""
+        f = self.feedback
+        if not isinstance(f, Feedback) or f.position != 1 or f.second != now:
+            return None
+        ve = f.ve
+        if not isinstance(ve, VEBus) or ve.second != now or ve.active_input != 1:
+            return None
+        if (
+            not isinstance(ve.active_in, tuple)
+            or len(ve.active_in) != 3
+            or any(not valid(w) for w in ve.active_in)
+            or any(
+                abs(a - b) > AGREEMENT_W
+                for a, b in zip(ve.active_in, self.evidence.phases)
+            )
+        ):
+            return "phase-disagreement"
+        if (
+            ve.charge_limit != self.evidence.charge_w
+            or not valid(ve.mppt)
+            or self.evidence.mppt_used > ve.mppt
+            or self.evidence.mppt_reserve > ve.mppt
+            or (
+                f.phase_control is True
+                and placement_room(f, 0, RATING, mppt_used=self.evidence.mppt_used)
+                is None
+            )
+        ):
+            return "dc-disagreement"
+        return None
+
     def mode(self, now):
         if (
             any(type(v) is not int for v in (self.tick, self.source, self.active))
@@ -65,6 +97,9 @@ class Supply:
 
 class PowerLimitModel:
     """A request received before tick N belongs to simulated second N."""
+
+    SETTLED_TICKS = 5
+    RECOVERY_SECONDS = 180
 
     def __init__(
         self,
@@ -88,6 +123,8 @@ class PowerLimitModel:
             raise ValueError("Input checks require guarded source recovery")
         self.check_inputs = check_inputs
         self.grid_recovery = False
+        self.return_start = None
+        self.settled_ticks = 0
         self.last_charge = None
         self.dongle_guard = dongle_guard
         if dongle_guard and not source_policy:
@@ -158,6 +195,7 @@ class PowerLimitModel:
         if check_inputs:
             self.paths[DIAG + "Evidence"] = "waiting"
             self.paths[DIAG + "RecoveryCapWatts"] = None
+            self.paths[DIAG + "Recovering"] = False
 
     @contextmanager
     def loopback(self):
@@ -190,6 +228,80 @@ class PowerLimitModel:
             return True
         return self.second >= 0 and planner is not None and planner.request(watts)
 
+    def recovery_window(self, f, evidence, power, readback):
+        """End the extra allowance on five settled samples or a hard timeout."""
+        if self.supply != "grid":
+            self.grid_recovery = True
+            self.return_start = None
+            self.settled_ticks = 0
+        elif self.grid_recovery:
+            if self.return_start is None:
+                self.return_start = self.second
+            settled = (
+                self.supervisor.grid
+                and self.supervisor.bound == readback == power
+                and isinstance(f, Feedback)
+                and f.valid(self.second, RATING)
+                and f.position == 1
+                and f.pv == power
+                and f.battery >= 0
+                and isinstance(f.ve, VEBus)
+                and f.ve.active_input == 1
+                and f.ve.charge_limit == evidence.charge_w
+                and placement_room(f, 0, RATING, mppt_used=evidence.mppt_used) == 0
+            )
+            self.settled_ticks = self.settled_ticks + 1 if settled else 0
+            if (
+                self.settled_ticks >= self.SETTLED_TICKS
+                or self.second - self.return_start >= self.RECOVERY_SECONDS
+            ):
+                self.grid_recovery = False
+        self.paths[DIAG + "Recovering"] = self.grid_recovery
+
+    def grid_demand(self, snapshot, request, power, readback):
+        evidence, f = snapshot.evidence, snapshot.feedback
+        sup = self.supervisor
+        # Never allocate the same charging budget to AC and DC solar.
+        free = evidence.charge_w - evidence.mppt_reserve
+        cap = min(RATING, evidence.load_cap_w + int(free))
+        dropped = self.last_charge is not None and evidence.charge_w < self.last_charge
+        # Enforce a tighter budget even between controller calls. After a
+        # reconnect the first sample may only verify the recovery journal.
+        if (dropped and evidence.charge_w == 0) or (
+            sup.bound > cap
+            and (
+                dropped
+                or (not sup.grid and evidence.charge_w == 0)
+                or (isinstance(f, Feedback) and sup.bound < RATING)
+            )
+        ):
+            self.supply = "charge-cut"
+        self.recovery_window(f, evidence, power, readback)
+        grid_cap = snapshot.grid_w
+        feedback = None
+        if (
+            self.grid_recovery
+            and self.supply == "grid"
+            and isinstance(f, Feedback)
+            and f.pv == power
+            and f.grid == evidence.phases
+        ):
+            verified = ac_return_cap(
+                f,
+                self.second,
+                grid_cap,
+                RATING,
+                mppt_used=evidence.mppt_used,
+                charge=evidence.charge_w,
+            )
+            if verified is not None:
+                grid_cap, feedback = verified, f
+        cap = min(cap, grid_cap)
+        self.paths[DIAG + "RecoveryCapWatts"] = cap
+        if self.supply == "charge-cut" and request is None:
+            request = cap
+        return cap, request, feedback
+
     def source_step(self, snapshot, readback, power, identity_ok):
         sup = self.supervisor
         pending, self.pending = self.pending, None
@@ -221,42 +333,24 @@ class PowerLimitModel:
                 issue = evidence.issue(
                     self.second, power, RATING, grid=self.supply == "grid"
                 )
+                if not issue and self.supply == "grid":
+                    issue = snapshot.feedback_issue(self.second)
             self.paths[DIAG + "Evidence"] = issue or "valid"
             if issue:
                 self.supply, request = "unknown", None
+                self.recovery_window(None, None, power, readback)
             else:
+                f = snapshot.feedback
                 cap = min(RATING, evidence.load_cap_w + int(evidence.charge_w))
                 if self.supply == "grid":
-                    # The first matching sample after an outage is only a
-                    # journal check. Keep a BMS cut active on the second one.
-                    charge_cut = evidence.charge_w == 0 and (
-                        self.last_charge or (not sup.grid and sup.bound > cap)
+                    cap, request, feedback = self.grid_demand(
+                        snapshot, request, power, readback
                     )
-                    grid_cap = snapshot.grid_w
-                    f = snapshot.feedback
-                    if (
-                        self.grid_recovery
-                        and not charge_cut
-                        and isinstance(f, Feedback)
-                        and f.pv == power
-                        and f.grid == evidence.phases
-                        and evidence.charge_w == 0
-                    ):
-                        verified = ac_return_cap(f, self.second, grid_cap, RATING)
-                        if verified is not None:
-                            grid_cap = verified
-                            feedback = f
-                    cap = min(cap, grid_cap)
-                    self.paths[DIAG + "RecoveryCapWatts"] = cap
-                    if charge_cut:
-                        self.supply = "charge-cut"
-                        if request is None:
-                            request = cap
+                else:
+                    self.recovery_window(f, evidence, power, readback)
                 if type(request) is int:
                     request = min(request, cap)
                 self.last_charge = evidence.charge_w
-            if self.supply != "grid":
-                self.grid_recovery = True
         self.paths[DIAG + "Supply"] = self.supply
         self.paths[DIAG + "RequestWatts"] = pending
         plan = sup.tick(
@@ -284,12 +378,10 @@ class PowerLimitModel:
         dongle_event=None,
     ):
         if available is not None:
-            if (
-                self._dongle
-                or type(available) not in (int, float)
-                or not 0 <= available <= RATING
-            ):
-                raise ValueError("Expected in-memory PV availability in watts")
+            if type(available) not in (int, float) or not 0 <= available <= RATING:
+                raise ValueError("Expected PV availability in watts")
+            if self._dongle:
+                self._dongle.inject("sun", available)
             self.inverter.available = available
             self.inverter.power = min(available, self.inverter.power)
         if self._dongle is None and self.paths[DIAG + "Transport"] == "loopback":

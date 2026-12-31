@@ -950,9 +950,36 @@ done
 
 The meter sees residual demand after the Quattros supply part of the load. The old limit (`grid_cap_w`) added only that residual to current PV, less the import setpoint. The new AC-Out calculation (`recovery_cap_w`) checks how much measured converter output PV can replace. It uses the sum in Total and three times the least-loaded phase in Per Phase. It excludes conversion losses and checks candidate grid flow against the same VE.Bus targets and DC limits. The ESS request and independent load cap remain upper bounds.
 
-Extra allowance requires coherent grid, battery and VE.Bus measurements on AC-Out with grid on input 2, active phase control, net battery discharge, no MPPT and no charge allowance. Without that evidence the additional allowance is zero. Invalid source or meter data still invokes source protection. After handoff, fresh feedback also reaches the adaptive rise filter. The experiment assumes constant loads and phase targets during each preview and does not change the installed driver.
+Extra allowance requires coherent grid, battery and VE.Bus measurements on AC-Out with grid on input 2, active phase control and net battery discharge. When DC solar or charging is present, the preview must also match measured MPPT use and the BMS allowance. Without that evidence the additional allowance is zero. Invalid source or meter data still invokes source protection. After handoff, fresh feedback also reaches the adaptive rise filter. The experiment assumes constant loads and phase targets during each preview and does not change the installed driver.
 
 Compare `recovery` (seconds 30–119) and `last_minute` (60–119). Both integrate one-second samples and report discharge, PV, import and export in Wh. Net export can be zero while a phase exports in Total. Controller calls can arrive on different ticks across runs. The paired tests in `tests/test_grid_return.py` use identical request times, phase targets and loads for both policies.
+
+##### Repeated transfers, changing loads and DC solar
+
+Run the [synthetic comparison](tools/simulate_grid_return.py) locally. Its 24 cases use identical 14 kW proposals every five seconds and 225 W per phase as synthetic input targets. The model covers Total and Per Phase, 0.5 and 5%/s ramps, initial SOC of 85 and 100%, and three charging priorities. It uses the existing 76.8 kWh nominal bank (16 × 4.8 kWh), a 20% model floor, three Quattros, a 51 V DC approximation, a 320 A discharge ceiling and a two-second Huawei delay. These are simulation inputs only.
+
+```bash
+python3 -IS tools/simulate_grid_return.py > comparison.json
+python3 -IS tools/simulate_grid_return.py --trace > traces.json
+python3 -IS tools/simulate_grid_return.py --full-shed > matched-step.json
+```
+
+For actual controller calls, use the isolated `run_pv_controller` helper above with the script name changed to [check_dynamic_return.py](tests/integration/check_dynamic_return.py). This runs the pinned beta22 controller with paired loopback Modbus sockets. Choose `--priority mppt`, `ac` or `adaptive` and `--soc 85` or `100`. The adaptive policy defaults to MPPT priority. When measured AC and available DC generation together exceed load plus charge capacity, it lets DC solar yield during the AC ramp while still reserving the MPPT share of the next charge budget. The fixed AC policy gives rectified Huawei power first use of that budget. The model never sends an MPPT command to a device.
+
+```bash
+for mode in 1 2; do
+  for rate in 0.5 5; do
+    run_pv_controller --mode "$mode" --gradient "$rate" --priority adaptive --soc 85
+  done
+done
+```
+
+The 190 one-second samples include generator transfer at 5 s, grid at 10 s, island at 20 s, grid at 24 s and another island at 28 s. The grid returns at 32 s with a modeled 6 kW pump running. Available PV rises from 2 to 14 kW at 44 s. The pump stops at 50 s, load returns to 12 kW at 70 s and drops to 1 kW at 105 s with charging prohibited. At 120 s, 4 kW of MPPT and a 200 A charge allowance become available. The next transfer at 125–129 s precedes a mixed-source recovery. The allowance drops to 40 A at 160 s and zero at 167 s. BMS communications fail at 180–182 s.
+
+- Energy and export metrics cover only the 172 physical grid samples, including transient flow during invalid control data. Commands cover the entire run. Each event ends at the next event. Island and generator intervals exercise arbitration only. Grid targets are cleared and the model requests zero there. This fixture does not solve island frequency or generator backfeed.
+- Compare PV power at the start of each event. A faster ramp can reach a higher initial output and thus a higher peak when load drops. For equal starting conditions, `--full-shed` uses a separate 90 s grid test with 12 kW of AC generation, pass-through converters, 100% SOC and 4 kW of available MPPT. The 12 to 1 kW load step triggers an immediate cap even between ESS calls. This test keeps the battery full, unlike a long run starting at 100% SOC.
+- Every transfer revokes previous proposals. A grid handoff needs three fresh ones. Extra discharge allowance ends after five consecutive confirmed, settled samples without discharge or 180 s on a continuous return. A new interruption restarts qualification. A tighter load or DC budget can trigger a cut before the next proposal.
+- The AC-Out lab compares fresh VE.Bus input against each meter phase with 50 W tolerance. Balanced phase errors can cancel in the total. Matching stale values on both sources cannot be detected this way. Invalid evidence revokes pending proposals. A confirmed rise with verified feedback, sufficient simulated sun and no progress above 10 W for 12 s rolls back to the preceding limit or a stricter pending request. This diagnostic depends on available sunlight known to the simulator.
 
 ##### Telemetry and timer experiments
 

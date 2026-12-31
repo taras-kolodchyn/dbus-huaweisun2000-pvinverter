@@ -15,6 +15,27 @@ class Point:
 
 # Changes persist until the next event affecting that input. All loads are W.
 PROFILES = {
+    "return": (
+        (0, "baseline", {}),
+        (5, "generator", dict(available=2000)),
+        (10, "brief-grid", {}),
+        (20, "island", {}),
+        (24, "grid-bounce", {}),
+        (28, "island-again", dict(loads=(3000, 4000, 5000))),
+        (32, "grid-pump-on", {}),
+        (44, "sun", dict(available=14000)),
+        (50, "pump-off", dict(loads=(1000, 2000, 3000))),
+        (70, "load-return", dict(loads=(3000, 4000, 5000))),
+        (105, "shed-11kw", dict(loads=(300, 300, 400))),
+        (120, "charge", dict(ccl=200, mppt=4000)),
+        (125, "transfer", dict(loads=(2000, 3000, 4000))),
+        (130, "mixed-return", {}),
+        (157, "shed-6kw", dict(loads=(1000,) * 3)),
+        (160, "limited-charge", dict(ccl=40)),
+        (167, "charge-blocked", dict(ccl=0)),
+        (180, "bms-loss", dict(connected=False)),
+        (183, "bms-restored", dict(connected=True)),
+    ),
     "house": (
         (0, "baseline", {}),
         (16, "pump-on", dict(loads=(4000, 5000, 6000))),

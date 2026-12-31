@@ -69,7 +69,7 @@ def grid_import(mode, phases):
     return sum(phases) if mode == 1 else 3 * min(phases)
 
 
-def ac_return_cap(sample, now, meter_cap, rating):
+def ac_return_cap(sample, now, meter_cap, rating, *, mppt_used=0, charge=0):
     """Bound PV replacing measured AC-Out inverter supply after grid return.
 
     The meter sees residual demand. Only credit converter output that can be
@@ -85,8 +85,9 @@ def ac_return_cap(sample, now, meter_cap, rating):
         or sample.battery >= 0
         or not isinstance(sample.ve, VEBus)
         or sample.ve.active_input != 1
-        or sample.ve.mppt != 0
-        or sample.ve.charge_limit != 0
+        or type(charge) not in (float, int)
+        or type(mppt_used) not in (float, int)
+        or sample.ve.charge_limit != charge
     ):
         return None
     residual = grid_import(sample.mode, sample.grid) - sample.setpoint
@@ -94,7 +95,7 @@ def ac_return_cap(sample, now, meter_cap, rating):
         return None
     # Validate VE.Bus vectors and reproduce this exact grid and DC sample
     # before using output power. Even a valid sample may have no safe rise.
-    if placement_room(sample, 0, rating) is None:
+    if placement_room(sample, 0, rating, mppt_used=mppt_used) is None:
         return None
     ve = sample.ve
     converter = sum(ve.output) - sum(ve.active_in)
@@ -113,7 +114,7 @@ def ac_return_cap(sample, now, meter_cap, rating):
     return max(meter_cap, int(sample.pv + (allowed or 0)))
 
 
-def placement_room(sample, room, rating):
+def placement_room(sample, room, rating, *, mppt_used=None):
     """Return a whole-watt bound, or None if the topology cannot be verified."""
     # The plant imports the planner via simulate_home_day. Keep the optional
     # simulation dependency out of the base planner's import path.
@@ -166,6 +167,12 @@ def placement_room(sample, room, rating):
         )
 
     observed = preview(0)
+    if mppt_used is not None and (
+        type(mppt_used) not in (float, int)
+        or not 0 <= mppt_used <= ve.mppt
+        or abs(observed.mppt - mppt_used) > 1e-6
+    ):
+        return None
     expected = (*observed.grid, *observed.active_in, observed.battery)
     actual = (*sample.grid, *ve.active_in, sample.battery)
     if any(abs(x - y) > 1e-6 for x, y in zip(expected, actual)):

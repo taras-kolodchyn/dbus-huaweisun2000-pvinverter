@@ -89,6 +89,12 @@ class _Registers:
         if self.pending is not None or type(value) is not int:
             raise ValueError("Expected an integer event before any watt write")
         plant = self.plant
+        if event == "sun":
+            if not 0 <= value <= RATING:
+                raise ValueError("Invalid synthetic solar availability")
+            self.available = value
+            plant.power = min(plant.power, value)
+            return
         if event == "ac-output":
             if not 0 <= value <= self.available:
                 raise ValueError("Invalid synthetic AC output")
