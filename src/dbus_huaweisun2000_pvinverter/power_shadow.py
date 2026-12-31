@@ -73,6 +73,31 @@ def meter_only(meter):
     return result
 
 
+def pv_problem(pv, pv_time, now):
+    if not pv:
+        return "inverter-offline"
+    generation = pv.get("/Ac/Power")
+    maximum = pv.get("/Ac/MaxPower")
+    if pv.get("/Ac/NumberOfPhases") != 3:
+        return "unsupported-topology"
+    if not (
+        _power(generation)
+        and _power(maximum)
+        and 0 <= generation <= maximum
+        and maximum >= 1
+        and int(maximum) == maximum
+    ):
+        return "invalid-power"
+    if generation == 0:
+        return "idle"
+    status = pv.get("/Diagnostics/DeviceStatus")
+    if status not in (512, 513):
+        return "inverter-unavailable"
+    if not _fresh(pv_time, now):
+        return "stale"
+    return None
+
+
 class PowerShadow:
     """Keep separate rise holds for total and symmetric three-phase estimates."""
 
@@ -90,27 +115,12 @@ class PowerShadow:
         """Return a complete diagnostic snapshot, or None between valid pairs."""
         if meter is not None and meter.get("State") != "online":
             return self.reset(meter.get("State") or "meter-unavailable")
-        if not pv:
-            return self.reset("inverter-offline")
-        generation = pv.get("/Ac/Power")
-        maximum = pv.get("/Ac/MaxPower")
-        if pv.get("/Ac/NumberOfPhases") != 3:
-            return self.reset("unsupported-topology")
-        if not (
-            _power(generation)
-            and _power(maximum)
-            and 0 <= generation <= maximum
-            and maximum >= 1
-            and int(maximum) == maximum
-        ):
-            return self.reset("invalid-power")
-        if generation == 0:
-            return self.reset("idle")
-        status = pv.get("/Diagnostics/DeviceStatus")
-        if status not in (512, 513):
-            return self.reset("inverter-unavailable")
-        if not _fresh(pv_time, now):
-            return self.reset("stale")
+        problem = pv_problem(pv, pv_time, now)
+        if problem:
+            return self.reset(problem)
+        generation = pv["/Ac/Power"]
+        maximum = pv["/Ac/MaxPower"]
+        status = pv["/Diagnostics/DeviceStatus"]
         if meter is None:
             if self._last is not None and not _fresh(self._last, now):
                 return self.reset("stale")

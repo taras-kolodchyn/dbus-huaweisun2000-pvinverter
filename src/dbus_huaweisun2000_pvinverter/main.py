@@ -26,7 +26,8 @@ from gi.repository import GLib
 from dbus.mainloop.glib import DBusGMainLoop
 
 from .connector_modbus import ModbusDataCollector2000Delux
-from . import meter_indicators, power_shadow
+from . import meter_indicators, power_shadow, victron_shadow
+from .victron_reader import VictronReader
 from .meter_energy import MeterEnergy, STATE_FILE
 from .metrics import SERVICE_METRICS
 from .settings import HuaweiSUN2000Settings
@@ -192,6 +193,7 @@ class DbusSun2000Service:
         self._smart_meter = None
         self._indicators = None
         self._shadow = None
+        self._victron = self._gx_reader = None
         meter_mode = settings.get("smart_meter")
         if meter_mode in (1, config.SMART_METER_INDICATORS):
             self._smart_meter = SmartMeterMonitor(data_connector.invSun2000.read_range)
@@ -209,6 +211,15 @@ class DbusSun2000Service:
                 self._dbusservice.add_path(
                     power_shadow.ROOT + name, value, writeable=False
                 )
+            for name, value in victron_shadow.empty(state).items():
+                self._dbusservice.add_path(
+                    victron_shadow.ROOT + name, value, writeable=False
+                )
+            if self._smart_meter is not None:
+                self._victron = victron_shadow.VictronShadow()
+                bus = getattr(settings, "dbus_conn", None)
+                if hasattr(bus, "call_async"):
+                    self._gx_reader = VictronReader(bus)
         self._dbusservice.add_path("/Role", "pvinverter")
         self._dbusservice.add_path(
             "/Position",
@@ -261,8 +272,12 @@ class DbusSun2000Service:
             except Exception:
                 LOG.exception("Smart Meter indicators unavailable, keeping diagnostics")
 
-        # Only the interactive panel needs to answer while Modbus is busy.
-        self._read_executor = read_executor if self._indicators is not None else None
+        # Keep the panel and the independent freshness check alive during retries.
+        responsive = self._indicators is not None or self._gx_reader is not None
+        self._read_executor = read_executor if responsive else None
+        if self._gx_reader is not None:
+            self._poll_victron()
+            self._timeout_add(2000, self._poll_victron)
         self._schedule_next_update(self._update_interval_ms)
 
     def _on_gui_language(self, language):
@@ -464,29 +479,72 @@ class DbusSun2000Service:
                 self._update_shadow(meter_data, snapshot, start)
         except Exception:
             LOG.exception("Could not update Smart Meter diagnostics")
+            if self._shadow is not None:
+                self._update_shadow(meter_data, {"State": "read-error"}, start)
         finally:
             if due is not None:
                 self._schedule_next_update(round((due - time.monotonic()) * 1000))
 
     def _update_shadow(self, pv, snapshot, start):
+        problem = "error"
+        result = None
         try:
             # Bound skew from the beginning of the PV read, including retries.
             now = time.time()
             pv_time = now - (time.monotonic() - start)
             if self._failure_count:
-                result = self._shadow.reset("inverter-offline")
+                problem = "inverter-offline"
+                result = self._shadow.reset(problem)
             elif not getattr(self._data_connector, "power_sample_valid", True):
-                result = self._shadow.reset("invalid-power")
+                problem = "invalid-power"
+                result = self._shadow.reset(problem)
             else:
+                problem = power_shadow.pv_problem(pv, pv_time, now)
                 result = self._shadow.update(pv, pv_time, snapshot, now)
             if result is not None:
                 self._publish_shadow(result)
         except Exception:
+            problem = "error"
             LOG.exception("Could not update shadow estimates")
             try:
                 self._publish_shadow(self._shadow.reset("error"))
             except Exception:
                 LOG.exception("Could not clear shadow diagnostics")
+        if self._victron is not None:
+            try:
+                self._victron.observe(start, pv, problem, result)
+            except Exception:
+                LOG.exception("Could not match Victron shadow sample")
+                self._victron = victron_shadow.VictronShadow()
+            self._refresh_victron()
+
+    def _poll_victron(self):
+        self._refresh_victron()
+        try:
+            self._gx_reader.poll(self._refresh_victron)
+        except Exception:
+            LOG.exception("Could not read Victron shadow inputs")
+            self._gx_reader.snapshot = None
+            self._refresh_victron()
+        return True
+
+    def _refresh_victron(self):
+        try:
+            sample = self._gx_reader.snapshot if self._gx_reader else None
+            now = time.monotonic()
+            data = self._victron.evaluate(now, sample, self._settings.get("position"))
+            if sample and 0 <= now - sample[0] <= victron_shadow.GX_MAX_AGE:
+                data["LastUpdateTimestamp"] = int(time.time() - (now - sample[0]))
+        except Exception:
+            LOG.exception("Could not calculate Victron shadow diagnostics")
+            self._victron = victron_shadow.VictronShadow()
+            data = victron_shadow.empty("error")
+        try:
+            with self._dbusservice as service:
+                for key, value in data.items():
+                    service[victron_shadow.ROOT + key] = value
+        except Exception:
+            LOG.exception("Could not publish Victron shadow diagnostics")
 
     def _publish_shadow(self, result):
         with self._dbusservice as s:

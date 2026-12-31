@@ -190,6 +190,42 @@ def check_dongle():
         assert item(DIAG + "State").GetValue() == "idle"
 
 
+def gx_services(address):
+    """Serve synthetic GX values on real, separate Venus connections."""
+    from dbus_huaweisun2000_pvinverter import victron_reader as gx
+    from simulate_victron_shadow import gx_sample
+
+    sample = gx_sample()
+    connections = []
+    services = []
+
+    def add(name, fields, prefix="", extra=None):
+        bus = dbus.bus.BusConnection(address)
+        connections.append(bus)
+        service = VeDbusService(gx.PREFIX + name, bus=bus, register=False)
+        for key, path in fields.items():
+            service.add_path(path, sample[prefix + key], writeable=False)
+        for path, value in (extra or {}).items():
+            service.add_path(path, value, writeable=False)
+        service.register()
+        services.append(service)
+
+    add(
+        "system",
+        gx.SYSTEM,
+        extra={
+            "/VebusService": gx.PREFIX + "vebus.test",
+            "/ActiveBmsService": gx.PREFIX + "battery.test",
+        },
+    )
+    add("settings", gx.SETTINGS)
+    add("battery.test", gx.BATTERY)
+    add("vebus.test", gx.VEBUS)
+    add("solarcharger.a", gx.MPPT, "Mppt1/")
+    add("solarcharger.b", gx.MPPT, "Mppt2/")
+    return services, connections
+
+
 def check_shadow(address):
     """Run the real driver service against a read-only in-memory meter."""
     from dbus_huaweisun2000_pvinverter.main import DbusSun2000Service, _build_dbus_paths
@@ -198,6 +234,8 @@ def check_shadow(address):
 
     server = dbus.bus.BusConnection(address)
     client = dbus.bus.BusConnection(address)
+    reader = dbus.bus.BusConnection(address)
+    services, connections = gx_services(address)
     name = "com.victronenergy.pvinverter.shadowtest"
     payload = bytearray(78)
     payload[1] = payload[51] = payload[77] = 1
@@ -223,13 +261,12 @@ def check_shadow(address):
     )
     driver = DbusSun2000Service(
         name,
-        SimpleNamespace(get=settings.get, get_vrm_instance=lambda: 1),
+        SimpleNamespace(get=settings.get, get_vrm_instance=lambda: 1, dbus_conn=reader),
         _build_dbus_paths(),
         connector,
         service_factory=lambda name, **kw: VeDbusService(name, bus=server, **kw),
         timeout_add=lambda *_: None,
     )
-    driver._update()
     loop = GLib.MainLoop()
     worker = threading.Thread(target=loop.run, daemon=True)
     worker.start()
@@ -238,6 +275,31 @@ def check_shadow(address):
         def item(path):
             return dbus.Interface(client.get_object(name, path), BUS_ITEM)
 
+        def wait_for(path, value):
+            obj = item("/Diagnostics/Shadow/Victron/" + path)
+            deadline = time.monotonic() + 3
+            while unwrap_dbus_value(obj.GetValue()) != value:
+                assert time.monotonic() < deadline, (path, obj.GetValue())
+                time.sleep(0.01)
+            return obj
+
+        wait_for("MpptPower", 3000)
+        wait_for("ChargeCurrentLimit", 320)
+        wait_for("ActiveInput", 1)
+        GLib.idle_add(driver._update)
+        wait_for("State", "recovering")
+
+        def second_poll():
+            driver._smart_meter._next_poll = 0
+            driver._update()
+            driver._poll_victron()
+            return False
+
+        GLib.idle_add(second_poll)
+        wait_for("State", "grid")
+        gx_limit = wait_for("Limit", 11950)
+        assert gx_limit.SetValue(7000) != 0
+        assert gx_limit.GetValue() == 11950
         paths = item("/").GetValue()
         assert "Ac/PowerLimit" not in paths and LIMIT not in paths
         assert item("/Ac/Power").GetValue() == 12000
@@ -257,14 +319,19 @@ def check_shadow(address):
         assert replayed["DeviceStatus"] == 512
         assert 0 <= time.time() - replayed["LastUpdateTimestamp"] <= 12
         connector.getData = lambda: None
-        driver._update()
+        GLib.idle_add(driver._update)
+        wait_for("State", "inverter-lost")
+        assert unwrap_dbus_value(gx_limit.GetValue()) is None
         assert unwrap_dbus_value(limit.GetValue()) is None
-        assert reads == [(37100, 39)]
+        assert reads == [(37100, 39)] * 2
     finally:
         loop.quit()
         worker.join(timeout=2)
         client.close()
         server.close()
+        reader.close()
+        for connection in connections:
+            connection.close()
 
 
 def check_meter_language(address):
@@ -449,6 +516,7 @@ def main():
     check_dongle()
     with private_bus() as address:
         check_shadow(address)
+    with private_bus() as address:
         check_meter_language(address)
         check_slow_reads(address)
 
