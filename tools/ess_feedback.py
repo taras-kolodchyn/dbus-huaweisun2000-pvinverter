@@ -18,6 +18,9 @@ class VEBus:
     output: tuple
     targets: tuple
     discharge_limit: float
+    charge_limit: float = 0
+    mppt: float = 0
+    priority: str = "mppt"
 
 
 @dataclass(frozen=True)
@@ -83,6 +86,11 @@ def placement_room(sample, room, rating):
         or (sample.position == 2 and ve.active_input != 1)
         or type(ve.discharge_limit) not in (int, float)
         or not 0 <= ve.discharge_limit <= rating
+        or ve.priority not in ("ac", "mppt")
+        or any(
+            type(w) not in (int, float) or not 0 <= w <= rating
+            for w in (ve.charge_limit, ve.mppt)
+        )
     ):
         return None
     for row in (ve.active_in, ve.output, ve.targets):
@@ -108,6 +116,9 @@ def placement_room(sample, room, rating):
             pv + extra,
             ve.targets,
             ve.discharge_limit,
+            charge=ve.charge_limit,
+            mppt=ve.mppt,
+            priority=ve.priority,
         )
 
     observed = preview(0)
@@ -179,6 +190,15 @@ class ResponseGuard:
         context = (
             (sample.position, sample.mode, sample.setpoint, limit) if valid else None
         )
+        if valid and isinstance(sample.ve, VEBus):
+            # A different DC budget invalidates evidence from before the change.
+            context = (
+                *context,
+                sample.ve.charge_limit,
+                sample.ve.discharge_limit,
+                sample.ve.mppt,
+                sample.ve.priority,
+            )
         if self.placement and valid:
             context = (
                 *context,

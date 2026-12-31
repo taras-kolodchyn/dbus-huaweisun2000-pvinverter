@@ -732,6 +732,40 @@ In a separate 78 s AC-In 2 Total pair at 5%/s, discharge fell from 14.10 to 10.7
 
 The prediction assumes unchanged loads and VE.Bus targets during the step. It cannot prevent startup export or anticipate a sudden load drop. With `--zero` and a 5%/s ramp, all four placement and regulation combinations exported 28.33 Wh before PV reached zero. The controller requested zero and the planner made no rises. These grid-connected simulations do not validate island operation or hardware protection.
 
+##### Dynamic loads, BMS limits and Huawei response
+
+Use the same isolated controller lab with `--quattro` and either `placement` or `adaptive`. The [profiles](tools/ess_site.py) change inputs at integer seconds. The PV service reports actual modeled AC power. A cloud immediately caps output, while a return of sunlight still respects the current PV limit and ramp.
+
+```bash
+run_pv_controller --scenario house --quattro --position 1 --mode 2 \
+  --rise-hold placement --gradient 5 --response-delay 2 --seconds 158 --trace > house.json
+run_pv_controller --scenario bms --quattro --position 2 --mode 1 \
+  --rise-hold placement --gradient 0.5 --response-delay 2 --start-soc 85 \
+  --priority mppt --seconds 78 --trace > bms.json
+python3 -IS tools/ess_response.py --report house.json
+python3 -IS tools/ess_response.py --calibrate
+```
+
+- **House** starts at 2 / 3 / 4 kW. A balanced 6 kW pump starts at 16 s and stops at 46 s. L1 adds 3 kW at 32 s. Available PV falls to 2 kW, rises to 14 kW, then drops to 1 kW and recovers. At 90 s the load falls from 12 to 3 kW. Charging and 4 kW of MPPT become available before charge permission drops to zero.
+- **BMS** starts at 14 kW of PV and a 200 A charge limit. At 5 s charging stops. Later events exercise 160 A and 40 A limits, 4 kW of MPPT, loss of BMS communication from 45 through 53 s, reconnection and a temporary discharge prohibition. During BMS loss the model assumes pass-through, zero MPPT and no battery exchange. It rejects rises and discards phase commands until fresh feedback returns. This is a lab assumption, not verified firmware behavior.
+
+Dynamic runs default to 85% SOC. Use `--start-soc` from 20 to 100. The one-second model limits energy by SOC headroom, BMS currents at 51 V and the existing 320 A discharge ceiling. With `--priority mppt`, DC solar gets first use of the DC demand and charging budget. With `--priority ac`, rectified AC gets first use. Remaining DC solar is curtailed. A change in DC limits or MPPT availability resets the rise history. Check `events` for actual starting PV, peak export, energy and seconds above 1 W of net export per interval. Compare runs with matching request timing and initial conditions.
+
+The [response analyzer](tools/ess_response.py) reads the trace independently of the injected delay and gradient. It separates acknowledgement, register confirmation, first AC movement and two consecutive samples within 10 W of the target. It uses interior increments for the ramp, excluding the first and last intervals. Settling time includes the step size and delay. Three or more consistent fits per direction earn `repeated`. Mixed fits withhold the aggregate rate. Superseded requests can have a provisional estimate excluded from the aggregate. A confirmed limit without measurable motion for 12 s is flagged as `no-response`. Missing samples, a moving baseline or changed sunlight invalidate the measurement.
+
+`--calibrate` tests synthetic 9 kW steps in memory at 0.5, 1, 2 and 5%/s and a frozen AC response. These estimates are diagnostic only. The lab knows available sunlight and command timing. A read-only Shadow Mode capture alone cannot supply those inputs or verify an inverter's response.
+
+In one set of 158 s house runs, the first ESS request arrived at 4 s. At 90 s the load fell from 12 to 3 kW. With a 5%/s ramp, a 2 s delay, 85% initial SOC and MPPT priority, the following 15 s included substantial export. The PV output at the event differed across runs because of earlier limit decisions.
+
+| PV location | Regulation | Huawei at 90 s (kW) | Peak net export (kW) | Net export over 15 s (Wh) |
+| --- | --- | ---: | ---: | ---: |
+| AC-Out | Total | 9.663 | 6.663 | 19.44 |
+| AC-Out | Per Phase | 7.326 | 4.326 | 12.17 |
+| AC-In 2 | Total | 6.508 | 3.508 | 9.86 |
+| AC-In 2 | Per Phase | 5.066 | 2.066 | 5.72 |
+
+In the BMS runs at 14 kW PV and 9 kW load, battery charging fell from about 4.99 kW to zero at 5 s. Net export peaked at 5 kW. At 5%/s, export exceeded 1 W for 9–10 of the next 11 seconds. The 0.5%/s runs exported throughout the window. The first ESS request arrived a second earlier in the slower runs. These results describe grid-connected synthetic transients. They cannot establish safe island operation.
+
 #### Smart Dongle emulator
 
 Add `--modbus` to send the simulated service's commands through the [local Smart Dongle emulator](tools/simulate_smart_dongle.py). It pairs a TCP client and server on an ephemeral port on `127.0.0.1` and closes the listener before exchanging frames. It takes no host, port or GX settings. The only writable destination is the paired in-memory model. Each virtual second the test client reads power and limit with FC03 and sends any proposed watt command with FC16.

@@ -12,8 +12,9 @@ import time
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "tools"))
 
 from ess_feedback import ADAPTIVE_MODES, Feedback, HOLDS, VEBus  # noqa: E402
+from ess_response import identify  # noqa: E402
+from ess_site import Point, PROFILES, events, point  # noqa: E402
 from quattro_balance import (  # noqa: E402
-    CAPACITY_WS,
     DC_V,
     DISCHARGE_A,
     PHASES,
@@ -80,9 +81,22 @@ def measurements(flow):
 
 
 class Site:
-    def __init__(self, mode, position, loads, quattro=False):
+    def __init__(
+        self,
+        mode,
+        position,
+        loads,
+        quattro=False,
+        *,
+        scenario=None,
+        soc=100,
+        priority="mppt",
+    ):
+        self.scenario = scenario
+        self.initial = point(scenario, 0) if scenario else Point(loads)
+        self.input = self.initial
         self.active_input = 1
-        self.bank = QuattroBank() if quattro else None
+        self.bank = QuattroBank(soc, priority) if quattro else None
         self.phase_senders = set()
         self.frames = []
         self.responses = []
@@ -119,6 +133,7 @@ class Site:
 
     def register(self, address, client, server):
         self.address, self.client = address, client
+        soc = self.bank.soc if self.bank else 100
         server.add_message_filter(self.observe)
         settings = dict(
             AcPowerSetPoint=SETPOINT,
@@ -147,7 +162,7 @@ class Site:
                 "/VebusService": "com.victronenergy.vebus.lab",
                 "/Ac/ActiveIn/Source": 1,
                 "/ActiveBatteryService": "com.victronenergy.battery.lab",
-                "/Dc/Battery/Soc": 100,
+                "/Dc/Battery/Soc": soc,
                 "/Dc/Battery/Power": 0,
                 "/Dc/Pv/Power": 0,
                 "/Dc/Pv/Current": 0,
@@ -158,11 +173,11 @@ class Site:
         self.battery = self.service(
             "battery.lab",
             {
-                "/Soc": 100,
+                "/Soc": soc,
                 "/Dc/0/Voltage": DC_V,
                 "/Dc/0/Current": 0.0,
                 "/Dc/0/Power": 0.0,
-                "/Info/MaxChargeCurrent": 0.0,
+                "/Info/MaxChargeCurrent": float(self.input.ccl),
                 "/Info/MaxDischargeCurrent": DISCHARGE_A,
                 "/Info/MaxChargeVoltage": 52.0,
             },
@@ -185,11 +200,13 @@ class Site:
             "/Dc/0/Voltage": DC_V,
             "/Dc/0/Current": 0.0,
             "/Dc/0/Power": 0.0,
-            "/Dc/0/MaxChargeCurrent": 0,
-            "/Soc": 100,
+            "/Dc/0/MaxChargeCurrent": self.input.ccl,
+            "/Soc": soc,
             "/Mode": 3,
         }
-        grid, ac = measurements(balance(self.mode, self.position, self.loads, PV))
+        grid, ac = measurements(
+            balance(self.mode, self.position, self.loads, self.initial.available)
+        )
         ve.update(ac)
         for i in range(1, 4):
             for key in ("AcPowerSetpoint", "MaxFeedInPower", "OverruledShoreLimit"):
@@ -200,8 +217,17 @@ class Site:
         self.grid = self.service("grid.lab", grid)
 
     def sample(self, second, power, available):
-        args = self.mode, self.position, self.loads, power
-        flow = self.bank.step(second, *args) if self.bank else balance(*args)
+        if self.scenario:
+            self.input = point(self.scenario, second)
+        x = self.input
+        args = self.mode, self.position, x.loads, power
+        flow = (
+            self.bank.step(
+                second, *args, ccl=x.ccl, dcl=x.dcl, mppt=x.mppt, connected=x.connected
+            )
+            if self.bank
+            else balance(*args)
+        )
         self.frames.append(flow)
         if not self.bank:
             return None
@@ -224,6 +250,9 @@ class Site:
                     flow.output,
                     self.bank.commands[-1][1],
                     self.bank.discharge_limit,
+                    self.bank.charge_limit,
+                    x.mppt,
+                    self.bank.priority,
                 )
                 if self.bank.active
                 else None
@@ -241,6 +270,20 @@ class Site:
                 "/Dc/0/Current": flow.battery / DC_V,
             }
             ve.update(battery)
+            if self.scenario:
+                # The battery measures net DC. VE.Bus excludes DC solar.
+                ve["/Dc/0/Power"] = flow.battery - flow.mppt
+                ve["/Dc/0/Current"] = ve["/Dc/0/Power"] / DC_V
+                ve["/Dc/0/MaxChargeCurrent"] = (
+                    max(0, self.bank.charge_limit - flow.mppt) / DC_V
+                )
+                battery.update(
+                    {
+                        "/Connected": int(self.input.connected),
+                        "/Info/MaxChargeCurrent": self.bank.charge_limit / DC_V,
+                        "/Info/MaxDischargeCurrent": self.bank.discharge_limit / DC_V,
+                    }
+                )
             updates.extend(
                 [
                     (self.battery, battery),
@@ -249,6 +292,8 @@ class Site:
                         {
                             "/Dc/Battery/Soc": self.bank.soc,
                             "/Dc/Battery/Power": flow.battery,
+                            "/Dc/Pv/Power": flow.mppt,
+                            "/Dc/Pv/Current": flow.mppt / DC_V,
                         },
                     ),
                 ]
@@ -267,6 +312,19 @@ class Site:
             if not planner.adaptive:
                 for key in ("hold_s", "action"):
                     status.pop(key, None)
+        if self.scenario:
+            status.update(
+                loads_w=self.input.loads,
+                result=model.paths[DIAG + "Result"],
+                available_w=self.input.available,
+                mppt_available_w=self.input.mppt,
+                mppt_w=flow.mppt,
+                charge_limit_w=self.bank.charge_limit,
+                discharge_limit_w=self.bank.discharge_limit,
+                soc=self.bank.soc,
+                bms_connected=self.input.connected,
+                phase_control=self.bank.active,
+            )
         self.responses.append(
             dict(
                 **status,
@@ -326,13 +384,27 @@ class Site:
         frame = self.frames[-1]
         grid, ve = measurements(frame)
         ve["/Soc"] = self.bank.soc
+        battery = {"/Dc/0/Power": frame.battery, "/Soc": self.bank.soc}
+        if self.scenario:
+            battery.update(
+                {
+                    "/Connected": int(self.input.connected),
+                    "/Info/MaxChargeCurrent": self.bank.charge_limit / DC_V,
+                    "/Info/MaxDischargeCurrent": self.bank.discharge_limit / DC_V,
+                }
+            )
+            ve["/Dc/0/Power"] = frame.battery - frame.mppt
         for service, expected in (
             ("grid.lab", grid),
             ("vebus.lab", ve),
-            ("battery.lab", {"/Dc/0/Power": frame.battery, "/Soc": self.bank.soc}),
+            ("battery.lab", battery),
             (
                 "system",
-                {"/Dc/Battery/Power": frame.battery, "/Dc/Battery/Soc": self.bank.soc},
+                {
+                    "/Dc/Battery/Power": frame.battery,
+                    "/Dc/Battery/Soc": self.bank.soc,
+                    "/Dc/Pv/Power": frame.mppt,
+                },
             ),
         ):
             data = self.read_service("com.victronenergy." + service)
@@ -405,15 +477,37 @@ def check(
     quattro=False,
     trace=False,
     rise_hold=30,
+    scenario=None,
+    start_soc=None,
+    priority="mppt",
+    response_delay=0,
 ):
     from ve_utils import unwrap_dbus_value
 
     if rise_hold in ADAPTIVE_MODES and (not quattro or monitor):
         raise ValueError("Adaptive mode needs active --quattro feedback")
-    site = Site(mode, position, (0, 0, 0) if zero else LOADS, quattro)
-    target = expected(mode, position, site.loads)
+    if scenario and (not quattro or monitor or zero or rise_hold not in ADAPTIVE_MODES):
+        raise ValueError(
+            "Dynamic scenarios require --quattro and adaptive or placement"
+        )
+    if not scenario and (start_soc is not None or priority != "mppt"):
+        raise ValueError("Use --scenario for dynamic battery settings")
+    soc = start_soc if start_soc is not None else (85 if scenario else 100)
+    site = Site(
+        mode,
+        position,
+        (0, 0, 0) if zero else LOADS,
+        quattro,
+        scenario=scenario,
+        soc=soc,
+        priority=priority,
+    )
+    target = None if scenario else expected(mode, position, site.loads)
+    initial = site.initial.available
     with power_limit_lab(
         site=site,
+        available=initial,
+        response_delay=response_delay,
         position=position,
         expose_limit=not monitor,
         retained_limit=True,
@@ -426,7 +520,7 @@ def check(
             return unwrap_dbus_value(item(path).GetValue(timeout=2))
 
         assert read("/Position") == position
-        assert read("/Ac/Power") == PV
+        assert read("/Ac/Power") == initial
         assert (LIMIT.lstrip("/") in read("/")) == (not monitor)
         samples = []
         with controller(site.address) as proc:
@@ -434,7 +528,9 @@ def check(
             for tick in range(1, seconds + 1):
                 time.sleep(max(0, start + tick - time.monotonic()))
                 assert proc.poll() is None, "controller exited"
-                step()
+                step(available=point(scenario, tick).available if scenario else None)
+                if scenario and any(t == tick for t, _, _ in PROFILES[scenario]):
+                    site.verify_feedback()
                 if not monitor:
                     samples.append(
                         (read(LIMIT), read("/Ac/Power"), read(DIAG + "RequestWatts"))
@@ -477,12 +573,12 @@ def check(
         frame = site.frames[-1]
         assert len(site.frames) == seconds + 1
         report["flows"] = summarize(site.frames[1:])
-        if trace:
-            report["trace"] = [
+        if trace or scenario:
+            rows = [
                 dict(
                     t=t,
                     **(site.responses[t] if site.bank else {}),
-                    pv_w=PV if monitor or not t else samples[t - 1][1],
+                    pv_w=initial if monitor or not t else samples[t - 1][1],
                     grid_w=[round(w, 2) for w in f.grid],
                     converter_w=[round(w, 2) for w in f.converter],
                     battery_w=round(f.battery, 2),
@@ -490,6 +586,28 @@ def check(
                 )
                 for t, f in enumerate(site.frames)
             ]
+            if trace:
+                report["trace"] = rows
+            if scenario:
+                report.update(
+                    scenario=scenario,
+                    start_soc=soc,
+                    priority=priority,
+                    events=events(scenario, rows),
+                    identification=identify(rows, RATING),
+                    response_delay=response_delay,
+                    mppt_unused_wh=round(
+                        sum(r["mppt_available_w"] - r["mppt_w"] for r in rows[1:])
+                        / 3600,
+                        4,
+                    ),
+                )
+                assert all(r["pv_w"] <= r["available_w"] for r in rows)
+                for row in rows:
+                    assert 20 - 1e-8 <= row["soc"] <= 100 + 1e-8
+                    if not row["bms_connected"]:
+                        assert not row["phase_control"] and row["battery_w"] == 0
+                        assert row.get("action") != "raise" and row["mppt_w"] == 0
         if site.bank:
             report["response"] = dict(
                 overlapping_requests=sum(r["overlap"] for r in site.requests),
@@ -523,14 +641,21 @@ def check(
             assert site.phase_senders and bank.active_ticks and len(bank.commands) >= 2
             assert (
                 abs(
-                    (100 - bank.soc) * CAPACITY_WS / 100 / 3600
+                    (bank.initial_ws - bank.energy_ws) / 3600
+                    + report["flows"]["battery_charge_wh"]
                     - report["flows"]["battery_discharge_wh"]
                 )
-                < 0.0001
+                < 0.00011
             )
             if mode == 1:
                 assert all(len(set(f.converter)) == 1 for f in site.frames)
-            elif not monitor and not zero and position == 1 and seconds >= 48:
+            elif (
+                not scenario
+                and not monitor
+                and not zero
+                and position == 1
+                and seconds >= 48
+            ):
                 assert report["flows"]["dc_transfer_wh"] > 0
             report["quattro"] = dict(
                 counts=list(bank.counts.values()),
@@ -560,7 +685,8 @@ def check(
             r["accepted"] for r in site.requests
         ), report
         assert status["PvPowerLimiterActive"] == 1, report
-        assert site.requests[0]["watts"] == target, report
+        if not scenario:
+            assert site.requests[0]["watts"] == target, report
         # Flush a call that landed just before the controller stopped.
         for _ in range(2):
             step()
@@ -568,9 +694,10 @@ def check(
                 (read(LIMIT), read("/Ac/Power"), read(DIAG + "RequestWatts"))
             )
         first = site.requests[0]["tick"]
-        assert samples[first] == (RATING, PV, target), (samples, report)
-        assert samples[first + 1][0] == target, (samples, report)
-        assert samples[first + 1][1] > target
+        if not scenario:
+            assert samples[first] == (RATING, PV, target), (samples, report)
+            assert samples[first + 1][0] == target, (samples, report)
+            assert samples[first + 1][1] > target
         for request in site.requests:
             index = request["tick"]
             assert (
@@ -583,7 +710,10 @@ def check(
                 assert observed == int(request["watts"]), (observed, report)
             request["readback_w"] = observed
             request["power_w"] = samples[index][1]
-            request["delta_from_initial_shadow_w"] = round(request["watts"] - target, 3)
+            if target is not None:
+                request["delta_from_initial_shadow_w"] = round(
+                    request["watts"] - target, 3
+                )
         # Only the virtual model advances after the real controller exits.
         for _ in range(62):
             step()
@@ -621,6 +751,10 @@ if __name__ == "__main__":
         "--rise-hold", choices=(*map(str, HOLDS), *ADAPTIVE_MODES), default="30"
     )
     parser.add_argument("--zero", action="store_true")
+    parser.add_argument("--scenario", choices=tuple(PROFILES))
+    parser.add_argument("--start-soc", type=float)
+    parser.add_argument("--priority", choices=("mppt", "ac"), default="mppt")
+    parser.add_argument("--response-delay", type=int, default=0)
     args = parser.parse_args()
     if args.rise_hold not in ADAPTIVE_MODES:
         args.rise_hold = int(args.rise_hold)

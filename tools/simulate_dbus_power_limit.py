@@ -45,6 +45,7 @@ class PowerLimitModel:
         release_margin=None,
         min_interval=3,
         rise_hold=30,
+        response_delay=0,
     ):
         if type(readback_delay) is not int or not 1 <= readback_delay <= 60:
             raise ValueError("Expected a readback delay of 1 to 60 seconds")
@@ -67,6 +68,9 @@ class PowerLimitModel:
             readback_delay=readback_delay,
         )
         self.inverter = SimulatedInverter(RATING, **self.options)
+        if type(response_delay) is not int or not 0 <= response_delay <= 10:
+            raise ValueError("Expected an AC delay from 0 to 10 seconds")
+        self.inverter.response_delay = response_delay
         self._dongle = None
         self.second = -1
         self.pv = None
@@ -88,6 +92,8 @@ class PowerLimitModel:
     @contextmanager
     def loopback(self):
         """Attach only the paired test server, never a configured Modbus host."""
+        if self.inverter.response_delay:
+            raise ValueError("AC delay requires the in-memory model")
         if self.second != -1 or self._dongle is not None:
             raise RuntimeError("Choose a transport before the first sample")
         with private_dongle(**self.options) as dongle:
@@ -112,7 +118,17 @@ class PowerLimitModel:
         lost_ack=False,
         reboot=False,
         sample_site=None,
+        available=None,
     ):
+        if available is not None:
+            if (
+                self._dongle
+                or type(available) not in (int, float)
+                or not 0 <= available <= RATING
+            ):
+                raise ValueError("Expected in-memory PV availability in watts")
+            self.inverter.available = available
+            self.inverter.power = min(available, self.inverter.power)
         if self._dongle is None and self.paths[DIAG + "Transport"] == "loopback":
             raise RuntimeError("Loopback session ended")
         self.second += 1

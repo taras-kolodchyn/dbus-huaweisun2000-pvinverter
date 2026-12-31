@@ -181,13 +181,24 @@ def dispatch(config, mode, point, pv, charge, discharge):
     return (0.0, 0.0, 0.0), battery, losses, unmet, excess, mppt
 
 
-def converters(requested, eta, charge, discharge, dc_pv, phase_charge=PHASE_CHARGE_W):
+def converters(
+    requested,
+    eta,
+    charge,
+    discharge,
+    dc_pv,
+    phase_charge=PHASE_CHARGE_W,
+    *,
+    priority="mppt",
+):
     """Share a DC bus. Positive AC means inverting, positive battery means charging."""
     into = [min(max(-w, 0) * eta, phase_charge) for w in requested]
     out = [min(max(w, 0), INVERTER_W) / eta for w in requested]
     rectified, drawn = sum(into), sum(out)
-    mppt = min(dc_pv, drawn + charge)
-    # Use DC PV first. Scale only the constrained direction, preserving
+    mppt = min(dc_pv, max(0, drawn + charge - (rectified if priority == "ac" else 0)))
+    if priority not in ("mppt", "ac"):
+        raise ValueError("Unknown charging priority")
+    # Scale only the constrained direction, preserving
     # transfers that fit through the shared DC bus even at full SOC.
     c = min(1, (drawn + charge - mppt) / rectified) if rectified else 0
     d = min(1, (rectified + mppt + discharge) / drawn) if drawn else 0
