@@ -3,6 +3,7 @@
 import csv
 from concurrent.futures import ThreadPoolExecutor
 import io
+import json
 from pathlib import Path
 import sys
 import threading
@@ -229,7 +230,8 @@ def gx_services(address):
 def check_shadow(address):
     """Run the real driver service against a read-only in-memory meter."""
     from dbus_huaweisun2000_pvinverter.main import DbusSun2000Service, _build_dbus_paths
-    from capture_shadow import samples
+    from capture_shadow import samples, extended_samples
+    from replay_victron_shadow import inputs
     from replay_shadow import replay
 
     server = dbus.bus.BusConnection(address)
@@ -301,6 +303,18 @@ def check_shadow(address):
         assert gx_limit.SetValue(7000) != 0
         assert gx_limit.GetValue() == 11950
         paths = item("/").GetValue()
+        source = dbus.Interface(
+            client.get_object(
+                name, "/", introspect=False, follow_name_owner_changes=True
+            ),
+            BUS_ITEM,
+        )
+        record = next(extended_samples(source.GetValue, 1))
+        stamp, live, pair, gx_time, gx, pos = inputs(json.loads(json.dumps(record)))
+        assert (
+            pair["Generation"] == 12000 and pos == 2 and gx["ChargeCurrentLimit"] == 320
+        )
+        assert "Serial" not in record["pv"]
         assert "Ac/PowerLimit" not in paths and LIMIT not in paths
         assert item("/Ac/Power").GetValue() == 12000
         assert item("/Diagnostics/Shadow/Total/Limit").GetValue() == 12000

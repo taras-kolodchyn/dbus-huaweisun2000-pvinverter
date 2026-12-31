@@ -100,6 +100,7 @@ def test_runtime_modbus_defaults_are_shared():
     assert settings.get("modbus_unit") == config.DEFAULT_MODBUS_UNIT
     assert settings.get("smart_meter") == config.DEFAULT_SMART_METER == 0
     assert settings.get("shadow_mode") == 0
+    assert settings.get("power_probe") == config.DEFAULT_POWER_PROBE == 0
 
     assert connector_params["host"].default == config.DEFAULT_MODBUS_HOST
     assert connector_params["port"].default == config.DEFAULT_MODBUS_PORT
@@ -253,3 +254,5 @@ def test_connection_settings_still_request_restart(monkeypatch):
         settings.set("smart_meter", 1)
     with pytest.raises(SystemExit):
         settings.set("shadow_mode", 1)
+    with pytest.raises(SystemExit):
+        settings.set("power_probe", 1)

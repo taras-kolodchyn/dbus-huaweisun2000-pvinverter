@@ -11,7 +11,7 @@ Usage:
                [--custom-name NAME] [--phase-type {auto,single-phase,three-phase}]
                [--update-ms MS] [--power-correction FACTOR]
                [--smart-meter {0,1,indicators}] [--shadow-mode {0,1}]
-               [--vrm-instance INSTANCE]
+               [--power-probe {0,1}] [--vrm-instance INSTANCE]
 
 Smart Meter modes:
   0             Off (default)
@@ -19,6 +19,7 @@ Smart Meter modes:
   indicators    Diagnostics and read-only GX/VRM indicators (2)
 
 Shadow mode uses existing three-phase Smart Meter readings. Off by default.
+Power probe adds seven optional FC03 register reads per scan. Off by default.
 
 Examples:
   sh configure.sh --host 192.168.211.50 --port 502 --unit 3
@@ -55,6 +56,7 @@ show_settings() {
     esac
     printf 'Smart Meter monitoring: %s\n' "$meter_mode"
     printf 'Shadow mode: %s\n' "$(dbus_get /Settings/HuaweiSUN2000/ShadowMode)"
+    printf 'Power probe: %s\n' "$(dbus_get /Settings/HuaweiSUN2000/PowerProbe)"
     printf 'VRM instance: %s\n' \
         "$(dbus_get /Settings/Devices/HuaweiSUN2000/ClassAndVrmInstance)"
 }
@@ -134,6 +136,17 @@ while [ $# -gt 0 ]; do
                 2|indicators) dbus_set /Settings/HuaweiSUN2000/SmartMeter 2 ;;
                 *)
                     echo "ERROR: --smart-meter must be 0, 1 or indicators (2)" >&2
+                    exit 1
+                    ;;
+            esac
+            show_after_update=1
+            shift 2
+            ;;
+        --power-probe)
+            case "${2-}" in
+                0|1) dbus_set /Settings/HuaweiSUN2000/PowerProbe "$2" ;;
+                *)
+                    echo "ERROR: --power-probe must be 0 or 1" >&2
                     exit 1
                     ;;
             esac

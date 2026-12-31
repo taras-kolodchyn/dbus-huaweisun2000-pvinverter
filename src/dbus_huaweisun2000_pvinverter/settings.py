@@ -168,6 +168,13 @@ class HuaweiSUN2000Settings(object):
                 config.SMART_METER_INDICATORS,
                 0,
             ],
+            "power_probe": [
+                "/Settings/HuaweiSUN2000/PowerProbe",
+                config.DEFAULT_POWER_PROBE,
+                0,
+                1,
+                0,
+            ],
             "shadow_mode": [
                 "/Settings/HuaweiSUN2000/ShadowMode",
                 config.DEFAULT_SHADOW_MODE,

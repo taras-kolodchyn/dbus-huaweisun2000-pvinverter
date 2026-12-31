@@ -1,0 +1,294 @@
+"""Replay extended GX JSON lines offline. No D-Bus or Modbus client."""
+
+import argparse
+from collections import Counter
+from contextlib import ExitStack
+import json
+import math
+from pathlib import Path
+import sys
+
+HERE = Path(__file__).resolve().parent
+sys.path[:0] = [str(HERE), str(HERE.parent / "src")]
+
+from dbus_huaweisun2000_pvinverter import power_shadow as pv_model  # noqa: E402
+from dbus_huaweisun2000_pvinverter.victron_reader import FIELDS  # noqa: E402
+from dbus_huaweisun2000_pvinverter.victron_shadow import VictronShadow  # noqa: E402
+from simulate_venus_ess import DEVICE_TIMERS, Supervisor  # noqa: E402
+
+
+def number(x):
+    return type(x) in (float, int) and math.isfinite(x)
+
+
+def inputs(record):
+    """Validate the original pair separately from newer live inverter samples."""
+    now = record["timestamp"]
+    if record.get("error") == "bus-unavailable":
+        return None
+    pv, shadow = record["pv"], record["shadow"]
+    gx = {k: shadow.get("Victron/" + k) for k in FIELDS}
+    if any(v is not None and not number(v) for v in gx.values()):
+        raise ValueError("invalid GX field")
+    gx_time = shadow["Victron/LastUpdateTimestamp"]
+    position = shadow["Victron/Position"]
+    if not number(gx_time) or type(position) is not int or pv["Connected"] != 1:
+        return None
+    if shadow["Victron/State"] in ("inverter-lost", "idle", "error", "meter-disabled"):
+        return None
+    pair = {"State": "meter-unavailable"}
+    live = {"/" + k: v for k, v in pv.items()}
+    stamp = pv["Diagnostics/LastUpdateTimestamp"]
+    if pv_model.pv_problem(live, stamp, now):
+        return None
+    if gx["Source"] == 1:
+        if shadow["State"] != "active":
+            return None
+        stamp = shadow["LastUpdateTimestamp"]
+        if shadow["MaxPower"] != live["/Ac/MaxPower"]:
+            return None
+        live["/Ac/Power"] = shadow["Generation"]
+        live["/Diagnostics/DeviceStatus"] = shadow["DeviceStatus"]
+        if pv_model.pv_problem(live, stamp, now):
+            return None
+        meter = {"Type": 1, "State": "online", "LastUpdateTimestamp": stamp}
+        for prefix in ("", "L1/", "L2/", "L3/"):
+            flow = shadow[prefix + "GridPower"]
+            if not number(flow):
+                return None
+            meter[prefix + "Power"] = -flow
+        pair = pv_model.meter_only(meter)
+        if pair["State"] != "meter-only":
+            return None
+        pair.update(State="active", Generation=live["/Ac/Power"])
+    return stamp, live, pair, gx_time, gx, position
+
+
+class Strategy:
+    """Recompute a GX strategy and count proposals with ideal 1 s readback."""
+
+    def __init__(self, mode, ttl):
+        self.mode = mode
+        self.ttl = ttl
+        self.states = Counter()
+        self.commands = self.renewals = 0
+        self.covered = self.reduction_ws = self.pv_ws = self.mppt_ws = 0
+        self.budget_ws = self.budget_s = self.zero_budget_s = 0
+        self.battery_charge_ws = self.battery_discharge_ws = 0
+        self.reset()
+
+    def reset(self):
+        self.model = VictronShadow()
+        self.last_stamp = self.last_gx = self.previous = None
+        self.controller = None
+        self.context = None
+        self.target = None
+
+    def command(self, now, row, rating, fresh):
+        context = (row["State"], row["Position"], row["ActiveInput"], rating)
+        if context != self.context:
+            self.controller = Supervisor("offline", rating, rating, 3, self.ttl)
+            self.context = context
+            self.origin = now
+            self.second = -1
+            self.readback = rating
+            self.previous = None
+            fresh = True
+        # Count proposals from the instantaneous target. Applying the planner
+        # to the held limit would delay increases twice.
+        end = round(now - self.origin)
+        commands = []
+        for tick in range(self.second + 1, end + 1):
+            request = (
+                row["Target"]
+                if tick == end and (fresh or row["Target"] != self.target)
+                else None
+            )
+            plan = self.controller.tick(tick, request, self.readback, None)
+            if plan.command_watts is not None:
+                self.readback = plan.command_watts
+                commands.append(
+                    dict(
+                        timestamp=self.origin + tick,
+                        watts=self.readback,
+                        reason=plan.state,
+                    )
+                )
+                self.commands += 1
+                self.renewals += int(plan.state == "renew")
+        if end > self.second:
+            self.second = end
+            self.target = row["Target"]
+        return commands
+
+    def step(self, now, sample, shed):
+        if sample is None:
+            self.reset()
+            self.states["unavailable"] += 1
+            return {"State": "unavailable"}
+        stamp, pv, pair, gx_time, gx, position = sample
+        if (self.last_stamp is not None and stamp < self.last_stamp) or (
+            self.last_gx is not None and gx_time < self.last_gx
+        ):
+            self.reset()
+            self.states["out-of-order"] += 1
+            return {"State": "out-of-order"}
+        gx = gx.copy()
+        if gx["Hub4Mode"] in (1, 2):
+            gx["Hub4Mode"] = self.mode
+        if shed:
+            # Counterfactual removal of a known, balanced load, other flows fixed.
+            pair = pair.copy()
+            if pair["State"] == "active":
+                pair["GridPower"] -= shed
+                for i in (1, 2, 3):
+                    pair[f"L{i}/GridPower"] -= shed / 3
+            for i in (1, 2, 3):
+                k = f"L{i}/OutputPower"
+                if gx[k] is not None:
+                    gx[k] -= shed / 3
+        fresh = stamp != self.last_stamp
+        if fresh:
+            self.model.observe(stamp, pv, None, pair)
+        self.last_stamp, self.last_gx = stamp, gx_time
+        row = self.model.evaluate(now, (gx_time, gx), position)
+        self.states[row["State"]] += 1
+        if row["Limit"] is None:
+            self.context = self.previous = None
+            return row
+        row["Commands"] = self.command(now, row, int(pv["/Ac/MaxPower"]), fresh)
+        row["IntervalSeconds"] = 0
+        if self.previous is not None:
+            earlier, prev = self.previous
+            dt = now - earlier
+            row["IntervalSeconds"] = dt
+            self.covered += dt
+            self.reduction_ws += prev["Reduction"] * dt
+            self.pv_ws += prev["Generation"] * dt
+            if prev["ChargeBudget"] is not None:
+                self.budget_ws += prev["ChargeBudget"] * dt
+                self.budget_s += dt
+                self.zero_budget_s += dt * (prev["ChargeBudget"] == 0)
+            if prev["BatteryPower"] is not None:
+                self.battery_charge_ws += max(0, prev["BatteryPower"]) * dt
+                self.battery_discharge_ws += max(0, -prev["BatteryPower"]) * dt
+            if prev["MpptPower"] is not None:
+                self.mppt_ws += prev["MpptPower"] * dt
+        self.previous = (now, row)
+        return row
+
+    def report(self):
+        return dict(
+            states=dict(self.states),
+            covered_s=round(self.covered, 3),
+            commands=self.commands,
+            renewals=self.renewals,
+            pv_wh=round(self.pv_ws / 3600, 4),
+            curtailed_wh=round(self.reduction_ws / 3600, 4),
+            mppt_wh=round(self.mppt_ws / 3600, 4),
+            battery_charge_wh=round(self.battery_charge_ws / 3600, 4),
+            battery_discharge_wh=round(self.battery_discharge_ws / 3600, 4),
+            zero_charge_budget_s=round(self.zero_budget_s, 3),
+            mean_charge_budget_w=(
+                round(self.budget_ws / self.budget_s, 2) if self.budget_s else None
+            ),
+        )
+
+
+def replay(lines, ttl=10, pump_w=0, trace=None):
+    if type(pump_w) is not int or pump_w < 0 or pump_w > 100000:
+        raise ValueError("Expected a balanced load of 0..100000 W")
+    if ttl not in DEVICE_TIMERS:
+        raise ValueError("Invalid device timer")
+    strategies = {("total", 0): Strategy(1, ttl), ("per_phase", 0): Strategy(2, ttl)}
+    if pump_w:
+        strategies.update(
+            {
+                ("total_without_pump", pump_w): Strategy(1, ttl),
+                ("per_phase_without_pump", pump_w): Strategy(2, ttl),
+            }
+        )
+    first = last = None
+    gaps = 0
+    common_s = delta_ws = previous_delta = 0
+    for index, line in enumerate(lines, 1):
+        try:
+            data = json.loads(line)
+            now = data["timestamp"]
+            if type(data["version"]) is not int or data["version"] != 1:
+                raise ValueError("unknown capture version")
+            if not number(now) or now <= 0 or (last is not None and now <= last):
+                raise ValueError("expected increasing capture timestamps")
+            if first is None:
+                first = now
+            if last is not None and now - last > 5:
+                gaps += 1
+                for model in strategies.values():
+                    model.reset()
+            sample = inputs(data)
+            output = {
+                name: model.step(now, sample, shed)
+                for (name, shed), model in strategies.items()
+            }
+            total, phase = output["total"], output["per_phase"]
+            common = min(
+                total.get("IntervalSeconds", 0), phase.get("IntervalSeconds", 0)
+            )
+            common_s += common
+            delta_ws += common * previous_delta
+            previous_delta = (phase.get("Reduction") or 0) - (
+                total.get("Reduction") or 0
+            )
+            if trace is not None:
+                print(
+                    json.dumps(dict(timestamp=now, **output), allow_nan=False),
+                    file=trace,
+                )
+            last = now
+        except (ValueError, KeyError, TypeError, AttributeError, OverflowError) as e:
+            raise ValueError(f"Invalid capture at line {index} ({e})") from e
+    if last is None:
+        raise ValueError("Empty capture")
+    results = {name: model.report() for (name, _), model in strategies.items()}
+    return dict(
+        samples=index,
+        duration_s=round(last - first, 3),
+        gaps=gaps,
+        timer_s=ttl,
+        assumed_pump_w=pump_w,
+        strategies=results,
+        compared_s=round(common_s, 3),
+        extra_per_phase_wh=round(delta_ws / 3600, 4) if common_s else None,
+    )
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("capture", type=Path)
+    parser.add_argument(
+        "--trace", type=Path, help="Write decisions as JSON lines to a new file"
+    )
+    parser.add_argument(
+        "--pump-w",
+        type=int,
+        default=0,
+        help="Also model removal of this constant balanced load",
+    )
+    parser.add_argument("--device-ttl", type=int, choices=DEVICE_TIMERS, default=10)
+    args = parser.parse_args()
+    try:
+        with ExitStack() as stack:
+            source = stack.enter_context(args.capture.open(encoding="utf-8"))
+            trace = (
+                stack.enter_context(args.trace.open("x", encoding="utf-8"))
+                if args.trace
+                else None
+            )
+            result = replay(source, args.device_ttl, args.pump_w, trace)
+        print(json.dumps(result, indent=2, allow_nan=False))
+    except (ValueError, OSError) as error:
+        parser.error(str(error))
+
+
+if __name__ == "__main__":
+    main()

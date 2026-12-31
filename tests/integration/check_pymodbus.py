@@ -10,6 +10,7 @@ import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "src"))
 
+from dbus_huaweisun2000_pvinverter.power_readiness import PowerProbe  # noqa: E402
 from dbus_huaweisun2000_pvinverter.smart_meter import SmartMeterMonitor  # noqa: E402
 from dbus_huaweisun2000_pvinverter.sun2000_modbus.inverter import (  # noqa: E402
     InvalidResponseError,
@@ -23,6 +24,19 @@ from dbus_huaweisun2000_pvinverter.sun2000_modbus.registers import (  # noqa: E4
 REGISTERS = {32069: 2300, 32080: 0, 32081: 5800}
 REGISTERS.update(dict.fromkeys(range(37100, 37139), 0))
 REGISTERS.update({37100: 1, 37113: 65535, 37114: 65036, 37125: 1, 37138: 1})
+REGISTERS.update(
+    {
+        40125: 1000,
+        40126: 0,
+        40127: 30000,
+        42014: 0,
+        42017: 0,
+        42018: 500,
+        42019: 0,
+        42020: 90,
+        42143: 0,
+    }
+)
 
 
 class RegisterServer(socketserver.BaseRequestHandler):
@@ -104,6 +118,15 @@ class RealPymodbusTest(unittest.TestCase):
                 )
                 meter = SmartMeterMonitor(driver.read_range)
                 self.assertEqual(meter.poll()["Power"], -500)
+                probe = PowerProbe(driver.read_range, clock=lambda: now)
+                for now in range(0, 31, 5):
+                    result = probe.poll(30000)
+                self.assertEqual(result["R45086/Status"], "unsupported")
+                self.assertEqual(result["R42017/Value"], 0.5)
+                self.assertEqual(result["R40126/Value"], 30000)
+                self.assertEqual(result["R42143/Value"], 0)
+                self.assertIn("expiry-over-60s", result["Reasons"])
+                self.assertEqual(result["ControlEnabled"], 0)
                 self.assertEqual(
                     driver.read(InverterEquipmentRegister.ActivePower), 5800
                 )

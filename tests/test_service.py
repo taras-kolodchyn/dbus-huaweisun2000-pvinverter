@@ -313,6 +313,7 @@ def test_shadow_only_consumes_existing_reads_and_never_advertises_control():
     )
     paths = svc._dbusservice.paths
     assert paths.get(root + "State") == "waiting"
+    assert not any(k.startswith("/Diagnostics/PowerReadiness/") for k in paths)
     clock = Mock(return_value=0)
     svc._smart_meter._clock = clock
     svc._update()
@@ -1150,3 +1151,51 @@ def test_update_returns_to_active_polling_after_power_recovers():
     assert spy.calls[-1] == (1000, svc._update)
     assert svc._polling_mode == "active"
     assert svc._idle_cycle_count == 0
+
+
+@pytest.mark.parametrize("meter", [0, 1])
+def test_optional_power_probe_runs_after_existing_reads(meter):
+    settings = FakeSettingsForService()
+    settings.set("power_probe", 1)
+    settings.set("smart_meter", meter)
+    root = "/Diagnostics/PowerReadiness/"
+    pv = {
+        "/Ac/Power": 1250,
+        "/Ac/MaxPower": 30000,
+        "/Ac/NumberOfPhases": 3,
+        "/Diagnostics/DeviceStatus": 512,
+    }
+    connector = SequencedConnector([pv, pv])
+    calls = []
+
+    def read(address, quantity, retries, retry_delay):
+        calls.append(address)
+        if address == 37100:
+            return bytes(78)
+        assert (address, quantity, retries, retry_delay) == (40125, 1, 1, 0)
+        return b"\x03\xe8"
+
+    connector.invSun2000 = types.SimpleNamespace(read_range=read)
+    svc = m.DbusSun2000Service(
+        "test.probe",
+        settings,
+        m._build_dbus_paths(),
+        connector,
+        service_factory=FakeService,
+        timeout_add=SpyTimeout().add,
+    )
+    svc._update()
+    svc._update()
+    assert calls == ([37100, 40125] if meter else [40125])
+    paths = svc._dbusservice.paths
+    assert paths[root + "R40125/Value"] == 100 and paths["/Connected"] == 1
+    assert "/Ac/PowerLimit" not in paths
+    assert all(
+        not meta["writeable"]
+        for key, meta in svc._dbusservice.meta.items()
+        if key.startswith(root)
+    )
+    connector.getData = Mock(return_value=None)
+    svc._update()
+    assert paths[root + "State"] == "unavailable"
+    assert paths[root + "R40125/Value"] is None

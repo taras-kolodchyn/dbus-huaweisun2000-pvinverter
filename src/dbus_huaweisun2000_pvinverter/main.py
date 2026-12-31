@@ -26,7 +26,7 @@ from gi.repository import GLib
 from dbus.mainloop.glib import DBusGMainLoop
 
 from .connector_modbus import ModbusDataCollector2000Delux
-from . import meter_indicators, power_shadow, victron_shadow
+from . import meter_indicators, power_readiness, power_shadow, victron_shadow
 from .victron_reader import VictronReader
 from .meter_energy import MeterEnergy, STATE_FILE
 from .metrics import SERVICE_METRICS
@@ -194,6 +194,15 @@ class DbusSun2000Service:
         self._indicators = None
         self._shadow = None
         self._victron = self._gx_reader = None
+        self._probe = None
+        if settings.get("power_probe") == 1:
+            self._probe = power_readiness.PowerProbe(
+                data_connector.invSun2000.read_range
+            )
+            for name, value in power_readiness.empty().items():
+                self._dbusservice.add_path(
+                    power_readiness.ROOT + name, value, writeable=False
+                )
         meter_mode = settings.get("smart_meter")
         if meter_mode in (1, config.SMART_METER_INDICATORS):
             self._smart_meter = SmartMeterMonitor(data_connector.invSun2000.read_range)
@@ -273,7 +282,9 @@ class DbusSun2000Service:
                 LOG.exception("Smart Meter indicators unavailable, keeping diagnostics")
 
         # Keep the panel and the independent freshness check alive during retries.
-        responsive = self._indicators is not None or self._gx_reader is not None
+        responsive = any(
+            x is not None for x in (self._indicators, self._gx_reader, self._probe)
+        )
         self._read_executor = read_executor if responsive else None
         if self._gx_reader is not None:
             self._poll_victron()
@@ -458,7 +469,7 @@ class DbusSun2000Service:
         # Commit PV first. Count meter time towards the polling interval but
         # don't start another cycle until this one has released the socket.
         due = None
-        if self._read_executor is None:
+        if self._read_executor is None and self._probe is None:
             self._schedule_next_update(next_delay_ms)
         else:
             due = time.monotonic() + next_delay_ms / 1000
@@ -469,6 +480,8 @@ class DbusSun2000Service:
                 ),
                 partial(self._finish_meter, meter_data, start, due),
             )
+        elif self._probe is not None:
+            self._poll_probe(meter_data, due)
 
     def _finish_meter(self, meter_data, start, due, result):
         try:
@@ -482,8 +495,33 @@ class DbusSun2000Service:
             if self._shadow is not None:
                 self._update_shadow(meter_data, {"State": "read-error"}, start)
         finally:
-            if due is not None:
+            if self._probe is not None:
+                self._poll_probe(meter_data, due)
+            elif due is not None:
                 self._schedule_next_update(round((due - time.monotonic()) * 1000))
+
+    def _poll_probe(self, pv, due):
+        rating = None
+        if (
+            not self._failure_count
+            and pv
+            and pv.get("/Diagnostics/DeviceStatus") in (512, 513)
+            and getattr(self._data_connector, "power_sample_valid", True)
+        ):
+            rating = pv.get("/Ac/MaxPower")
+        self._read(partial(self._probe.poll, rating), partial(self._finish_probe, due))
+
+    def _finish_probe(self, due, result):
+        try:
+            row = result()
+            if row is not None:
+                with self._dbusservice as service:
+                    for key, value in row.items():
+                        service[power_readiness.ROOT + key] = value
+        except Exception:
+            LOG.exception("Could not update power readiness diagnostics")
+        finally:
+            self._schedule_next_update(round((due - time.monotonic()) * 1000))
 
     def _update_shadow(self, pv, snapshot, start):
         problem = "error"

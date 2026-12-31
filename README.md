@@ -34,6 +34,7 @@ The driver reads inverter data over Modbus TCP, publishes it on D-Bus as a `pvin
 - Live inverter status from Huawei register `32089`
 - Optional [Huawei Smart Meter indicators](#huawei-smart-meter-monitoring) on the GX and VRM Switches panes
 - Optional [Shadow Mode](#shadow-mode) to compare two meter-based limits and simulate grid, island and generator operation with GX data
+- Optional [power control diagnostics](#power-control-diagnostics) to check register availability using FC03 reads
 - Containerized smoke and integration tests
 
 ---
@@ -285,6 +286,46 @@ timestamp,pv_w,max_w,device_status,grid_w,l1_w,l2_w,l3_w
 In the first example, **Total** allows 12 kW and **PerPhase** allows 9 kW. The 3 kW reduction would take 20 s or 2 s at the two modeled rates. In the second row only meter readings are available. Leave all three inverter fields blank for `meter-only` replay. The model reports required reductions of 700 W and 2,400 W, clears the holds and leaves inverter limits and times empty.
 
 ---
+
+### Extended capture and offline replay
+
+With Shadow Mode running, use `tools/capture_shadow.py --extended` on the GX to stream one JSON object per second. A single D-Bus read supplies PV inputs, the last meter pair, GX inputs and the driver's estimates. The capture excludes serial numbers and connection details. It records D-Bus outages explicitly. No Modbus requests are added. The original CSV format remains the default.
+
+Capture about a day with the following command. Stream stdout to storage with enough free space outside the repository. At one record per second the output can reach hundreds of MB. The driver never starts recording automatically.
+
+```bash
+python3 /data/dbus-huaweisun2000-pvinverter/tools/capture_shadow.py --extended --samples 86400
+```
+
+Replay the saved file on a development machine. Use a new path for the optional trace.
+
+```bash
+python3 -I -S tools/replay_victron_shadow.py /path/to/day.jsonl
+python3 -I -S tools/replay_victron_shadow.py /path/to/day.jsonl --device-ttl 30 --pump-w 3000 --trace /path/to/decisions.jsonl
+```
+
+Replay validates meter pairs and recomputes both strategies using the GX source, battery, MPPTs and phase readings. It starts with fresh holds. Capture time, GX poll time and sample time are distinct. Missing data and gaps over five seconds break the integration interval. Check `covered_s` for each mode and `compared_s` for shared coverage. Nighttime, recovery and unavailable samples can reduce coverage.
+
+- `curtailed_wh` integrates measured generation above each modeled limit, holding the previous value between valid observations. `extra_per_phase_wh` compares the same valid intervals only. These estimates assume unchanged site flows and immediate compliance with the limit. They cannot reconstruct solar power that the inverter already curtailed.
+- `commands` includes `renewals`. The offline ESS planner assumes one-second confirmation, a fresh session after gaps and a configurable hypothetical device timer. The optional trace lists proposals and reasons. Counts exclude recovery traffic outside valid intervals.
+- Check battery charge and discharge energy, DC solar energy and time with zero charging budget. `--pump-w` also models removal of a constant balanced load already included in the readings. Use a segment where that load is known to be running. The meter cannot identify heat pump consumption by itself.
+
+## Power control diagnostics
+
+The optional probe is **off by default** and independent of Shadow Mode. `configure.sh --power-probe 1` changes only the GX driver setting `/Settings/HuaweiSUN2000/PowerProbe` and restarts the driver. Use `--power-probe 0` to disable it. This option adds FC03 reads on the existing inverter connection. A slow reply may delay the next PV poll.
+
+The driver reads at most one register range per cycle after PV and any meter read, at least five seconds apart. It waits five minutes after a completed scan before starting again. A failed PV poll, unusable rating or device status outside 512 and 513 clears the snapshot. Use `/Diagnostics/PowerReadiness/` on the PV service. Each `R<address>/Status` distinguishes unknown, readable, unsupported, invalid and read errors. `Value` is blank when unavailable.
+
+| Register | Diagnostic value |
+| --- | --- |
+| 40125, 40126 | Percentage limit and watt limit. A lower setting is flagged as an existing limit. |
+| 42014 | Remote scheduling flag. Zero flags disabled scheduling. |
+| 42017 | Active power gradient in %/s |
+| 42019 | Command duration in seconds. Zero and values above 60 receive separate warnings. |
+| 45086 | Fast scheduling flag, with availability reported separately |
+| 42143 | Raw value only. Its overfrequency mapping is unverified for this model. |
+
+The [Huawei register definitions](https://www.holzheizer-forum.de/attachment/36648-huawei-modbus-register-aktuell-pdf/#page=27) and [model-specific definitions](https://community.jeedom.com/uploads/short-url/cEJpNRU5j3k0LvPW43eRU7nKzfr.pdf#page=37) vary by firmware and inverter family. Check `State`, `Reasons` and `LastUpdateTimestamp`. A scan with no detected blocker still reports `unverified`. Reading a register cannot prove write acceptance, response speed, automatic fallback or island protection. `ControlEnabled` stays zero and the driver never publishes `/Ac/PowerLimit`.
 
 ## Updating
 
@@ -545,6 +586,19 @@ The following register behavior is specific to the emulator. A single operation 
 `--fault` affects the first request second unless overridden. `lost-ack` discards a successful reply. `refuse` rejects the command without changing the cap. Both require a command on that tick. `disconnect` removes feedback for one tick. `reboot` replaces the simulated planner while retaining the recovery record and inverter state. Neither restarts a real service.
 
 Compare `set_value_result` (D-Bus return code), `result` (simulated transport outcome), `limit_watts` (usable readback) and `power_watts` (output). `command_count` includes renewals and attempts without an acknowledgement. The diagnostics group also exposes `Transport`, `Result`, `CommandCount`, `DeadlineSecond`, `ConfirmedSecond` and `FallbackState`.
+
+### Power loss and site faults
+
+```bash
+python3 -I -S tools/simulate_power_faults.py --device-ttl 90 --sweep
+python3 -I -S tools/simulate_power_faults.py --retained-limit --cutoff 20 --gradient 5
+```
+
+One synthetic 9 kW request at second zero limits a 30 kW inverter. `--cutoff` is the last online second. Complete Cerbo power loss stops both the planner and watchdog. An Ethernet outage leaves the controller running and reconnects at second 75. A simulated inverter reboot loses five seconds of feedback and clears the limit unless retention is selected. The report separates the hidden model's return time from the first observed confirmation. No network clients or hardware are used.
+
+`--sweep` checks all 60 cutoff points for five timer settings and two expiry assumptions. With ideal automatic expiry, timers of 10, 30 and 60 seconds met the 60-second deadline in 60/60 cases each. Timers of 90 and 120 seconds met it in 3/60 each. With a retained limit, only the three cutoffs after the explicit release at second 57 succeeded for each timer. These are deterministic cases, not failure probabilities or measured Huawei behavior.
+
+Separate AC-Out scenarios cover BMS loss, a zero charge allowance, a balanced 6 kW heat pump stopping at 14 kW PV and transfer to a generator. The pump case assumes a full battery and 8 kW remaining demand. The AC-only response model assumes a two-second delay and the selected ramp. Reverse power and unabsorbed energy describe exposure in the model. No physical protection or frequency response is assumed.
 
 ### AC-coupled load rejection on AC-Out-1
 

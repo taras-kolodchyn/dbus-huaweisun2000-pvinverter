@@ -175,7 +175,10 @@ def test_replay_identifies_malformed_or_out_of_order_samples(record):
         list(replay(io.StringIO(HEADER + "\n" + record)))
 
 
-def test_configure_shadow_changes_only_local_setting(tmp_path):
+@pytest.mark.parametrize(
+    ("flag", "key"), [("--shadow-mode", "ShadowMode"), ("--power-probe", "PowerProbe")]
+)
+def test_configure_shadow_changes_only_local_setting(tmp_path, flag, key):
     script = tmp_path / "dbus"
     script.write_text(
         '#!/bin/sh\nif [ "$4" = SetValue ]; then echo "$*" >> "$LOG"; fi\necho 1\n'
@@ -185,13 +188,13 @@ def test_configure_shadow_changes_only_local_setting(tmp_path):
     env = dict(os.environ, PATH=str(tmp_path), LOG=str(log))
     for mode, expected in (("1", 0), ("0", 0), ("2", 1)):
         proc = subprocess.run(
-            ["/bin/sh", str(ROOT / "configure.sh"), "--shadow-mode", mode],
+            ["/bin/sh", str(ROOT / "configure.sh"), flag, mode],
             env=env,
             capture_output=True,
             text=True,
         )
         assert proc.returncode == expected, proc.stderr
     assert log.read_text().splitlines() == [
-        "-y com.victronenergy.settings /Settings/HuaweiSUN2000/ShadowMode SetValue 1",
-        "-y com.victronenergy.settings /Settings/HuaweiSUN2000/ShadowMode SetValue 0",
+        f"-y com.victronenergy.settings /Settings/HuaweiSUN2000/{key} SetValue 1",
+        f"-y com.victronenergy.settings /Settings/HuaweiSUN2000/{key} SetValue 0",
     ]
