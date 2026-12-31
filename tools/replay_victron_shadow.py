@@ -3,8 +3,10 @@
 import argparse
 from collections import Counter
 from contextlib import ExitStack
+from dataclasses import asdict
+import gzip
 import json
-import math
+import zlib
 from pathlib import Path
 import sys
 
@@ -15,16 +17,16 @@ from dbus_huaweisun2000_pvinverter import power_shadow as pv_model  # noqa: E402
 from dbus_huaweisun2000_pvinverter.victron_reader import FIELDS  # noqa: E402
 from dbus_huaweisun2000_pvinverter.victron_shadow import VictronShadow  # noqa: E402
 from simulate_venus_ess import DEVICE_TIMERS, Supervisor  # noqa: E402
-
-
-def number(x):
-    return type(x) in (float, int) and math.isfinite(x)
+from shadow_quality import Quality, number  # noqa: E402
+from shadow_dynamics import Dynamics, GridRun  # noqa: E402
 
 
 def inputs(record):
     """Validate the original pair separately from newer live inverter samples."""
     now = record["timestamp"]
-    if record.get("error") == "bus-unavailable":
+    if "error" in record:
+        if record["error"] != "bus-unavailable" or "pv" in record or "shadow" in record:
+            raise ValueError("invalid outage record")
         return None
     pv, shadow = record["pv"], record["shadow"]
     gx = {k: shadow.get("Victron/" + k) for k in FIELDS}
@@ -134,7 +136,7 @@ class Strategy:
             self.states["out-of-order"] += 1
             return {"State": "out-of-order"}
         gx = gx.copy()
-        if gx["Hub4Mode"] in (1, 2):
+        if self.mode is not None and gx["Hub4Mode"] in (1, 2):
             gx["Hub4Mode"] = self.mode
         if shed:
             # Counterfactual removal of a known, balanced load, other flows fixed.
@@ -153,6 +155,8 @@ class Strategy:
         self.last_stamp, self.last_gx = stamp, gx_time
         row = self.model.evaluate(now, (gx_time, gx), position)
         self.states[row["State"]] += 1
+        if self.mode is None:
+            return row
         if row["Limit"] is None:
             self.context = self.previous = None
             return row
@@ -195,7 +199,7 @@ class Strategy:
         )
 
 
-def replay(lines, ttl=10, pump_w=0, trace=None):
+def replay(lines, ttl=10, pump_w=0, trace=None, *, dynamics=None):
     if type(pump_w) is not int or pump_w < 0 or pump_w > 100000:
         raise ValueError("Expected a balanced load of 0..100000 W")
     if ttl not in DEVICE_TIMERS:
@@ -208,6 +212,18 @@ def replay(lines, ttl=10, pump_w=0, trace=None):
                 ("per_phase_without_pump", pump_w): Strategy(2, ttl),
             }
         )
+    quality = Quality()
+    native = Strategy(None, ttl)
+    runs = {}
+    if dynamics is not None:
+        runs = {
+            key: [
+                GridRun(dynamics, gradient, guarded, ttl)
+                for gradient in dynamics.gradients
+                for guarded in (False, True)
+            ]
+            for key in strategies
+        }
     first = last = None
     gaps = 0
     common_s = delta_ws = previous_delta = 0
@@ -221,8 +237,10 @@ def replay(lines, ttl=10, pump_w=0, trace=None):
                 raise ValueError("expected increasing capture timestamps")
             if first is None:
                 first = now
-            if last is not None and now - last > 5:
+            gap = last is not None and now - last > 5
+            if gap:
                 gaps += 1
+                native.reset()
                 for model in strategies.values():
                     model.reset()
             sample = inputs(data)
@@ -230,6 +248,10 @@ def replay(lines, ttl=10, pump_w=0, trace=None):
                 name: model.step(now, sample, shed)
                 for (name, shed), model in strategies.items()
             }
+            quality.add(data, native.step(now, sample, 0), gap)
+            for (name, shed), cases in runs.items():
+                for case in cases:
+                    case.step(now, sample, output[name], shed)
             total, phase = output["total"], output["per_phase"]
             common = min(
                 total.get("IntervalSeconds", 0), phase.get("IntervalSeconds", 0)
@@ -250,7 +272,8 @@ def replay(lines, ttl=10, pump_w=0, trace=None):
     if last is None:
         raise ValueError("Empty capture")
     results = {name: model.report() for (name, _), model in strategies.items()}
-    return dict(
+    report = dict(
+        quality=quality.report(),
         samples=index,
         duration_s=round(last - first, 3),
         gaps=gaps,
@@ -259,6 +282,49 @@ def replay(lines, ttl=10, pump_w=0, trace=None):
         strategies=results,
         compared_s=round(common_s, 3),
         extra_per_phase_wh=round(delta_ws / 3600, 4) if common_s else None,
+    )
+    if runs:
+        report["dynamics"] = dict(
+            settings=asdict(dynamics),
+            grid={
+                name: [case.report() for case in cases]
+                for (name, _), cases in runs.items()
+            },
+        )
+    return report
+
+
+def add_dynamics_options(parser):
+    parser.add_argument(
+        "--gradients",
+        type=float,
+        nargs="+",
+        default=Dynamics.gradients,
+        help="Rated percent per second (default 0.5 1 2 5)",
+    )
+    parser.add_argument(
+        "--response-delay",
+        type=float,
+        default=Dynamics.response_delay,
+        help="Assumed delay before AC power starts responding, seconds",
+    )
+    parser.add_argument(
+        "--readback-delay",
+        type=int,
+        default=Dynamics.readback_delay,
+        help="Register visibility delay, seconds",
+    )
+    parser.add_argument(
+        "--deadband-w",
+        type=int,
+        default=Dynamics.deadband_w,
+        help="Withhold small rises below this many watts",
+    )
+
+
+def dynamics_options(args):
+    return Dynamics(
+        tuple(args.gradients), args.response_delay, args.readback_delay, args.deadband_w
     )
 
 
@@ -275,18 +341,34 @@ def main():
         help="Also model removal of this constant balanced load",
     )
     parser.add_argument("--device-ttl", type=int, choices=DEVICE_TIMERS, default=10)
+    parser.add_argument(
+        "--dynamics",
+        action="store_true",
+        help="Compare grid response with and without the rise guard",
+    )
+    add_dynamics_options(parser)
     args = parser.parse_args()
     try:
+        settings = dynamics_options(args)
+        if not args.dynamics and settings != Dynamics():
+            parser.error("Use --dynamics with response settings")
         with ExitStack() as stack:
-            source = stack.enter_context(args.capture.open(encoding="utf-8"))
+            opener = gzip.open if args.capture.suffix == ".gz" else open
+            source = stack.enter_context(opener(args.capture, "rt", encoding="utf-8"))
             trace = (
                 stack.enter_context(args.trace.open("x", encoding="utf-8"))
                 if args.trace
                 else None
             )
-            result = replay(source, args.device_ttl, args.pump_w, trace)
+            result = replay(
+                source,
+                args.device_ttl,
+                args.pump_w,
+                trace,
+                dynamics=settings if args.dynamics else None,
+            )
         print(json.dumps(result, indent=2, allow_nan=False))
-    except (ValueError, OSError) as error:
+    except (ValueError, OSError, EOFError, zlib.error) as error:
         parser.error(str(error))
 
 

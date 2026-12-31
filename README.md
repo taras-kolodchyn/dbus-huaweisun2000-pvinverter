@@ -310,6 +310,39 @@ Replay validates meter pairs and recomputes both strategies using the GX source,
 - `commands` includes `renewals`. The offline ESS planner assumes one-second confirmation, a fresh session after gaps and a configurable hypothetical device timer. The optional trace lists proposals and reasons. Counts exclude recovery traffic outside valid intervals.
 - Check battery charge and discharge energy, DC solar energy and time with zero charging budget. `--pump-w` also models removal of a constant balanced load already included in the readings. Use a segment where that load is known to be running. The meter cannot identify heat pump consumption by itself.
 
+### Capture quality and delayed response
+
+Replay reads plain JSONL and multi-member gzip files such as the GX recorder's `samples.jsonl.gz`. Use a completed local copy. A corrupt or truncated gzip member fails the run. An intact prefix can still be incomplete, so check the sample count and duration against the recording window.
+
+```bash
+python3 -I -S tools/replay_victron_shadow.py /path/to/samples.jsonl.gz --dynamics
+python3 -I -S tools/replay_victron_shadow.py /path/to/samples.jsonl.gz \
+  --dynamics --gradients 0.5 1 2 5 --response-delay 2 --readback-delay 1 --deadband-w 100
+python3 -I -S tools/simulate_shadow_stability.py
+python3 -I -S tools/simulate_shadow_stability.py --scenario imbalance --device-ttl 30
+```
+
+**Read the `quality` section first.** It counts captured states and reasons separately from gaps over five seconds. It reports the observed age and update interval (95th percentile and maximum) of PV, paired meter and GX samples. These times include polling and capture delays. They cannot isolate Modbus latency.
+
+- `live_estimate_s` counts intervals between consecutive fresh GX estimates with numeric target, limit and reduction in the same operating context. `longest_without_estimate_s` includes the time between the last good observation and recovery. Nighttime can contribute to this interval.
+- `comparable_s` also requires an independent replay using the recorded ESS mode. It starts with empty history, so initial recovery can reduce coverage. `matching_rows` counts exact matches across all three values. Inspect `first_mismatch_timestamp`, `mismatches` and `max_error_w` if the results diverge. A match only verifies the computation on captured inputs.
+
+**Compare the two policies under `dynamics.grid`.** The optional model runs the existing ESS planner for Total and Per Phase with a simulated register, delayed AC response and a balanced PV inverter. It uses the instantaneous targets. The original ideal estimates and `--trace` stay separate. Each continuous grid segment starts at the rated ceiling. Gaps, invalid samples and source changes break the segment. Island and generator intervals are excluded from grid energy totals.
+
+| Parameter | Simulation default |
+| --- | --- |
+| Rated ramp per second | 0.5%, 1%, 2% and 5% |
+| AC response delay | 2 s, with changes queued in dispatch order |
+| Register readback | 1 s, with a 3 s confirmation window |
+| Device timer | 10 s, configurable with `--device-ttl` |
+| Small increase threshold | 100 W, configurable with `--deadband-w` |
+
+These values are hypotheses. The baseline includes the planner's existing 30 s rise hold and command grouping. The guarded policy passes reductions through, holds increases while modeled power exceeds the last dispatched limit and requires 60 s of persistent headroom for small increases before the ordinary rise hold. Both policies retain renewals. Check `unconfirmed_s` and `expiries` before interpreting results.
+
+The one-second model holds the last paired readings between observations. It treats measured PV as the available power and keeps other site flows fixed. Each watt curtailed adds one third of a watt to each phase's signed grid power. The replay cannot recover unavailable solar potential or predict a change in Quattro dispatch. `net_export_wh` uses the signed three-phase sum. `phase_export_wh` sums exports before offsetting imports on other phases. `additional_import_wh` measures extra net import relative to the input flows. Compare only matching coverage.
+
+**Stability scenarios.** The CSV simulator uses five minutes each of heat pump cycling, clouds, phase imbalance and two MPPTs sharing a battery charge budget with AC. The 9 kW pump step is synthetic. The default matrix contains 64 cases. `commands` includes both setpoint changes and renewals. `reversals` counts changes of direction in dispatched limits. `output_reversals` also includes weather-driven output changes of at least 1 W. A lower count can come at the cost of higher imports. These simulations run locally and cannot enable control on a GX.
+
 ## Power control diagnostics
 
 The optional probe is **off by default** and independent of Shadow Mode. `configure.sh --power-probe 1` changes only the GX driver setting `/Settings/HuaweiSUN2000/PowerProbe` and restarts the driver. Use `--power-probe 0` to disable it. This option adds FC03 reads on the existing inverter connection. A slow reply may delay the next PV poll.

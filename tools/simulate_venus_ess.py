@@ -376,13 +376,17 @@ class SimulatedInverter:
             self.visible = self.limit
         return self.visible
 
-    def advance(self, second, command):
+    def dispatch(self, second, command):
+        """Update register state separately from the simulated AC response."""
         if command is not None:
             if self.limit != command:
                 self.limit = command
                 self.visible_at = second + self.readback_delay
                 self.ramp_start = second + self.response_delay
             self.expires = second + self.device_ttl
+
+    def advance(self, second, command):
+        self.dispatch(second, command)
         target = min(self.available, self.limit)
         step = self.ramp * max(0, min(1, second + 1 - self.ramp_start))
         self.power += max(-step, min(step, target - self.power))
