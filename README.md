@@ -807,6 +807,39 @@ One synthetic 9 kW request at second zero limits a 30 kW inverter. `--cutoff` is
 
 Separate AC-Out scenarios cover BMS loss, a zero charge allowance, a balanced 6 kW heat pump stopping at 14 kW PV and transfer to a generator. The pump case assumes a full battery and 8 kW remaining demand. The AC-only response model assumes a two-second delay and the selected ramp. Reverse power and unabsorbed energy describe exposure in the model. No physical protection or frequency response is assumed.
 
+### Combined AC coupling emergencies
+
+[simulate_ac_emergency.py](tools/simulate_ac_emergency.py) runs entirely in memory. It combines the driver's diagnostic `VictronShadow` proposals, the offline ESS supervisor and watchdog, the simulated inverter and the three-Quattro power balance. It uses no real ESS controller, network, D-Bus, Modbus client or hardware configuration.
+
+```bash
+python3 -IS tools/simulate_ac_emergency.py --sweep
+python3 -IS tools/simulate_ac_emergency.py --source grid --fault meter-stale --fault-at 4 --restore-s 20
+python3 -IS tools/simulate_ac_emergency.py --fault cerbo --fault-at 16 --gradient 5 --device-ttl 10
+python3 -IS tools/simulate_ac_emergency.py --fault cerbo --fault-at 16 --gradient 5 --device-ttl 10 --retained-limit
+python3 -IS tools/simulate_ac_emergency.py --fault dongle --fault-at 16 --restore-s 25 --gradient 5 --trace
+python3 -IS tools/simulate_ac_emergency.py --source generator --generator-s 5 --gradient 5
+python3 -IS tools/simulate_ac_emergency.py --fault cerbo-bms --derating initial --trip-delay-s 0.1
+```
+
+At 0 s the load changes to 1 / 1 / 1 kW and the grid opens by default. The 30 kW inverter starts with 14 kW available and a 14 kW limit last renewed at −1 s. Set `--initial-limit-w` below `--pv-w` to start curtailed. The defaults include 100% SOC, zero charge permission, 320 A discharge allowance, 51 V DC and zero MPPT. Adjust `--loads-w`, `--soc-pct`, `--ccl-a`, `--dcl-a`, `--mppt-w` and `--priority` for other cases.
+
+- `--source grid` keeps the grid connected. `island` removes it. `generator` starts with an island and connects a generator at 5 s by default. Position 1 keeps Huawei on AC-Out. Position 2 separates upstream PV when the grid opens. Grid and generator intervals assume pass-through. In an island each phase targets zero external flow with the existing converter limits and 95% conversion efficiency. Positive residuals are unmet demand and negative residuals are unabsorbed generation. Both can occur together.
+- `--fault` selects `none`, `cerbo`, `dongle`, `meter`, `meter-stale` (grid only), `bms` or `cerbo-bms`. `--restore-s` ends the fault at an absolute second. Cerbo loss stops the watchdog too. Dongle loss hides readback. A frozen meter pair ages without renewing ESS demand. AC-Out island estimates use local output measurements. Missing BMS data disables modeled conversion, battery exchange and MPPT. Actual equipment behavior during an outage remains unknown.
+- The model polls every second. Ordinary proposals can tighten a limit, with no grid feedback supplied to authorize increases. Timer expiry, watchdog release and journal recovery are independent paths back to 30 kW. The default assumes a 90 s device timer. `--retained-limit` disables automatic expiry. Neither assumption establishes Huawei register behavior.
+- Frequency response is off by default. `--derating initial` or `rated` uses the illustrative sweep described below. Only `--trip-delay-s` adds a latched trip. Transfer to a generator cancels an unfinished sweep and removes its cap. A completed trip stays latched. The prescribed frequency is independent of the power imbalance.
+
+`--sweep` covers 19 combinations at the default duration. `--trace` includes intervals of at most 100 ms. Power values are midpoint estimates, SOC is the value at interval end and commands occur at the left boundary. Readback is only available on poll ticks. The hidden device limit can change without any observed confirmation. Generator reverse power sums individual reverse flows even during net import.
+
+| 120 s AC-Out island example | Unabsorbed time | Unabsorbed energy |
+| --- | ---: | ---: |
+| Control available, 0.5%/s | 76.33 s | 121.20 Wh |
+| Control available, 5%/s | 10.33 s | 20.37 Wh |
+| Cerbo lost at 16 s, 5%/s, 10 s expiry | 109.33 s | 311.67 Wh |
+| Same outage, retained limit | 10.33 s | 20.37 Wh |
+| Cerbo and BMS lost at 0 s, no frequency response | 120 s | 366.67 Wh |
+
+In the 10 s expiry example the last renewal at 11 s expires at 21 s. The surplus returns and reaches 11 kW. A different test with a 90 s timer and Cerbo restored at 25 s exposes a recovery release at 26 s before a fresh cut at 29 s. These are modeled failure paths. The simulation cannot establish protection settings, island stability or safe generator operation.
+
 ### AC-coupled load rejection on AC-Out-1
 
 The [offline power-balance model](tools/simulate_ac_coupling.py) starts with a balanced load matching PV generation. At second zero the load drops to the selected values. The default case has no grid, generator, remote control or assumed frequency protection. It uses a 30 kW three-phase PV inverter producing 14 kW, one Quattro 48/10000/140 per phase, a full nominal 48 V 1,600 Ah battery, zero charge permission and zero MPPT power.
