@@ -1,0 +1,408 @@
+"""Run Victron's stock hub4control against a simulated three-phase solar site."""
+
+import argparse
+from contextlib import contextmanager
+import hashlib
+import json
+from pathlib import Path
+import subprocess
+import sys
+import time
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "tools"))
+
+from simulate_dbus_power_limit import (  # noqa: E402
+    BUS_ITEM,
+    DIAG,
+    LIMIT,
+    RATING,
+    power_limit_lab,
+)
+from simulate_victron_shadow import gx_sample  # noqa: E402
+from dbus_huaweisun2000_pvinverter.victron_shadow import VictronShadow  # noqa: E402
+
+BUILD = "v3.90-beta22"
+CONTROLLER = "2e246f1865b92ce86a38446621a5a88d982ccd32282bf44a5bf9f1c1545d1fb2"
+HUB = "com.victronenergy.hub4"
+LOADS = (2000, 3000, 4000)
+PV = 12000
+SETPOINT = 50
+
+
+def expected(mode, position, loads):
+    """Independently ask the driver's real Shadow Mode for its first target."""
+    model = VictronShadow()
+    pv = {"/Ac/Power": PV, "/Ac/MaxPower": RATING}
+    flows = [w - PV / 3 for w in loads]
+    pair = dict(State="active", Generation=PV, GridPower=sum(flows))
+    gx = gx_sample(
+        Hub4Mode=mode,
+        Soc=100,
+        BatteryPower=0,
+        ChargeCurrentLimit=0,
+        GridSetpoint=SETPOINT,
+    )
+    for i, flow in enumerate(flows, 1):
+        pair[f"L{i}/GridPower"] = flow
+        gx[f"L{i}/InputPower"] = flow
+        gx[f"L{i}/OutputPower"] = flow if position == 1 else loads[i - 1]
+    gx["Mppt1/Current"] = gx["Mppt2/Current"] = 0
+    for t in (100, 105):
+        model.observe(t, pv, None, pair)
+        row = model.evaluate(t, (t, gx), position)
+    return row["Target"]
+
+
+def measurements(loads, position, power):
+    """Keep demand fixed as simulated generation ramps on AC-Out or AC-In 2."""
+    grid = {"/Ac/Power": sum(loads) - power, "/Ac/NumberOfPhases": 3}
+    ve = {
+        "/Ac/ActiveIn/P": sum(loads) - power,
+        "/Ac/Out/P": sum(loads) - (power if position == 1 else 0),
+    }
+    for i, w in enumerate(loads, 1):
+        flow = w - power / 3
+        grid.update(
+            {
+                f"/Ac/L{i}/Power": flow,
+                f"/Ac/L{i}/Voltage": 230.0,
+                f"/Ac/L{i}/Current": flow / 230,
+            }
+        )
+        ve.update(
+            {
+                f"/Ac/ActiveIn/L{i}/P": flow,
+                f"/Ac/ActiveIn/L{i}/I": flow / 230,
+                f"/Ac/Out/L{i}/P": flow if position == 1 else w,
+            }
+        )
+    return grid, ve
+
+
+class Site:
+    def __init__(self, mode, position, loads):
+        self.mode, self.position, self.loads = mode, position, loads
+        self.services = []
+        self.buses = []
+        self.requests = []
+        self.calls = []
+
+    def service(self, name, data):
+        import dbus
+        from vedbus import VeDbusService
+
+        bus = dbus.bus.BusConnection(self.address)
+        self.buses.append(bus)
+        s = VeDbusService("com.victronenergy." + name, bus=bus, register=False)
+        self.services.append(s)
+        data.update(
+            {
+                "/DeviceInstance": 0,
+                "/Connected": 1,
+                "/ProductName": "simulation",
+                "/ProductId": 123,
+            }
+        )
+        for path, value in data.items():
+            s.add_path(path, value, writeable=True)
+        s.register()
+        return s
+
+    def close(self):
+        for bus in self.buses:
+            bus.close()
+
+    def register(self, address, client, server):
+        self.address, self.client = address, client
+        server.add_message_filter(self.observe)
+        settings = dict(
+            AcPowerSetPoint=SETPOINT,
+            MaxChargePercentage=100,
+            MaxDischargePercentage=100,
+            MaxChargePower=-1,
+            MaxDischargePower=-1,
+            PreventFeedback=1,
+            RunWithoutGridMeter=0,
+            GridMeterRequired=1,
+            OvervoltageFeedIn=0,
+            Hub4Mode=self.mode,
+            AlwaysPeakShave=0,
+            BatteryUse=1,
+            PvPowerSetpointOffset=0,
+            AcInputLimit=-1,
+            AcExportLimit=0,
+        )
+        settings.update({"BatteryLife/State": 2, "BatteryLife/MinimumSocLimit": 20})
+        self.service(
+            "settings", {"/Settings/CGwacs/" + k: v for k, v in settings.items()}
+        )
+        self.service(
+            "system",
+            {
+                "/VebusService": "com.victronenergy.vebus.lab",
+                "/Ac/ActiveIn/Source": 1,
+                "/ActiveBatteryService": "com.victronenergy.battery.lab",
+                "/Dc/Battery/Soc": 100,
+                "/Dc/Battery/Power": 0,
+                "/Dc/Pv/Power": 0,
+                "/Dc/Pv/Current": 0,
+                "/Control/Dvcc": 1,
+                "/Control/ActiveSocLimit": 20,
+            },
+        )
+        self.service(
+            "battery.lab",
+            {
+                "/Soc": 100,
+                "/Dc/0/Voltage": 51.0,
+                "/Info/MaxChargeCurrent": 0.0,
+                "/Info/MaxDischargeCurrent": 320.0,
+                "/Info/MaxChargeVoltage": 52.0,
+            },
+        )
+        ve = {
+            "/Hub4/AssistantId": 5,
+            "/Hub4/DisableFeedIn": 1,
+            "/Hub4/Sustain": 0,
+            "/Hub4/DoNotFeedInOvervoltage": 1,
+            "/Hub4/TargetPowerIsMaxFeedIn": 0,
+            "/Hub4/FixSolarOffsetTo100mV": 0,
+            "/Hub4/DoNotLimitDifferenceBetweenPowerSetPointAndActual": 0,
+            "/Hub4/DoNotLimitPowerSetPointIncrease": 0,
+            "/FirmwareVersion": 0x509,
+            "/State": 9,
+            "/Ac/ActiveIn/ActiveInput": 1,
+            "/Ac/NumberOfPhases": 3,
+            "/Interfaces/Mk2/Status/Baudrate": 115200,
+            "/Ac/Out/NominalInverterPower": 24000,
+            "/Dc/0/Voltage": 51.0,
+            "/Dc/0/MaxChargeCurrent": 0,
+            "/Soc": 100,
+            "/Mode": 3,
+        }
+        grid, ac = measurements(self.loads, self.position, PV)
+        ve.update(ac)
+        for i in range(1, 4):
+            for key in ("AcPowerSetpoint", "MaxFeedInPower", "OverruledShoreLimit"):
+                ve[f"/Hub4/L{i}/{key}"] = 0
+        self.ve = self.service("vebus.lab", ve)
+        self.grid = self.service("grid.lab", grid)
+
+    def update(self, power):
+        grid, ve = measurements(self.loads, self.position, power)
+        for service, items in ((self.grid, grid), (self.ve, ve)):
+            with service:
+                for path, value in items.items():
+                    service[path] = value
+
+    def observe(self, connection, message):
+        # Count incoming calls even when the simulated service omits the path.
+        from dbus.lowlevel import HANDLER_RESULT_NOT_YET_HANDLED
+
+        if message.get_path() == LIMIT and message.get_member() == "SetValue":
+            self.calls.append((message.get_sender(), float(message.get_args_list()[0])))
+        return HANDLER_RESULT_NOT_YET_HANDLED
+
+    def request(self, second, value, accepted):
+        self.requests.append(
+            dict(
+                tick=second,
+                watts=float(value),
+                accepted=accepted,
+                value_type=type(value).__name__,
+            )
+        )
+
+    def status(self):
+        import dbus
+        from ve_utils import unwrap_dbus_value
+
+        proxy = self.client.get_object(HUB, "/", introspect=False)
+        data = dbus.Interface(proxy, BUS_ITEM).GetValue(timeout=2)
+        return {
+            k: unwrap_dbus_value(data[k])
+            for k in (
+                "PvPowerLimiterActive",
+                "Ess/EnergyMeterInUse",
+                "Alarms/NoGridMeter",
+            )
+        }
+
+
+@contextmanager
+def controller(address):
+    # Launch only the pinned Victron package inside the isolated test container.
+    root = Path("/venus")
+    binary = root / "opt/victronenergy/hub4control/hub4control"
+    if not address.startswith("unix:") or not Path("/.dockerenv").exists():
+        raise RuntimeError("Run in the private Venus container")
+    # Docker Desktop also lists dormant kernel tunnel devices.
+    if any(
+        int(flags.read_text(), 16) & 1
+        for flags in Path("/sys/class/net").glob("*/flags")
+        if flags.parent.name != "lo"
+    ):
+        raise RuntimeError("Use --network none")
+    if (root / "opt/victronenergy/version").read_text().splitlines()[0] != BUILD:
+        raise RuntimeError("Unexpected Venus build")
+    if hashlib.sha256(binary.read_bytes()).hexdigest() != CONTROLLER:
+        raise RuntimeError("Unexpected hub4control executable")
+    cmd = [
+        root / "lib/ld-linux-aarch64.so.1",
+        "--library-path",
+        "/venus/lib:/venus/usr/lib",
+        binary,
+        "-b",
+        address,
+    ]
+    env = dict(
+        LANG="C.UTF-8",
+        DBUS_SYSTEM_BUS_ADDRESS=address,
+        DBUS_SESSION_BUS_ADDRESS=address,
+    )
+    with subprocess.Popen(
+        cmd, env=env, stdin=subprocess.DEVNULL, stdout=sys.stderr
+    ) as proc:
+        try:
+            yield proc
+        finally:
+            proc.terminate()
+            try:
+                proc.wait(timeout=3)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+
+
+def check(mode, position, monitor=False, zero=False, gradient=0.5, seconds=13):
+    from ve_utils import unwrap_dbus_value
+
+    site = Site(mode, position, (0, 0, 0) if zero else LOADS)
+    target = expected(mode, position, site.loads)
+    with power_limit_lab(
+        site=site,
+        position=position,
+        expose_limit=not monitor,
+        retained_limit=True,
+        gradient=gradient,
+    ) as (item, step):
+        step()
+
+        def read(path):
+            return unwrap_dbus_value(item(path).GetValue(timeout=2))
+
+        assert read("/Position") == position
+        assert read("/Ac/Power") == PV
+        assert (LIMIT.lstrip("/") in read("/")) == (not monitor)
+        samples = []
+        with controller(site.address) as proc:
+            start = time.monotonic()
+            for tick in range(1, seconds + 1):
+                time.sleep(max(0, start + tick - time.monotonic()))
+                assert proc.poll() is None, "controller exited"
+                step()
+                if not monitor:
+                    samples.append(
+                        (read(LIMIT), read("/Ac/Power"), read(DIAG + "RequestWatts"))
+                    )
+            status = site.status()
+            # Victron publishes the service and issues requests on separate
+            # connections. Check the actual process on the private bus.
+            senders = {sender for sender, _ in site.calls}
+            senders.add(site.client.get_name_owner(HUB))
+            for name in senders:
+                pid = site.client.call_blocking(
+                    "org.freedesktop.DBus",
+                    "/org/freedesktop/DBus",
+                    "org.freedesktop.DBus",
+                    "GetConnectionUnixProcessID",
+                    "s",
+                    (name,),
+                    timeout=2,
+                )
+                assert pid == proc.pid, (name, pid, proc.pid)
+        report = dict(
+            build=BUILD,
+            controller="1.4.6",
+            mode=mode,
+            position=position,
+            loads=site.loads,
+            gradient=gradient,
+            seconds=seconds,
+            monitor=monitor,
+            shadow_w=target,
+            status=status,
+            requests=list(site.requests),
+            calls_w=[value for sender, value in site.calls],
+        )
+        final_power = read("/Ac/Power")
+        grid, _ = measurements(site.loads, position, final_power)
+        report.update(
+            final_power_w=final_power,
+            final_net_import_w=grid["/Ac/Power"],
+            final_phase_import_w=[round(grid[f"/Ac/L{i}/Power"], 2) for i in (1, 2, 3)],
+        )
+        assert (
+            status["Ess/EnergyMeterInUse"] == 1 and status["Alarms/NoGridMeter"] == 0
+        ), report
+        if monitor:
+            assert (
+                not site.calls and not site.requests and read("/Ac/Power") == PV
+            ), report
+            assert LIMIT.lstrip("/") not in read("/"), report
+            return report
+        assert report["calls_w"] == [r["watts"] for r in site.requests], report
+        assert len(site.requests) >= 2 and all(
+            r["accepted"] for r in site.requests
+        ), report
+        assert status["PvPowerLimiterActive"] == 1, report
+        assert site.requests[0]["watts"] == target, report
+        # Flush a call that landed just before the controller stopped.
+        for _ in range(2):
+            step()
+            samples.append(
+                (read(LIMIT), read("/Ac/Power"), read(DIAG + "RequestWatts"))
+            )
+        first = site.requests[0]["tick"]
+        assert samples[first] == (RATING, PV, target), (samples, report)
+        assert samples[first + 1][0] == target, (samples, report)
+        assert samples[first + 1][1] > target
+        for request in site.requests:
+            index = request["tick"]
+            assert (
+                request["value_type"] == "Double"
+                and samples[index][2] == request["watts"]
+            )
+            observed = samples[index + 1][0]
+            assert observed <= int(request["watts"]), (observed, report)
+            if request["watts"] < samples[index][0]:
+                assert observed == int(request["watts"]), (observed, report)
+            request["readback_w"] = observed
+            request["power_w"] = samples[index][1]
+            request["delta_from_initial_shadow_w"] = round(request["watts"] - target, 3)
+        # Only the virtual model advances after the real controller exits.
+        for _ in range(62):
+            step()
+        deadline = read(DIAG + "DeadlineSecond")
+        confirmed = read(DIAG + "ConfirmedSecond")
+        assert (
+            read(LIMIT) == RATING and read(DIAG + "FallbackState") == "on-time"
+        ), report
+        assert deadline == site.requests[-1]["tick"] + 1 + 60
+        report.update(
+            readback_w=samples[first + 1][0],
+            power_at_readback_w=samples[first + 1][1],
+            fallback_s=confirmed - (deadline - 60),
+            fallback_w=read(LIMIT),
+        )
+        return report
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--mode", type=int, choices=(1, 2), default=1)
+    parser.add_argument("--position", type=int, choices=(1, 2), default=1)
+    parser.add_argument("--gradient", type=float, choices=(0.5, 5), default=0.5)
+    parser.add_argument("--seconds", type=int, choices=(13, 48, 78), default=13)
+    parser.add_argument("--monitor", action="store_true")
+    parser.add_argument("--zero", action="store_true")
+    print(json.dumps(check(**vars(parser.parse_args())), allow_nan=False))

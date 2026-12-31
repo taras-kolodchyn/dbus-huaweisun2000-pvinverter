@@ -185,7 +185,9 @@ def private_bus():
 
 
 @contextmanager
-def power_limit_lab(*, modbus=False, **options):
+def power_limit_lab(
+    *, modbus=False, position=1, expose_limit=True, site=None, **options
+):
     """Run the driver's PV service and an independent client on a private bus."""
     import dbus
     from gi.repository import GLib
@@ -199,7 +201,10 @@ def power_limit_lab(*, modbus=False, **options):
         # The standard setter skips equal writes and echoes new ones immediately.
         @dbus.service.method(BUS_ITEM, in_signature="v", out_signature="i")
         def SetValue(self, value):
-            return 0 if model.request(unwrap_dbus_value(value)) else 2
+            accepted = model.request(unwrap_dbus_value(value))
+            if site is not None:
+                site.request(model.second, value, accepted)
+            return 0 if accepted else 2
 
     class SimulationService(VeDbusService):
         def add_path(self, path, value, **kwargs):
@@ -221,8 +226,9 @@ def power_limit_lab(*, modbus=False, **options):
 
     def factory(name, *, register):
         service = SimulationService(name, bus=server, register=register)
-        for path, value in model.paths.items():
-            service.add_path(path, value)
+        if expose_limit:
+            for path, value in model.paths.items():
+                service.add_path(path, value)
         return service
 
     def item(path):
@@ -237,11 +243,14 @@ def power_limit_lab(*, modbus=False, **options):
                 model.step(**kwargs)
                 driver._update()
                 with driver._dbusservice as service:
-                    for path, value in model.paths.items():
-                        service[path] = value
+                    if expose_limit:
+                        for path, value in model.paths.items():
+                            service[path] = value
                     if model.pv is None:
                         for path in ("/Ac/Power", *PHASE_POWERS):
                             service[path] = None
+                if site is not None and model.pv is not None:
+                    site.update(model.pv["/Ac/Power"])
                 done.set_result(None)
             except Exception as exc:
                 done.set_exception(exc)
@@ -253,7 +262,7 @@ def power_limit_lab(*, modbus=False, **options):
     settings = dict(
         smart_meter=0,
         shadow_mode=0,
-        position=1,
+        position=position,
         update_time_ms=1000,
         custom_name="SUN2000 simulation",
     )
@@ -271,12 +280,16 @@ def power_limit_lab(*, modbus=False, **options):
                 service_factory=factory,
                 timeout_add=lambda *_: None,
             )
+            if site is not None:
+                site.register(address, client, server)
             worker.start()
             yield item, step
         finally:
             loop.quit()
             if worker.is_alive():
                 worker.join(timeout=2)
+            if site is not None:
+                site.close()
             client.close()
             server.close()
 

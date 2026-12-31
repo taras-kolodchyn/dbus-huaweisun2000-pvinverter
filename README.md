@@ -592,6 +592,43 @@ Each `--request SECOND WATTS` sends one `SetValue` call before that simulated se
 
 The integration check covers D-Bus change signals, zero and repeated requests, invalid input, expiry, link loss, recovery and refusal. It also checks read-only Shadow Mode, capture and replay, GX language changes, the daily meter panel and slow polling. Expected warnings come from simulated polling failures.
 
+#### Test with the Victron Venus OS 3.90 controller
+
+The optional [controller check](tests/integration/check_venus_controller.py) starts Victron's **hub4control 1.4.6** from the [candidate feed](https://updates.victronenergy.com/feeds/venus/candidate/packages/scarthgap/cortexa53/) on a disposable Unix D-Bus. The [pinned package list](tests/integration/venus-3.90-beta22.sha256) pairs the AArch64 build with the Venus OS 3.90 beta22 version marker. This runs the controller binary with simulated settings, system, battery, grid meter, VE.Bus and PV hardware. It does not boot a Cerbo firmware image. The writable limit exists only in the lab. The test never imports GX settings or opens a Modbus connection.
+
+Prepare an external directory on an ARM64 Linux Docker host or Apple Silicon with Docker Desktop and amd64 support. The Python test harness uses the cached amd64 Venus image, while the controller runs with its own AArch64 loader and libraries. Preparation needs Python 3.12+, bsdtar and zstd. Only the explicit `--download` step uses curl. Omit that flag to reuse verified IPKs in the cache. A rotating feed may no longer have the pinned files. Preparation fails on missing files or digest changes. No IPKs or executables belong in the repository.
+
+```bash
+lab=$(mktemp -d)
+python3 -IBS tests/integration/prepare_venus_controller.py "$lab/cache" "$lab/root" --download
+run_pv_controller() {
+  docker run --rm --pull=never --platform linux/amd64 --network none \
+    --user 65534:65534 --cap-drop ALL --security-opt no-new-privileges --read-only \
+    --tmpfs /tmp --tmpfs /run -v "$PWD:/workspace:ro" -w /workspace \
+    -v "$lab/root:/venus:ro" --entrypoint python3 \
+    victronenergy/venus-docker@sha256:41432b730af7e3cb1268713e1f17bf12561d1b662f1b82520b52a9daafdd2882 \
+    -B tests/integration/check_venus_controller.py "$@"
+}
+run_pv_controller --position 2 --monitor
+run_pv_controller --position 2
+run_pv_controller --zero
+run_pv_controller --mode 1 --seconds 48
+run_pv_controller --mode 2 --seconds 48
+run_pv_controller --mode 2 --seconds 48 --gradient 5
+```
+
+Each command prints JSON on stdout and controller logs on stderr. Position 1 means AC-Out and position 2 means AC-In 2. The site starts with a full battery, a 30 kW inverter generating 12 kW, phase loads of 2/3/4 kW, and a 50 W grid import setpoint. The check verifies the process behind each D-Bus call and compares the first request to the driver's Shadow Mode calculation.
+
+| Scenario | Observed behavior on the beta22 fixture |
+| --- | --- |
+| Monitoring only | No limit path and no limit calls, even with `PvPowerLimiterActive=1`. That flag alone cannot confirm inverter control. |
+| Total, AC-Out and AC-In 2 | First request 8,950 W, equal to the sum of loads minus 50 W. |
+| Per Phase, AC-Out | First request 5,950 W, equal to three times the smallest load minus 50 W. |
+| Zero load | Repeated 0 W requests renewed the simulated lease. |
+| Controller stopped | With hardware expiry disabled in the model, the planner confirmed the 30,000 W register after 58 virtual seconds from the last processed request. This measures register recovery, not AC output recovery. |
+
+The controller sent Double values roughly every five seconds. Subsequent requests changed with feedback and could include fractional watts. The planner rounds down, holds increases for 30 s and reports the simulated readback separately from actual modeled output. Poll timing can change subsequent values. In one 48 s Per Phase run at 5%/s, the modeled PV reached 7,750 W. L1 exported 583 W while the three phases together imported 1,250 W. The fixture holds loads fixed without Quattro phase balancing. These results establish D-Bus interoperability for the test adapter only. They cannot validate zero export, Huawei firmware response, island operation or physical fallback.
+
 #### Smart Dongle emulator
 
 Add `--modbus` to send the simulated service's commands through the [local Smart Dongle emulator](tools/simulate_smart_dongle.py). It pairs a TCP client and server on an ephemeral port on `127.0.0.1` and closes the listener before exchanging frames. It takes no host, port or GX settings. The only writable destination is the paired in-memory model. Each virtual second the test client reads power and limit with FC03 and sends any proposed watt command with FC16.
