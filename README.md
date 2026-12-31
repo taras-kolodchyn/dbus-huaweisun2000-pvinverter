@@ -543,6 +543,40 @@ JSON includes the scenario, peaks, integrated energy and event points. CSV conta
 
 **Unabsorbed energy measures the gap between generation and modeled sinks.** It does not predict battery current, voltage excursions, the survival time of the island or the operation of protection. Frequency response and trip timing need independent verification. See [Victron's load-loss example](https://www.victronenergy.com/live/ac_coupling%3Astart) and [ESS design limits](https://www.victronenergy.com/media/pg/Energy_Storage_System/en/system-design.html).
 
+### One day on AC-Out with Total and Per Phase
+
+[simulate_home_day.py](tools/simulate_home_day.py) runs the same synthetic 24 hours twice in one-second steps. It uses the offline ESS planner and inverter model in memory. It makes no network, D-Bus or Modbus calls.
+
+```bash
+python3 -I -S tools/simulate_home_day.py
+python3 -I -S tools/simulate_home_day.py --csv --interval 60 > /tmp/home-day.csv
+python3 -I -S tools/simulate_home_day.py --peak-w 12400 --mppt-peak-w 4000
+python3 -I -S tools/simulate_home_day.py --gradient 5 --device-ttl 90
+python3 -I -S tools/simulate_home_day.py --no-outage
+python3 -I -S tools/simulate_home_day.py --island-pv
+```
+
+The house consumes 58.72 kWh including 17.75 kWh for a three-phase heat pump. Single-phase loads vary throughout the day. A balanced 9 kW load switches off at 12:35:02. Available Huawei power peaks at 14 kW with two cloud events. By default the grid and Huawei drop out from 13:15 to 13:45. The battery supplies the house during this interval. MPPT input defaults to zero.
+
+- **Total** targets 50 W of combined import. The three Quattros share the correction equally. **Per Phase** targets one third of 50 W on each phase and allows energy transfer through the DC bus. Both send one total PV request every five seconds while online with sunlight. The starting point is either the sum of loads or three times the smallest load. The model adds AC-equivalent charging headroom after MPPT and subtracts the grid target. These are approximations based on [Victron's multiphase regulation](https://www.victronenergy.com/media/pg/Energy_Storage_System/en/multiphase-regulation.html) and [Venus OS 3.90 beta notes](https://community.victronenergy.com/t/venus-os-v3-90-beta19-available-for-public-testing/63281).
+- The 76.8 kWh battery starts at 87% with an 80% reserve even during islanding. Assumptions include 15.36 kW net DC limits in both directions and 95% efficiency per conversion. After reaching 100%, charging resumes at `--recharge-soc` (99% by default) or the reserve, whichever is higher. The 30 kW inverter ramps at 0.5% of rating per second with one-second readback, a 30-second hold on increases and a simulated 10-second timer.
+
+| Default day | Total | Per Phase |
+| --- | ---: | ---: |
+| Huawei generated / available, kWh | 42.49 / 79.61 | 42.41 / 79.61 |
+| Grid import / export after summing phases, kWh | 13.17 / 0.31 | 13.81 / 0.47 |
+| Net import for the day, kWh | 12.87 | 13.34 |
+| Exports summed without phase cancellation, kWh | 9.76 | 0.47 |
+| Conversion losses, kWh | 2.01 | 2.40 |
+| Final SOC | 80% | 80% |
+| Simulated commands including renewals | 8,247 | 8,247 |
+
+Grid import and export split the **sum** of signed phase powers every second. Phase export instead adds all outgoing flows, including battery power while other phases import. These are alternative views of the same flows. Neither establishes utility billing. The lower net import in Total reverses with `--no-outage`. Results depend on the load profile and charging assumptions.
+
+Default JSON includes separate PV shortfalls during disconnection and while online (including ramp delays), peak export and the first 120 seconds after the load drop. CSV reports interval means in W, positive grid values for import, final SOC, counts and the last request, command and readback in each interval. Choose 1, 60, 300 or 900 seconds. Directions are split before averaging.
+
+With `--island-pv`, the model stops issuing commands but leaves Huawei producing as its modeled limit expires. Excess and unmet energy are reported separately with zero grid flow. This stress case omits frequency response, voltage, protection and generator operation. It cannot establish whether an island remains stable or how production firmware will behave.
+
 ### Project layout
 
 - `src/dbus_huaweisun2000_pvinverter/` - packaged Python source
