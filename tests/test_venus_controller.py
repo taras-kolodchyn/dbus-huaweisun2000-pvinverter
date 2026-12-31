@@ -21,17 +21,21 @@ def test_shadow_reference_matches_site_balance(position, mode, watts):
 @pytest.mark.parametrize("position", [1, 2])
 @pytest.mark.parametrize("power", [0, 5950, 7750, 8950, 12000])
 def test_synthetic_site_tracks_generation(position, power):
-    grid, ve = lab.measurements(lab.LOADS, position, power)
-    assert grid["/Ac/Power"] == ve["/Ac/ActiveIn/P"] == 9000 - power
-    assert ve["/Ac/Out/P"] == (9000 - power if position == 1 else 9000)
+    grid, ve = lab.measurements(lab.balance(1, position, lab.LOADS, power))
+    assert grid["/Ac/Power"] == pytest.approx(9000 - power)
+    assert ve["/Ac/ActiveIn/P"] == pytest.approx(
+        9000 - power if position == 1 else 9000
+    )
+    assert ve["/Ac/Out/P"] == pytest.approx(9000 - power if position == 1 else 9000)
     for i, load in enumerate(lab.LOADS, 1):
         assert grid[f"/Ac/L{i}/Power"] == pytest.approx(load - power / 3)
         assert ve[f"/Ac/Out/L{i}/P"] == pytest.approx(
             load - (power / 3 if position == 1 else 0)
         )
+        assert ve[f"/Ac/ActiveIn/L{i}/P"] == ve[f"/Ac/Out/L{i}/P"]
     if power == 7750:
         assert grid["/Ac/L1/Power"] == pytest.approx(-583.3333333)
-        assert grid["/Ac/Power"] == 1250
+        assert grid["/Ac/Power"] == pytest.approx(1250)
 
 
 def test_controller_staging_verifies_packages_before_extraction(tmp_path, monkeypatch):

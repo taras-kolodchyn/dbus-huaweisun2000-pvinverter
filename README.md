@@ -629,6 +629,34 @@ Each command prints JSON on stdout and controller logs on stderr. Position 1 mea
 
 The controller sent Double values roughly every five seconds. Subsequent requests changed with feedback and could include fractional watts. The planner rounds down, holds increases for 30 s and reports the simulated readback separately from actual modeled output. Poll timing can change subsequent values. In one 48 s Per Phase run at 5%/s, the modeled PV reached 7,750 W. L1 exported 583 W while the three phases together imported 1,250 W. The fixture holds loads fixed without Quattro phase balancing. These results establish D-Bus interoperability for the test adapter only. They cannot validate zero export, Huawei firmware response, island operation or physical fallback.
 
+##### Close the loop with three simulated Quattros
+
+Run these with the same shell function. Omit `--quattro` for the passive baseline. Add `--trace` to include one-second samples from startup through the last controller tick.
+
+```bash
+run_pv_controller --quattro --mode 1 --seconds 78 --gradient 5 --trace
+run_pv_controller --quattro --mode 2 --seconds 78 --gradient 5 --trace
+run_pv_controller --quattro --mode 2 --seconds 78 --gradient 0.5
+run_pv_controller --quattro --monitor --position 2
+```
+
+The [three-phase model](tools/quattro_balance.py) consumes the controller's three `/Hub4/Lx/AcPowerSetpoint` commands. Following [Victron's multiphase regulation model](https://www.victronenergy.com/media/pg/Energy_Storage_System/en/multiphase-regulation.html), Total splits the requested conversion equally. Per Phase tracks each AC input independently and can transfer energy between phases through the common DC bus. With upstream PV, the grid meter sees PV production separately from VE.Bus input. The lab publishes updated AC inputs, outputs, meter readings, battery power and SOC on the private bus and checks the final values by reading them back.
+
+The model assumes one 8 kW inverter and 140 A charger per phase, 95% efficiency each way, a 51 V DC bus, a 76.8 kWh battery starting full, a fixed 0 A charge limit, 320 A discharge limit and 20% SOC floor. These are simulation inputs. Conversion follows a complete three-phase command on the next one-second update. The lab falls back to pass-through after five seconds without a complete command. Neither timing is a measured Quattro response.
+
+In JSON, `quattro.commands` lists the first tick for each command and its three targets in watts. Positive `grid_w` means import, positive `converter_w` means DC to AC and negative `battery_w` means discharge. The `flows` totals integrate samples 1 through the requested duration, excluding the virtual fallback test. Compare `phase_export_wh` with `net_export_wh` to see simultaneous import and export. Check `battery_discharge_wh` and `loss_wh` alongside any reduction in export. The shared DC bus can transfer power with zero net battery current. This grid-connected model omits reactive power, VE.Bus firmware dynamics, island protection and frequency control.
+
+Example beta22 AC-Out runs with the same 2/3/4 kW load and full battery. Power values are the sample at 78 s. Energy columns cover the entire 78 s, including the initial surplus.
+
+| Regulation | PV ramp | PV (W) | Grid L1 / L2 / L3 (W) | Net export (Wh) | Battery discharge (Wh) |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Total | 0.5%/s | 8,570 | −857 / +143 / +1,143 | 12.92 | 1.26 |
+| Per Phase | 0.5%/s | 5,839 | +200 / +225 / +226 | 12.75 | 30.01 |
+| Total | 5%/s | 8,992 | −997 / +3 / +1,003 | 5.42 | 0.00 |
+| Per Phase | 5%/s | 8,138 | +200 / +225 / +225 | 5.40 | 29.75 |
+
+At 5%/s, Per Phase reduced the sum of individual phase exports from 25.06 Wh in Total to 5.48 Wh. Net export barely changed. Per Phase still exported on L1 during startup and drew energy from the battery while the PV limit recovered. The 50 W site setting and the controller's evolving phase targets are distinct. These samples capture a transient, so timing and final values can vary across runs.
+
 #### Smart Dongle emulator
 
 Add `--modbus` to send the simulated service's commands through the [local Smart Dongle emulator](tools/simulate_smart_dongle.py). It pairs a TCP client and server on an ephemeral port on `127.0.0.1` and closes the listener before exchanging frames. It takes no host, port or GX settings. The only writable destination is the paired in-memory model. Each virtual second the test client reads power and limit with FC03 and sends any proposed watt command with FC16.

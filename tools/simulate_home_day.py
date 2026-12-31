@@ -169,21 +169,9 @@ def dispatch(config, mode, point, pv, charge, discharge):
     else:
         requested = tuple(w - target / 3 for w in demand)
 
-    # DC-side flows, with separate losses on each direction of phase transfer.
-    eta = config.efficiency
-    into = [min(max(-w, 0) * eta, PHASE_CHARGE_W) for w in requested]
-    out = [min(max(w, 0), INVERTER_W) / eta for w in requested]
-    rectified, drawn = sum(into), sum(out)
-    mppt = min(point.mppt_w, drawn + charge)
-    # Use DC PV first. Scale only the constrained direction, preserving
-    # transfers that fit through the shared DC bus even at full SOC.
-    c = min(1, (drawn + charge - mppt) / rectified) if rectified else 0
-    d = min(1, (rectified + mppt + discharge) / drawn) if drawn else 0
-    battery = rectified * c + mppt - drawn * d
-    losses = rectified * c * (1 / eta - 1) + drawn * d * (1 - eta)
-    residual = tuple(
-        w + a * c / eta - b * d * eta for w, a, b in zip(demand, into, out)
-    )
+    result = converters(requested, config.efficiency, charge, discharge, point.mppt_w)
+    ac, battery, losses, mppt = result
+    residual = tuple(w - supplied for w, supplied in zip(demand, ac))
     residual = tuple(0.0 if abs(w) < 1e-8 else w for w in residual)
     if point.grid:
         return residual, battery, losses, 0.0, 0.0, mppt
@@ -191,6 +179,22 @@ def dispatch(config, mode, point, pv, charge, discharge):
     unmet = sum(max(0, w) for w in residual)
     excess = sum(max(0, -w) for w in residual)
     return (0.0, 0.0, 0.0), battery, losses, unmet, excess, mppt
+
+
+def converters(requested, eta, charge, discharge, dc_pv, phase_charge=PHASE_CHARGE_W):
+    """Share a DC bus. Positive AC means inverting, positive battery means charging."""
+    into = [min(max(-w, 0) * eta, phase_charge) for w in requested]
+    out = [min(max(w, 0), INVERTER_W) / eta for w in requested]
+    rectified, drawn = sum(into), sum(out)
+    mppt = min(dc_pv, drawn + charge)
+    # Use DC PV first. Scale only the constrained direction, preserving
+    # transfers that fit through the shared DC bus even at full SOC.
+    c = min(1, (drawn + charge - mppt) / rectified) if rectified else 0
+    d = min(1, (rectified + mppt + discharge) / drawn) if drawn else 0
+    battery = rectified * c + mppt - drawn * d
+    losses = rectified * c * (1 / eta - 1) + drawn * d * (1 - eta)
+    ac = tuple(b * d * eta - a * c / eta for a, b in zip(into, out))
+    return ac, battery, losses, mppt
 
 
 def samples(config, mode, inputs=None):

@@ -11,6 +11,15 @@ import time
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "tools"))
 
+from quattro_balance import (  # noqa: E402
+    CAPACITY_WS,
+    DC_V,
+    DISCHARGE_A,
+    PHASES,
+    QuattroBank,
+    balance,
+    summarize,
+)
 from simulate_dbus_power_limit import (  # noqa: E402
     BUS_ITEM,
     DIAG,
@@ -44,7 +53,7 @@ def expected(mode, position, loads):
     )
     for i, flow in enumerate(flows, 1):
         pair[f"L{i}/GridPower"] = flow
-        gx[f"L{i}/InputPower"] = flow
+        gx[f"L{i}/InputPower"] = flow if position == 1 else loads[i - 1]
         gx[f"L{i}/OutputPower"] = flow if position == 1 else loads[i - 1]
     gx["Mppt1/Current"] = gx["Mppt2/Current"] = 0
     for t in (100, 105):
@@ -53,34 +62,27 @@ def expected(mode, position, loads):
     return row["Target"]
 
 
-def measurements(loads, position, power):
-    """Keep demand fixed as simulated generation ramps on AC-Out or AC-In 2."""
-    grid = {"/Ac/Power": sum(loads) - power, "/Ac/NumberOfPhases": 3}
-    ve = {
-        "/Ac/ActiveIn/P": sum(loads) - power,
-        "/Ac/Out/P": sum(loads) - (power if position == 1 else 0),
-    }
-    for i, w in enumerate(loads, 1):
-        flow = w - power / 3
-        grid.update(
-            {
-                f"/Ac/L{i}/Power": flow,
-                f"/Ac/L{i}/Voltage": 230.0,
-                f"/Ac/L{i}/Current": flow / 230,
-            }
-        )
-        ve.update(
-            {
-                f"/Ac/ActiveIn/L{i}/P": flow,
-                f"/Ac/ActiveIn/L{i}/I": flow / 230,
-                f"/Ac/Out/L{i}/P": flow if position == 1 else w,
-            }
-        )
+def measurements(flow):
+    """Separate the grid meter from VE.Bus input when PV is upstream."""
+    grid = {"/Ac/Power": sum(flow.grid), "/Ac/NumberOfPhases": 3}
+    ve = {"/Ac/ActiveIn/P": sum(flow.active_in), "/Ac/Out/P": sum(flow.output)}
+    for i, (meter, active, output) in enumerate(
+        zip(flow.grid, flow.active_in, flow.output), 1
+    ):
+        grid[f"/Ac/L{i}/Power"] = meter
+        grid[f"/Ac/L{i}/Voltage"] = 230.0
+        grid[f"/Ac/L{i}/Current"] = meter / 230
+        ve[f"/Ac/ActiveIn/L{i}/P"] = active
+        ve[f"/Ac/ActiveIn/L{i}/I"] = active / 230
+        ve[f"/Ac/Out/L{i}/P"] = output
     return grid, ve
 
 
 class Site:
-    def __init__(self, mode, position, loads):
+    def __init__(self, mode, position, loads, quattro=False):
+        self.bank = QuattroBank() if quattro else None
+        self.phase_senders = set()
+        self.frames = []
         self.mode, self.position, self.loads = mode, position, loads
         self.services = []
         self.buses = []
@@ -136,7 +138,7 @@ class Site:
         self.service(
             "settings", {"/Settings/CGwacs/" + k: v for k, v in settings.items()}
         )
-        self.service(
+        self.system = self.service(
             "system",
             {
                 "/VebusService": "com.victronenergy.vebus.lab",
@@ -150,13 +152,15 @@ class Site:
                 "/Control/ActiveSocLimit": 20,
             },
         )
-        self.service(
+        self.battery = self.service(
             "battery.lab",
             {
                 "/Soc": 100,
-                "/Dc/0/Voltage": 51.0,
+                "/Dc/0/Voltage": DC_V,
+                "/Dc/0/Current": 0.0,
+                "/Dc/0/Power": 0.0,
                 "/Info/MaxChargeCurrent": 0.0,
-                "/Info/MaxDischargeCurrent": 320.0,
+                "/Info/MaxDischargeCurrent": DISCHARGE_A,
                 "/Info/MaxChargeVoltage": 52.0,
             },
         )
@@ -175,25 +179,61 @@ class Site:
             "/Ac/NumberOfPhases": 3,
             "/Interfaces/Mk2/Status/Baudrate": 115200,
             "/Ac/Out/NominalInverterPower": 24000,
-            "/Dc/0/Voltage": 51.0,
+            "/Dc/0/Voltage": DC_V,
+            "/Dc/0/Current": 0.0,
+            "/Dc/0/Power": 0.0,
             "/Dc/0/MaxChargeCurrent": 0,
             "/Soc": 100,
             "/Mode": 3,
         }
-        grid, ac = measurements(self.loads, self.position, PV)
+        grid, ac = measurements(balance(self.mode, self.position, self.loads, PV))
         ve.update(ac)
         for i in range(1, 4):
             for key in ("AcPowerSetpoint", "MaxFeedInPower", "OverruledShoreLimit"):
                 ve[f"/Hub4/L{i}/{key}"] = 0
         self.ve = self.service("vebus.lab", ve)
+        if self.bank:
+            self.buses[-1].add_message_filter(self.observe_phase)
         self.grid = self.service("grid.lab", grid)
 
     def update(self, power):
-        grid, ve = measurements(self.loads, self.position, power)
-        for service, items in ((self.grid, grid), (self.ve, ve)):
+        args = self.mode, self.position, self.loads, power
+        flow = self.bank.step(len(self.frames), *args) if self.bank else balance(*args)
+        self.frames.append(flow)
+        grid, ve = measurements(flow)
+        updates = [(self.grid, grid), (self.ve, ve)]
+        if self.bank:
+            battery = {
+                "/Soc": self.bank.soc,
+                "/Dc/0/Power": flow.battery,
+                "/Dc/0/Current": flow.battery / DC_V,
+            }
+            ve.update(battery)
+            updates.extend(
+                [
+                    (self.battery, battery),
+                    (
+                        self.system,
+                        {
+                            "/Dc/Battery/Soc": self.bank.soc,
+                            "/Dc/Battery/Power": flow.battery,
+                        },
+                    ),
+                ]
+            )
+        for service, items in updates:
             with service:
                 for path, value in items.items():
                     service[path] = value
+
+    def observe_phase(self, connection, message):
+        from dbus.lowlevel import HANDLER_RESULT_NOT_YET_HANDLED
+
+        path = message.get_path()
+        if path in PHASES and message.get_member() == "SetValue":
+            self.phase_senders.add(message.get_sender())
+            self.bank.receive(len(self.frames), path, float(message.get_args_list()[0]))
+        return HANDLER_RESULT_NOT_YET_HANDLED
 
     def observe(self, connection, message):
         # Count incoming calls even when the simulated service omits the path.
@@ -213,14 +253,36 @@ class Site:
             )
         )
 
-    def status(self):
+    def read_service(self, name):
         import dbus
         from ve_utils import unwrap_dbus_value
 
-        proxy = self.client.get_object(HUB, "/", introspect=False)
+        proxy = self.client.get_object(name, "/", introspect=False)
         data = dbus.Interface(proxy, BUS_ITEM).GetValue(timeout=2)
+        return {k: unwrap_dbus_value(v) for k, v in data.items()}
+
+    def verify_feedback(self):
+        """Read back the same measurements available to the stock process."""
+        frame = self.frames[-1]
+        grid, ve = measurements(frame)
+        ve["/Soc"] = self.bank.soc
+        for service, expected in (
+            ("grid.lab", grid),
+            ("vebus.lab", ve),
+            ("battery.lab", {"/Dc/0/Power": frame.battery, "/Soc": self.bank.soc}),
+            (
+                "system",
+                {"/Dc/Battery/Power": frame.battery, "/Dc/Battery/Soc": self.bank.soc},
+            ),
+        ):
+            data = self.read_service("com.victronenergy." + service)
+            for path, value in expected.items():
+                assert data[path[1:]] == value, (service, path, value, data[path[1:]])
+
+    def status(self):
+        data = self.read_service(HUB)
         return {
-            k: unwrap_dbus_value(data[k])
+            k: data[k]
             for k in (
                 "PvPowerLimiterActive",
                 "Ess/EnergyMeterInUse",
@@ -273,10 +335,19 @@ def controller(address):
                 proc.kill()
 
 
-def check(mode, position, monitor=False, zero=False, gradient=0.5, seconds=13):
+def check(
+    mode,
+    position,
+    monitor=False,
+    zero=False,
+    gradient=0.5,
+    seconds=13,
+    quattro=False,
+    trace=False,
+):
     from ve_utils import unwrap_dbus_value
 
-    site = Site(mode, position, (0, 0, 0) if zero else LOADS)
+    site = Site(mode, position, (0, 0, 0) if zero else LOADS, quattro)
     target = expected(mode, position, site.loads)
     with power_limit_lab(
         site=site,
@@ -305,9 +376,12 @@ def check(mode, position, monitor=False, zero=False, gradient=0.5, seconds=13):
                         (read(LIMIT), read("/Ac/Power"), read(DIAG + "RequestWatts"))
                     )
             status = site.status()
+            if site.bank:
+                site.verify_feedback()
             # Victron publishes the service and issues requests on separate
             # connections. Check the actual process on the private bus.
             senders = {sender for sender, _ in site.calls}
+            senders.update(site.phase_senders)
             senders.add(site.client.get_name_owner(HUB))
             for name in senders:
                 pid = site.client.call_blocking(
@@ -335,11 +409,48 @@ def check(mode, position, monitor=False, zero=False, gradient=0.5, seconds=13):
             calls_w=[value for sender, value in site.calls],
         )
         final_power = read("/Ac/Power")
-        grid, _ = measurements(site.loads, position, final_power)
+        frame = site.frames[-1]
+        assert len(site.frames) == seconds + 1
+        report["flows"] = summarize(site.frames[1:])
+        if trace:
+            report["trace"] = [
+                dict(
+                    t=t,
+                    pv_w=PV if monitor or not t else samples[t - 1][1],
+                    grid_w=[round(w, 2) for w in f.grid],
+                    converter_w=[round(w, 2) for w in f.converter],
+                    battery_w=round(f.battery, 2),
+                    loss_w=round(f.loss, 2),
+                )
+                for t, f in enumerate(site.frames)
+            ]
+        if site.bank:
+            bank = site.bank
+            assert site.phase_senders and bank.active_ticks and len(bank.commands) >= 2
+            assert (
+                abs(
+                    (100 - bank.soc) * CAPACITY_WS / 100 / 3600
+                    - report["flows"]["battery_discharge_wh"]
+                )
+                < 0.0001
+            )
+            if mode == 1:
+                assert all(len(set(f.converter)) == 1 for f in site.frames)
+            elif not monitor and not zero and position == 1 and seconds >= 48:
+                assert report["flows"]["dc_transfer_wh"] > 0
+            report["quattro"] = dict(
+                counts=list(bank.counts.values()),
+                commands=bank.commands,
+                active_s=bank.active_ticks,
+                soc=bank.soc,
+                converter_w=[round(w, 2) for w in frame.converter],
+                battery_w=round(frame.battery, 2),
+                loss_w=round(frame.loss, 2),
+            )
         report.update(
             final_power_w=final_power,
-            final_net_import_w=grid["/Ac/Power"],
-            final_phase_import_w=[round(grid[f"/Ac/L{i}/Power"], 2) for i in (1, 2, 3)],
+            final_net_import_w=round(sum(frame.grid), 2),
+            final_phase_import_w=[round(w, 2) for w in frame.grid],
         )
         assert (
             status["Ess/EnergyMeterInUse"] == 1 and status["Alarms/NoGridMeter"] == 0
@@ -404,5 +515,13 @@ if __name__ == "__main__":
     parser.add_argument("--gradient", type=float, choices=(0.5, 5), default=0.5)
     parser.add_argument("--seconds", type=int, choices=(13, 48, 78), default=13)
     parser.add_argument("--monitor", action="store_true")
+    parser.add_argument(
+        "--quattro",
+        action="store_true",
+        help="Apply VE.Bus phase setpoints on a shared DC bus",
+    )
+    parser.add_argument(
+        "--trace", action="store_true", help="Include one-second power flows in JSON"
+    )
     parser.add_argument("--zero", action="store_true")
     print(json.dumps(check(**vars(parser.parse_args())), allow_nan=False))
