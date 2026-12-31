@@ -77,7 +77,10 @@ class PowerLimitModel:
         rise_hold=30,
         response_delay=0,
         source_policy=False,
+        dongle_guard=False,
     ):
+        if dongle_guard and not source_policy:
+            raise ValueError("Dongle guard requires source recovery")
         if type(readback_delay) is not int or not 1 <= readback_delay <= 60:
             raise ValueError("Expected a readback delay of 1 to 60 seconds")
         self.source_policy = source_policy
@@ -93,7 +96,11 @@ class PowerLimitModel:
             ):
                 raise ValueError("Source mode uses its own fixed planner settings")
             self.supervisor = SourceRecovery(
-                "synthetic-sun2000", ceiling, device_ttl, proposal_gap=6
+                "synthetic-sun2000",
+                ceiling,
+                device_ttl,
+                proposal_gap=6,
+                dongle_guard=dongle_guard,
             )
         else:
             self.supervisor = Supervisor(
@@ -149,7 +156,7 @@ class PowerLimitModel:
             self._dongle = dongle
             self.paths[DIAG + "Transport"] = "loopback"
             try:
-                yield
+                yield dongle
             finally:
                 self._dongle = None
 
@@ -169,7 +176,7 @@ class PowerLimitModel:
             return True
         return self.second >= 0 and planner is not None and planner.request(watts)
 
-    def source_step(self, snapshot, readback):
+    def source_step(self, snapshot, readback, power):
         sup = self.supervisor
         pending, self.pending = self.pending, None
         self.supply = (
@@ -184,7 +191,7 @@ class PowerLimitModel:
         elif self.supply == "island":
             request = snapshot.island_w
         self.paths[DIAG + "RequestWatts"] = pending
-        plan = sup.tick(self.second, request, readback, source=self.supply)
+        plan = sup.tick(self.second, request, readback, source=self.supply, power=power)
         self.paths[DIAG + "FallbackState"] = "grid" if sup.grid else "protected"
         return plan
 
@@ -229,7 +236,7 @@ class PowerLimitModel:
             feedback = sample_site(self.second, power, self.inverter.available)
         if self.source_policy:
             plan = self.source_step(
-                feedback if sample_site is not None else supply, readback
+                feedback if sample_site is not None else supply, readback, power
             )
         else:
             plan = self.supervisor.tick(
@@ -275,6 +282,12 @@ class PowerLimitModel:
                     result = "lost-ack"
                 except OSError:
                     result = "refused"
+            if self.source_policy:
+                blocked = self.supervisor.check_write(result, command, readback)
+                if blocked:
+                    self.paths[LIMIT] = None
+                    self.paths[DIAG + "State"] = blocked.state
+                    self.paths[DIAG + "FallbackState"] = "protected"
         self.paths[DIAG + "Result"] = result
         if self._dongle is None:
             self.inverter.advance(self.second, None if refuse else command)

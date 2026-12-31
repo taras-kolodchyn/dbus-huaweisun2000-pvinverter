@@ -46,6 +46,40 @@ class _Registers:
         self.second = 0
         self.pending = None
         self.refuse = False
+        self.offline_until = self.tripped_until = self.frozen_until = 0
+        self.missing_limit_until = 0
+        self.accepted = 0
+
+    def inject(self, event, value):
+        """Apply a lab event between synchronous exchanges, before this tick."""
+        if self.pending is not None or type(value) is not int:
+            raise ValueError("Expected an integer event before any watt write")
+        plant = self.plant
+        if event == "external-limit":
+            if not 0 <= value <= plant.ceiling:
+                raise ValueError("External watt limit outside the fixture")
+            plant.dispatch(self.second, value)
+            plant.visible = value
+            plant.visible_at = self.second
+            return
+        if value <= 0:
+            raise ValueError("Expected a positive duration in seconds")
+        until = self.second + value
+        if event == "freeze-ac":
+            self.frozen_until = max(self.frozen_until, until)
+            return
+        if event == "missing-limit":
+            self.missing_limit_until = max(self.missing_limit_until, until)
+            return
+        if event not in ("outage", "dongle-restart", "inverter-restart"):
+            raise ValueError("Unknown dongle event")
+        self.offline_until = max(self.offline_until, until)
+        if event == "inverter-restart":
+            self.tripped_until = max(self.tripped_until, until)
+            plant.power = 0
+            if not self.retained:
+                plant.limit = plant.visible = plant.ceiling
+                plant.expires = None
 
     def advance(self):
         plant = self.plant
@@ -53,7 +87,11 @@ class _Registers:
         plant.ramp = RATING * self.values[42017] / 100000
         plant.device_ttl = self.values[42019]
         plant.retained_limit = self.retained or plant.device_ttl == 0
-        plant.advance(self.second, self.pending)
+        if self.second < max(self.frozen_until, self.tripped_until):
+            # Command acceptance and timer expiry still run with AC stopped.
+            plant.dispatch(self.second, self.pending)
+        else:
+            plant.advance(self.second, self.pending)
         self.pending = None
         self.second += 1
         plant.observe(self.second)
@@ -79,6 +117,7 @@ class _Registers:
             if value > self.plant.ceiling:
                 return 3
             self.pending = value
+            self.accepted += 1
             return 0
         ranges = {
             40125: range(1001),
@@ -112,6 +151,8 @@ class _Registers:
         if function == 3:
             if len(pdu) != 5:
                 return bytes([131, 3])
+            if address == 40126 and self.second < self.missing_limit_until:
+                return bytes([131, 4])
             return bytes([3, size]) + self.read(address).to_bytes(size, "big")
         if len(pdu) != 6 + size or pdu[5] != size:
             return bytes([144, 3])
@@ -158,6 +199,8 @@ class _Client:
         self._lose_ack = False
 
     def _exchange(self, request):
+        if self._registers.second < self._registers.offline_until:
+            raise ConnectionError("Simulated dongle unavailable")
         self._transaction = (self._transaction + 1) & 0xFFFF
         self._connection.sendall(_frame(self._transaction, request))
         transaction, response = _receive(self._stream)
@@ -191,6 +234,21 @@ class _Client:
     def advance(self):
         """Advance one virtual second after synchronous Modbus exchanges."""
         self._registers.advance()
+
+    def inject(self, event, value):
+        """Inject virtual seconds of a fault or an external limit in watts."""
+        self._registers.inject(event, value)
+        if event in ("dongle-restart", "inverter-restart"):
+            self._lose_ack = self._registers.refuse = False
+
+    def snapshot(self):
+        """Ground truth for assertions only. Never supply it to a controller."""
+        r = self._registers
+        return dict(
+            limit_w=min(r.plant.limit, r.percent_limit),
+            power_w=int(r.plant.power),
+            accepted=r.accepted,
+        )
 
     def fail_next_write(self, mode):
         if mode not in ("refuse", "lost-ack"):

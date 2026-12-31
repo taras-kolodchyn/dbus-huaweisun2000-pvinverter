@@ -10,6 +10,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "tools"))
 
 from simulate_smart_dongle import _receive, private_dongle  # noqa: E402
 from simulate_dbus_power_limit import DIAG, LIMIT, PowerLimitModel  # noqa: E402
+from simulate_dongle_faults import simulate  # noqa: E402
 
 
 class DongleTest(unittest.TestCase):
@@ -145,6 +146,139 @@ class DongleTest(unittest.TestCase):
             self.assertEqual(d.read(40126), 30000)
         with self.assertRaises(OSError):
             d.read(40126)
+
+    def test_faults_are_bounded_and_atomic(self):
+        with private_dongle() as d:
+            before = d.snapshot()
+            for event, value in (
+                ("outage", False),
+                ("freeze-ac", 0),
+                ("external-limit", 30001),
+                ("outage", -1),
+                ("unknown", 1),
+                ("inverter-restart", 1.5),
+            ):
+                with self.assertRaises(ValueError):
+                    d.inject(event, value)
+                self.assertEqual(d.snapshot(), before)
+            d.inject("missing-limit", 1)
+            self.assertEqual(d.read(32080), 12000)
+            with self.assertRaisesRegex(OSError, "exception 4"):
+                d.read(40126)
+            d.advance()
+            self.assertEqual(d.read(40126), 30000)
+            d.inject("outage", 2)
+            for _ in range(2):
+                with self.assertRaises(ConnectionError):
+                    d.write(40126, 0)
+                d.advance()
+            self.assertEqual(d.snapshot(), before)
+            self.assertEqual(d.read(40126), 30000)
+
+    def test_ack_loss_is_not_a_retry_trigger(self):
+        for name in ("lost-ack", "lost-ack-outage"):
+            run = simulate(name, trace=True)
+            rows = run["trace"]
+            self.assertEqual(rows[1]["result"], "lost-ack")
+            self.assertEqual(rows[2]["device_w"], 9000)
+            self.assertEqual(rows[7]["readback_w"], 9000)
+            self.assertEqual(run["attempts"], run["accepted"])
+            self.assertEqual(run["renewals"], run["attempts"] - 1)
+            self.assertTrue(all(r["command_w"] is None for r in rows[2:36]))
+
+    def test_rejection_or_uncertain_renewal_stops_future_commands(self):
+        for name, reason, attempts, accepted in (
+            ("refused", "write-refused", 1, 0),
+            ("late-readback", "conflict", 1, 1),
+            ("lost-renewal", "unknown-renewal", 2, 2),
+            ("refused-renewal", "write-refused", 2, 1),
+        ):
+            run = simulate(name, trace=True)
+            self.assertEqual(
+                (run["reason"], run["attempts"], run["accepted"]),
+                (reason, attempts, accepted),
+            )
+            self.assertTrue(
+                all(r["command_w"] is None for r in run["trace"][run["block_s"] + 1 :])
+            )
+
+    def test_no_progress_stops_renewals_but_delayed_motion_does_not(self):
+        for gradient in (0.5, 5):
+            for case in ("no-ac-response", "partial-stall", "flapping-stalled"):
+                run = simulate(case, gradient=gradient, trace=True)
+                self.assertEqual(run["reason"], "ac-stalled")
+                self.assertEqual(run["attempts"], 1)
+                blocked = run["trace"][run["block_s"]]
+                self.assertEqual(blocked["readback_w"], 9000)
+                self.assertGreater(blocked["ac_w"], 9000)
+                self.assertEqual(run["trace"][91]["device_w"], 30000)
+            delayed = simulate("delayed-ac", gradient=gradient)
+            self.assertIsNone(delayed["reason"])
+            self.assertEqual(delayed["final_ac_w"], 9000)
+
+    def test_external_controller_is_not_overwritten(self):
+        for case, limit, t in (
+            ("external-cut", 4000, 8),
+            ("external-rise", 11000, 8),
+            ("external-offline", 4000, 14),
+        ):
+            run = simulate(case, trace=True)
+            self.assertEqual(run["trace"][t]["readback_w"], limit)
+            self.assertEqual((run["block_s"], run["reason"]), (t, "conflict"))
+            self.assertEqual(run["accepted"], 1)
+
+    def test_restart_and_retention_are_distinct(self):
+        for case in (
+            "dongle-restart",
+            "inverter-restart",
+            "inverter-retained",
+            "partial-read",
+        ):
+            run = simulate(case, trace=True)
+            rows = run["trace"]
+            for row in rows[8:13]:
+                for key in ("readback_w", "ac_w", "command_w"):
+                    self.assertIsNone(row[key])
+                self.assertEqual(row["device_ac_w"] == 0, case.startswith("inverter"))
+            if case == "inverter-restart":
+                self.assertEqual(rows[13]["readback_w"], 30000)
+                self.assertEqual(run["reason"], "conflict")
+                self.assertEqual(run["attempts"], 1)
+            else:
+                self.assertEqual(rows[13]["state"], "checking")
+                self.assertEqual(rows[13]["readback_w"], 9000)
+                self.assertIsNone(rows[14]["command_w"])
+                self.assertIsNone(run["reason"])
+
+    def test_expiry_during_outage_precedes_verified_recovery(self):
+        rows = simulate("timer-offline", trace=True)["trace"]
+        self.assertEqual(rows[90]["device_w"], 9000)
+        self.assertEqual(rows[91]["device_w"], 30000)
+        self.assertIsNone(rows[91]["readback_w"])
+        self.assertEqual(rows[94]["state"], "checking")
+        self.assertEqual(rows[95]["command_w"], 9000)
+        self.assertEqual(simulate("timer-offline", ttl=30)["reason"], "conflict")
+
+    def test_flapping_does_not_send_on_each_reconnection(self):
+        old = simulate("flapping", guarded=False)
+        run = simulate("flapping", trace=True)
+        self.assertEqual((old["attempts"], run["attempts"]), (37, 7))
+        self.assertEqual(run["offline_s"], 72)
+        for row in run["trace"][2:]:
+            self.assertEqual(row["device_w"], 9000)
+            if row["state"] in ("offline", "checking"):
+                self.assertIsNone(row["command_w"])
+
+    def test_stale_gx_and_generator_do_not_restore_grid_limit(self):
+        rows = simulate("stale-gx", trace=True)["trace"]
+        self.assertEqual(rows[8]["command_w"], 0)
+        self.assertTrue(all(r["source"] == "unknown" for r in rows[8:30]))
+        self.assertTrue(all(r["command_w"] in (None, 0) for r in rows[8:41]))
+        self.assertEqual(rows[41]["command_w"], 9000)
+        rows = simulate("generator-outage", trace=True)["trace"]
+        self.assertEqual(rows[14]["command_w"], 0)
+        self.assertTrue(all(r["command_w"] in (None, 0) for r in rows[8:]))
+        self.assertEqual(rows[-1]["ac_w"], 0)
 
 
 if __name__ == "__main__":

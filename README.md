@@ -810,6 +810,36 @@ The following register behavior is specific to the emulator. A single operation 
 
 Compare `set_value_result` (D-Bus return code), `result` (simulated transport outcome), `limit_watts` (usable readback) and `power_watts` (output). `command_count` includes renewals and attempts without an acknowledgement. The diagnostics group also exposes `Transport`, `Result`, `CommandCount`, `DeadlineSecond`, `ConfirmedSecond` and `FallbackState`.
 
+#### Compound Smart Dongle faults
+
+The [fault simulator](tools/simulate_dongle_faults.py) runs 22 scenarios through the paired sockets with synthetic GX samples and ESS requests. Use the isolated `run_venus_test` function above. The optional guard is confined to this lab. It requires no GX service or installation settings.
+
+```bash
+run_venus_test tools/simulate_dongle_faults.py --scenario flapping --compare
+run_venus_test tools/simulate_dongle_faults.py --scenario lost-renewal --gradient 5 --trace
+for ttl in 10 30 60 90 120; do
+  run_venus_test tools/simulate_dongle_faults.py --device-ttl "$ttl" --compare > "dongle-$ttl.json"
+done
+```
+
+Each 210 s run starts at 12 kW available on a 30 kW model. ESS proposes 9 kW every 5 s starting at second 1. Both 0.5%/s and 5%/s run by default. The default 90 s timer assumes expiry even under continuous polling. This is a hypothesis about 42019. `--compare` adds the original source policy to each experiment.
+
+| Event | Guarded model with 90 s timer |
+| --- | --- |
+| Initial acknowledgement lost, including a subsequent outage | Confirm the changed 40126 by reading it. No immediate resend. |
+| Acknowledgement lost on renewal | Stop at `unknown-renewal`. An unchanged limit cannot confirm a new expiry. |
+| Refused write or readback later than the 3 s window | Stop even if the new value eventually appears. |
+| Confirmed cap, output stuck above it | Stop at `ac-stalled` after 12 further qualifying samples without a drop greater than 10 W. A 10 s delay followed by normal ramping passes. |
+| External change, including during an outage | Leave the other limit alone. An identical external value cannot be detected this way. |
+| Partial read or dongle restart | Discard incomplete telemetry. Require two consistent reads and retain the original command time. |
+| Inverter restart | Model zero output during the restart. Compare retained and cleared limits. An unexpected reset blocks control. |
+| 36 two-second outages in 180 s | 37 attempts become 7 over the full run, including 6 renewals. The cap stays at 9 kW. With stalled AC the guard stops after one attempt. |
+| Stale GX or generator transfer during an outage | Request zero when communication and ownership permit. After stale GX data, require three fresh grid proposals before raising the cap. |
+
+`--trace` samples before each command. `ac_w` and `readback_w` come from FC03. `device_ac_w` and `device_w` are hidden fixture values for verification only. `attempts` includes rejected writes and `renewals` counts same-value attempts. `accepted` counts accepted FC16 watt writes, including those with a discarded reply. A restart models timed unavailability on the existing socket pair.
+
+Blocking stops new commands for the run. It cannot hold a cap after device expiry or guarantee that AC power falls. In `timer-offline` the 90 s cap expires at second 91 while feedback is unavailable. The model sees the ceiling at second 94 and reapplies the cap at second 95. With shorter timers the recovery record is too old and the model stays blocked.
+
 ### Power loss and site faults
 
 ```bash

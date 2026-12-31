@@ -2,8 +2,28 @@
 
 import json
 
+from ess_response import TIMEOUT, TOLERANCE
 from ess_watchdog import Plan, Recovery
 from simulate_venus_ess import VenusPlanner
+
+
+class OutputMonitor:
+    """Count observed samples, never elapsed outage time or inferred AC power."""
+
+    def __init__(self):
+        self.best = None
+        self.stalled = 0
+
+    def stalled_above_limit(self, power, limit):
+        if power <= limit + TOLERANCE:
+            self.best = None
+            self.stalled = 0
+        elif self.best is None or power < self.best - TOLERANCE:
+            self.best = power
+            self.stalled = 0
+        else:
+            self.stalled += 1
+        return self.stalled >= TIMEOUT
 
 
 class SourceRecovery:
@@ -16,7 +36,16 @@ class SourceRecovery:
     GRID_SAMPLES = 3
     CONFIRM_S = 3
 
-    def __init__(self, device, ceiling, ttl, *, proposal_gap=1, grid_hold="placement"):
+    def __init__(
+        self,
+        device,
+        ceiling,
+        ttl,
+        *,
+        proposal_gap=1,
+        grid_hold="placement",
+        dongle_guard=False,
+    ):
         if type(proposal_gap) is not int or not 1 <= proposal_gap <= 6:
             raise ValueError("Expected 1..6 seconds between fresh proposals")
         self.proposal_gap = proposal_gap
@@ -27,6 +56,8 @@ class SourceRecovery:
         self.ttl = ttl
         self.record = None
         self.last = None
+        self.monitor = OutputMonitor() if dongle_guard else None
+        self.block_reason = "conflict"
         self._disconnect()
         self._start(0, ceiling)
         self.grid = True
@@ -49,10 +80,22 @@ class SourceRecovery:
         )
         self.planner.tick(now, readback)
 
-    def _block(self):
+    def _block(self, reason=None):
+        if reason:
+            self.block_reason = reason
         self.record = json.dumps({"blocked": True})
         self._disconnect()
-        return Plan(None, None, "conflict")
+        return Plan(None, None, self.block_reason)
+
+    def check_write(self, result, command, readback):
+        if self.monitor is None:
+            return None
+        if result == "refused":
+            return self._block("write-refused")
+        if result == "lost-ack" and command == readback:
+            # Reading the same value again cannot establish a new expiry.
+            return self._block("unknown-renewal")
+        return None
 
     def _recover(self, now, readback):
         # Use the existing journal schema and age bounds, but never ask the
@@ -90,12 +133,13 @@ class SourceRecovery:
         if not consecutive:
             return Plan(None, None, "checking")
         self._start(now, readback)
-        if not self.ttl and readback < self.ceiling:
-            # No renewal will seed this planner for a persistent cap.
+        if (not self.ttl or self.monitor is not None) and readback < self.ceiling:
+            # A reconnect is not a fresh command. Keep the actual send time
+            # for renewal scheduling, after checking journal and readback.
             self.planner.last_command = (entry["sent"], readback)
         return None
 
-    def tick(self, now, request, readback, *, source, recovering=False):
+    def tick(self, now, request, readback, *, source, recovering=False, power=None):
         if (
             type(now) is not int
             or now < 0
@@ -116,6 +160,14 @@ class SourceRecovery:
                 return checking
         elif self.planner.last_command is None and readback != self.ceiling:
             return self._block()
+
+        if self.monitor is not None:
+            if type(power) not in (float, int) or not 0 <= power <= self.ceiling:
+                return self._block()
+            if readback == self.bound and self.monitor.stalled_above_limit(
+                power, readback
+            ):
+                return self._block("ac-stalled")
 
         request, reason = self._demand(now, source, request, readback, recovering)
         if request is not None and not self.planner.request(request):
