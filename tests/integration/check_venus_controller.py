@@ -11,7 +11,7 @@ import time
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "tools"))
 
-from ess_feedback import Feedback, HOLDS  # noqa: E402
+from ess_feedback import ADAPTIVE_MODES, Feedback, HOLDS, VEBus  # noqa: E402
 from quattro_balance import (  # noqa: E402
     CAPACITY_WS,
     DC_V,
@@ -81,6 +81,7 @@ def measurements(flow):
 
 class Site:
     def __init__(self, mode, position, loads, quattro=False):
+        self.active_input = 1
         self.bank = QuattroBank() if quattro else None
         self.phase_senders = set()
         self.frames = []
@@ -177,7 +178,7 @@ class Site:
             "/Hub4/DoNotLimitPowerSetPointIncrease": 0,
             "/FirmwareVersion": 0x509,
             "/State": 9,
-            "/Ac/ActiveIn/ActiveInput": 1,
+            "/Ac/ActiveIn/ActiveInput": self.active_input,
             "/Ac/NumberOfPhases": 3,
             "/Interfaces/Mk2/Status/Baudrate": 115200,
             "/Ac/Out/NominalInverterPower": 24000,
@@ -215,6 +216,18 @@ class Site:
             SETPOINT,
             True,
             self.bank.active,
+            (
+                VEBus(
+                    second,
+                    self.active_input,
+                    flow.active_in,
+                    flow.output,
+                    self.bank.commands[-1][1],
+                    self.bank.discharge_limit,
+                )
+                if self.bank.active
+                else None
+            ),
         )
 
     def publish(self, model):
@@ -395,7 +408,7 @@ def check(
 ):
     from ve_utils import unwrap_dbus_value
 
-    if rise_hold == "adaptive" and (not quattro or monitor):
+    if rise_hold in ADAPTIVE_MODES and (not quattro or monitor):
         raise ValueError("Adaptive mode needs active --quattro feedback")
     site = Site(mode, position, (0, 0, 0) if zero else LOADS, quattro)
     target = expected(mode, position, site.loads)
@@ -485,8 +498,10 @@ def check(
                 ),
                 commands=sum(r["command_w"] is not None for r in site.responses),
             )
-            if rise_hold == "adaptive":
+            if rise_hold in ADAPTIVE_MODES:
                 for row, flow in zip(site.responses, site.frames):
+                    if rise_hold == "placement":
+                        assert row.get("response") != "invalid-placement", row
                     cmd, limit = row["command_w"], row["readback_w"]
                     if cmd is None or cmd <= limit:
                         continue
@@ -494,8 +509,11 @@ def check(
                         row["action"] == "raise" and row["response"] == "settled"
                     ), row
                     assert cmd <= row["request_w"] and cmd <= RATING, row
+                    assert cmd - limit <= RATING * 0.02, row
                     margin = sum(flow.grid) if mode == 1 else 3 * min(flow.grid)
                     assert cmd - limit <= margin - SETPOINT + 1e-6, row
+                    if rise_hold == "placement":
+                        assert cmd - limit <= row["placement_room_w"], row
                 report["response"]["raises"] = [
                     [t, r["hold_s"], r["command_w"]]
                     for t, r in enumerate(site.responses)
@@ -600,10 +618,10 @@ if __name__ == "__main__":
         "--trace", action="store_true", help="Include one-second power flows in JSON"
     )
     parser.add_argument(
-        "--rise-hold", choices=(*map(str, HOLDS), "adaptive"), default="30"
+        "--rise-hold", choices=(*map(str, HOLDS), *ADAPTIVE_MODES), default="30"
     )
     parser.add_argument("--zero", action="store_true")
     args = parser.parse_args()
-    if args.rise_hold != "adaptive":
+    if args.rise_hold not in ADAPTIVE_MODES:
         args.rise_hold = int(args.rise_hold)
     print(json.dumps(check(**vars(args)), allow_nan=False))

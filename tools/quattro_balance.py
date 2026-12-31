@@ -81,6 +81,7 @@ class QuattroBank:
             targets = self.commands[-1][1]
             self.active_ticks += 1
         discharge = min(DC_V * DISCHARGE_A, max(0, self.energy_ws - 0.2 * CAPACITY_WS))
+        self.discharge_limit = discharge
         flow = balance(mode, position, loads, pv, targets, discharge)
         self.energy_ws += flow.battery
         return flow

@@ -3,8 +3,21 @@
 from collections import deque
 from dataclasses import dataclass
 
+ADAPTIVE_MODES = ("adaptive", "placement")
 HOLDS = (3, 5, 10, 15, 30)
 MAX_REQUEST_GAP = 6  # Stock fixture normally calls SetValue every five seconds.
+
+
+@dataclass(frozen=True)
+class VEBus:
+    """One coherent grid-tied observation in the three-Quattro fixture."""
+
+    second: int
+    active_input: int  # zero-based VE.Bus input index
+    active_in: tuple
+    output: tuple
+    targets: tuple
+    discharge_limit: float
 
 
 @dataclass(frozen=True)
@@ -21,6 +34,7 @@ class Feedback:
     setpoint: int
     grid_connected: bool
     phase_control: bool
+    ve: VEBus | None = None
 
     def valid(self, now, rating):
         def finite(w):
@@ -48,6 +62,82 @@ class Feedback:
         )
 
 
+def grid_import(mode, phases):
+    return sum(phases) if mode == 1 else 3 * min(phases)
+
+
+def placement_room(sample, room, rating):
+    """Return a whole-watt bound, or None if the topology cannot be verified."""
+    # The plant imports the planner via simulate_home_day. Keep the optional
+    # simulation dependency out of the base planner's import path.
+    from quattro_balance import balance
+
+    if not sample.valid(sample.second, rating):
+        return None
+    ve = sample.ve
+    if not isinstance(ve, VEBus) or (
+        type(ve.second) is not int
+        or ve.second != sample.second
+        or type(ve.active_input) is not int
+        or ve.active_input not in (0, 1)
+        or (sample.position == 2 and ve.active_input != 1)
+        or type(ve.discharge_limit) not in (int, float)
+        or not 0 <= ve.discharge_limit <= rating
+    ):
+        return None
+    for row in (ve.active_in, ve.output, ve.targets):
+        if (
+            not isinstance(row, tuple)
+            or len(row) != 3
+            or not all(type(w) in (float, int) and -rating <= w <= rating for w in row)
+        ):
+            return None
+
+    # AC-Out includes the balanced PV injection. AC-In 2 is upstream of VE.Bus.
+    pv = sample.pv
+    downstream = sample.position == 1
+    loads = tuple(w + (pv / 3 if downstream else 0) for w in ve.output)
+    if min(loads) < 0:
+        return None
+
+    def preview(extra):
+        return balance(
+            sample.mode,
+            sample.position,
+            loads,
+            pv + extra,
+            ve.targets,
+            ve.discharge_limit,
+        )
+
+    observed = preview(0)
+    expected = (*observed.grid, *observed.active_in, observed.battery)
+    actual = (*sample.grid, *ve.active_in, sample.battery)
+    if any(abs(x - y) > 1e-6 for x, y in zip(expected, actual)):
+        return None
+
+    if not downstream:
+        # The upstream increase immediately subtracts from metered import.
+        # Stay within both actual VE.Bus input and the last phase targets.
+        # Total controls the sum of the three targets. Combining phase-wise
+        # minima would double-count the imbalance between setpoints and AC.
+        budget = min(
+            grid_import(sample.mode, ve.active_in), grid_import(sample.mode, ve.targets)
+        )
+        return max(0, min(room, int(budget - pv - sample.setpoint)))
+
+    # A full battery can stop absorbing a phase transfer before the meter
+    # margin is exhausted. Check the common DC bus at the candidate power.
+    low, high = 0, max(0, room)
+    while low < high:
+        mid = (low + high + 1) // 2
+        if grid_import(sample.mode, preview(mid).grid) >= sample.setpoint:
+            low = mid
+        else:
+            high = mid - 1
+    return low
+
+
 def delay_for(watts):
     """Experimental thresholds for sustained discharge under curtailment."""
     for threshold, delay in ((2000, 3), (1000, 5), (500, 10), (200, 15)):
@@ -59,7 +149,8 @@ def delay_for(watts):
 class ResponseGuard:
     """Only filter actual ESS requests. The existing planner owns the lease."""
 
-    def __init__(self, rating):
+    def __init__(self, rating, *, placement=False):
+        self.placement = placement
         self.rating = rating
         self.history = deque(maxlen=max(HOLDS) + 1)
         self.last_tick = self.context = None
@@ -88,6 +179,11 @@ class ResponseGuard:
         context = (
             (sample.position, sample.mode, sample.setpoint, limit) if valid else None
         )
+        if self.placement and valid:
+            context = (
+                *context,
+                sample.ve.active_input if isinstance(sample.ve, VEBus) else None,
+            )
         if self.last_tick != now - 1 or self.context != context:
             self.reset()
         self.context, self.last_tick = context, now
@@ -106,8 +202,14 @@ class ResponseGuard:
                 spare = max(0, sample.available - limit)
                 # Coincidence, not a claim that all discharge could be avoided.
                 info["discharge_w"] = min(spare, max(0, -sample.battery))
-                grid = sum(sample.grid) if sample.mode == 1 else 3 * min(sample.grid)
+                grid = grid_import(sample.mode, sample.grid)
                 room = int(min(spare, grid - sample.setpoint, self.rating * 0.02))
+        if self.placement and info["response"] == "settled":
+            bound = placement_room(sample, room, self.rating)
+            if bound is None:
+                info.update(response="invalid-placement", discharge_w=0)
+            room = bound or 0
+            info["placement_room_w"] = room
         info["during_ramp"] = request is not None and info["response"] in (
             "above-limit",
             "below-limit",
@@ -129,6 +231,13 @@ class ResponseGuard:
         if self.floor is None:
             return None
         required = delay_for(info["discharge_w"])
+        if self.placement:
+            # On AC-Out the plant preview also tests the phase transfer
+            # after the step. Recover sooner while PV can replace DC draw.
+            if sample.position == 1 and info["discharge_w"] >= 200:
+                required = 3 if info["discharge_w"] >= self.rating * 0.02 else 5
+            elif sample.position == 2 and info["discharge_w"] >= self.rating * 0.02:
+                required = 3
         self.history.append((required, room))
         info.update(hold_s=required, action="hold")
         if request is None:
@@ -138,14 +247,32 @@ class ResponseGuard:
                 continue
             window = list(self.history)[-seconds - 1 :]
             if all(delay <= seconds for delay, _ in window):
-                allowed = min(self.floor, limit + min(w for _, w in window))
+                target = self.floor
+                if self.placement and sample.position == 2 and seconds == 3:
+                    # Dampen alternation between small and large upstream
+                    # requests. Both requests must authorize a rise and the
+                    # latest request is always a hard upper bound.
+                    target = (self.floor + request) // 2
+                allowed = min(target, limit + min(w for _, w in window))
+                # An earlier observation or the ESS request can select a
+                # smaller step. Check that exact step with the current targets.
+                step = allowed - limit
+                if (
+                    self.placement
+                    and sample.position == 1
+                    and step < room
+                    and placement_room(sample, step, self.rating) != step
+                ):
+                    self.reset()
+                    info["action"] = "no-margin"
+                    return limit
                 info.update(hold_s=seconds, action="raise")
                 self.reset()
                 # A bounded step can leave part of this request outstanding.
                 # Require fresh measurements for the new limit and another
                 # ESS request before releasing any of that remainder.
                 if allowed < request:
-                    self.context = (*context[:3], allowed)
+                    self.context = (*context[:3], allowed, *context[4:])
                     self.last_request = now
                     self.floor = request
                 return allowed

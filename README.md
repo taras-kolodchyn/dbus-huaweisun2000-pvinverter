@@ -697,6 +697,41 @@ In one 78 s AC-In 2 Per Phase comparison at 5%/s, all six runs had the same seco
 
 In separate 158 s Per Phase comparisons, switching from 30 s to adaptive reduced battery discharge from 259.72 to 172.04 Wh on AC-In 2 and from 31.79 to 18.97 Wh on AC-Out. Net export was unchanged within each pair. AC-In 2 was still drawing 2.13 kW from the battery at the end. In a 78 s Total comparison, L1 export increased from 18.95 to 19.05 Wh despite identical net export. These are examples from the synthetic site, not settings for an installation.
 
+##### Compare AC-In 2 and AC-Out rise policies
+
+Use `--rise-hold placement` with `--quattro` in the private controller lab. The planner picks the policy from the modeled PV position. This option only affects the offline experiment. The default remains 30 s.
+
+```bash
+for position in 1 2; do
+  for hold in adaptive placement; do
+    run_pv_controller --quattro --position "$position" --mode 2 --gradient 5 \
+      --rise-hold "$hold" --seconds 158 --trace
+  done
+done
+```
+
+Both policies retain the adaptive checks above. The placement experiment also reconstructs the current flow from synchronous VE.Bus data and compares it with observed AC input, grid and battery power. Missing or inconsistent measurements clear the rise history. A change of active input restarts observation. The trace reports `placement_room_w` at a settled limit and `invalid-placement` for a failed consistency check.
+
+| PV connection | Additional check before raising the limit | Observation window for a 30 kW model |
+| --- | --- | --- |
+| AC-In 2 (position 2) | Require input 2. Bound the step by both measured VE.Bus input and commanded input after subtracting PV and the grid target. Total uses their respective sums. Per Phase uses three times each minimum. | From 600 W of overlapping discharge, use 3 s and average the lowest pending and latest ESS requests to smooth alternating demands. The latest request caps every rise. Below 600 W use the adaptive schedule. |
+| AC-Out (position 1) | Reconstruct downstream loads and preview the three converters sharing a DC bus with zero charge allowance. Reduce the proposed step until predicted import meets the selected Total or Per Phase target. | Use 3 s from 600 W, 5 s from 200 W and 30 s below 200 W. |
+
+The paired 158 s Per Phase runs below used matching request times and identical first two requests within each pair. The first request arrived at 5 s. The site started at 12 kW PV with 2 / 3 / 4 kW loads. Values show adaptive → placement in Wh.
+
+| Connection | Ramp | Battery discharge | Net export | Sum of phase exports |
+| --- | ---: | ---: | ---: | ---: |
+| AC-In 2 | 0.5%/s | 53.20 → 51.52 | 12.833 → 12.833 | 15.172 → 15.172 |
+| AC-Out | 0.5%/s | 35.54 → 33.86 | 12.750 → 12.750 | 15.072 → 14.016 |
+| AC-In 2 | 5%/s | 163.70 → 145.11 | 5.417 → 5.417 | 5.938 → 5.938 |
+| AC-Out | 5%/s | 18.12 → 12.53 | 5.404 → 5.404 | 5.477 → 5.477 |
+
+AC-In 2 still drew 0.83 kW from the battery at the end of the 5%/s run. In an earlier 5%/s comparison with the first request at 4 s, discharge fell from 172.04 to 157.10 Wh on AC-In 2 and from 18.97 to 12.99 Wh on AC-Out. These transients depend on request timing and the depth of the initial cut. Compare policies within a pair only.
+
+In a separate 78 s AC-In 2 Total pair at 5%/s, discharge fell from 14.10 to 10.70 Wh while L1 export rose from 18.694 to 18.765 Wh. The aggregate export remained 4.583 Wh.
+
+The prediction assumes unchanged loads and VE.Bus targets during the step. It cannot prevent startup export or anticipate a sudden load drop. With `--zero` and a 5%/s ramp, all four placement and regulation combinations exported 28.33 Wh before PV reached zero. The controller requested zero and the planner made no rises. These grid-connected simulations do not validate island operation or hardware protection.
+
 #### Smart Dongle emulator
 
 Add `--modbus` to send the simulated service's commands through the [local Smart Dongle emulator](tools/simulate_smart_dongle.py). It pairs a TCP client and server on an ephemeral port on `127.0.0.1` and closes the listener before exchanging frames. It takes no host, port or GX settings. The only writable destination is the paired in-memory model. Each virtual second the test client reads power and limit with FC03 and sends any proposed watt command with FC16.

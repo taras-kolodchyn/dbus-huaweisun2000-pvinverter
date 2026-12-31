@@ -13,7 +13,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from dbus_huaweisun2000_pvinverter.power_limiter import PowerLimiter  # noqa: E402
 
-from ess_feedback import HOLDS, ResponseGuard  # noqa: E402
+from ess_feedback import ADAPTIVE_MODES, HOLDS, ResponseGuard  # noqa: E402
 from ess_watchdog import (  # noqa: E402
     ESS_TIMEOUT,
     DEVICE_TIMERS,
@@ -77,13 +77,13 @@ class VenusPlanner:
             raise ValueError("Release margin must be 0 to 5 seconds")
         if type(min_interval) is not int or not 1 <= min_interval <= 5:
             raise ValueError("Small-change interval must be 1 to 5 seconds")
-        if rise_hold != "adaptive" and (
+        if rise_hold not in ADAPTIVE_MODES and (
             type(rise_hold) is not int or rise_hold not in HOLDS
         ):
-            raise ValueError("Expected a supported rise hold or adaptive")
-        self.adaptive = rise_hold == "adaptive"
+            raise ValueError("Unsupported rise policy")
+        self.adaptive = rise_hold in ADAPTIVE_MODES
         self.hold = 0 if self.adaptive else rise_hold
-        self.guard = ResponseGuard(max_watts)
+        self.guard = ResponseGuard(max_watts, placement=rise_hold == "placement")
         self.limit = ceiling_watts
         self.release_margin = release_margin
         self.min_interval = min_interval
