@@ -1,0 +1,244 @@
+"""Reconstruct common one-second AC-Out inputs from local GX observations."""
+
+from collections import Counter
+from dataclasses import dataclass, replace
+from datetime import datetime, timezone
+import json
+
+from replay_victron_shadow import Strategy, inputs, number
+from simulate_home_day import Config, DAY, PV_RATING_W, profile
+
+CHARGE_W = 14000
+DISCHARGE_W = 16000
+PEAK_W = 14000
+
+
+@dataclass(frozen=True)
+class Point:
+    time: float
+    loads: tuple
+    pv: float
+    mppt: float
+    soc: float
+    charge: float
+    start: bool = False
+    grid: bool = True
+    position: int = 1
+    outside: tuple = (0, 0, 0)
+    target: int = 50
+    measured_grid: float | None = None
+    measured_battery: float | None = None
+
+
+def synthetic():
+    config = Config(
+        peak_w=PEAK_W, mppt_peak_w=4000, charge_w=CHARGE_W, discharge_w=DISCHARGE_W
+    )
+    for t, x in enumerate(profile(config)):
+        yield Point(
+            t,
+            x.loads,
+            x.available_w,
+            x.mppt_w,
+            config.start_soc,
+            CHARGE_W,
+            start=t == 0,
+            grid=x.grid,
+        )
+
+
+def reconstruct(now, sample, row):
+    """Keep signed upstream residuals outside the modeled converter outputs."""
+    _, pv, pair, _, gx, position = sample
+    if (
+        position not in (1, 2)
+        or gx["ActiveInput"] != 1
+        or pv["/Ac/MaxPower"] != PV_RATING_W
+    ):
+        return None
+    incoming = [gx[f"L{i}/InputPower"] for i in (1, 2, 3)]
+    outgoing = [gx[f"L{i}/OutputPower"] for i in (1, 2, 3)]
+    if not all(number(w) and abs(w) <= PV_RATING_W for w in incoming + outgoing):
+        return None
+    generation = pv["/Ac/Power"]
+    share = generation / 3
+    loads = tuple(w + (share if position == 1 else 0) for w in outgoing)
+    outside = tuple(
+        pair[f"L{i}/GridPower"] - w + (share if position == 2 else 0)
+        for i, w in enumerate(incoming, 1)
+    )
+    solar = row["MpptPower"]
+    if (
+        min(loads) < -1e-6
+        or sum(loads) > PV_RATING_W
+        or not 0 <= solar <= PV_RATING_W
+        or max(map(abs, outside)) > PV_RATING_W
+        or not 0 <= gx["GridSetpoint"] <= PV_RATING_W
+    ):
+        return None
+    # ChargeBudget is the remaining VE.Bus allowance after DC solar.
+    charge = min(
+        CHARGE_W, gx["Voltage"] * gx["ChargeCurrentLimit"], solar + row["ChargeBudget"]
+    )
+    if gx["Soc"] == 100:
+        charge = 0
+    return Point(
+        now,
+        tuple(max(0, w) for w in loads),
+        generation,
+        solar,
+        gx["Soc"],
+        charge,
+        position=position,
+        outside=outside,
+        target=int(gx["GridSetpoint"]),
+        measured_grid=pair["GridPower"],
+        measured_battery=gx["BatteryPower"],
+    )
+
+
+class Capture:
+    """Stream eligible, adjacent intervals without filling missing time."""
+
+    def __init__(self, lines, windows=()):
+        self.lines = lines
+        self.windows = windows
+        self.first = self.last = None
+        self.samples = self.segments = self.seconds = 0
+        self.excluded = Counter()
+        self.states = Counter()
+        self.positions = Counter()
+        self.observed = Counter()
+        self.native = Strategy(None, 90)
+        self.pair = None
+
+    def decode(self, r):
+        now = r["timestamp"]
+        if type(r["version"]) is not int or r["version"] != 1:
+            raise ValueError("unknown version")
+        if (
+            not number(now)
+            or not 0 < now < 253402300800
+            or (self.last is not None and now <= self.last)
+        ):
+            raise ValueError("expected increasing capture timestamps")
+        sample = inputs(r)
+        earliest = min(now, sample[0], sample[3]) if sample else now
+        if any(now >= lo and (hi is None or earliest <= hi) for lo, hi in self.windows):
+            return None, "trial"
+        if r.get("error"):
+            return None, "bus-unavailable"
+        state = r["shadow"]["Victron/State"]
+        if state != "grid":
+            return None, state if isinstance(state, str) and state else "unavailable"
+        if sample is None:
+            return None, "unavailable"
+        # GX can change between meter polls. A given paired Huawei
+        # timestamp must still identify exactly one meter / PV observation.
+        stamp, _, pair, *_ = sample
+        if stamp == self.native.last_stamp and pair != self.pair:
+            return None, "pair-conflict"
+        self.pair = pair
+        row = self.native.step(now, sample, 0)
+        if row["State"] != "grid":
+            return None, row["State"]
+        p = reconstruct(now, sample, row)
+        return (p, "grid") if p else (None, "invalid-site")
+
+    def __iter__(self):
+        previous = held = None
+        reason = None
+        cursor = None
+        for n, line in enumerate(self.lines, 1):
+            try:
+                data = json.loads(line)
+                now = data["timestamp"]
+                gap = self.last is not None and number(now) and now - self.last > 5
+                if gap:
+                    self.native.reset()
+                point, status = self.decode(data)
+            except (
+                ValueError,
+                KeyError,
+                TypeError,
+                AttributeError,
+                OverflowError,
+            ) as e:
+                raise ValueError(f"Invalid capture at line {n} ({e})") from e
+            self.samples = n
+            self.states[status] += 1
+            if point is None and status != "recovering":
+                self.native.reset()
+            if self.first is None:
+                self.first = now
+            else:
+                excluded = None
+                if gap:
+                    excluded = "gap"
+                elif "trial" in (status, reason) or any(
+                    self.last < lo <= now for lo, _ in self.windows
+                ):
+                    excluded = "trial"
+                elif previous is None or point is None:
+                    excluded = reason if previous is None else status
+                elif previous.position != point.position:
+                    excluded = "topology"
+                if excluded is not None:
+                    if cursor is not None:
+                        self.excluded["fractional"] += self.last - cursor
+                    self.excluded[excluded] += now - self.last
+                    cursor = held = None
+                else:
+                    if cursor is None:
+                        cursor = self.last
+                        first_tick = True
+                    # Sample at the beginning of each whole second. A new GX
+                    # reading within that second is only used on the next tick.
+                    while cursor + 1 <= now:
+                        current = held or previous
+                        self.seconds += 1
+                        self.segments += int(first_tick)
+                        self.positions[current.position] += 1
+                        self.observed.update(
+                            dict(
+                                pv=current.pv,
+                                mppt=current.mppt,
+                                loads=sum(current.loads),
+                                outside=sum(current.outside),
+                                grid_import=max(0, current.measured_grid),
+                                export=max(0, -current.measured_grid),
+                                charge=max(0, current.measured_battery),
+                                discharge=max(0, -current.measured_battery),
+                            )
+                        )
+                        yield replace(current, time=cursor, start=first_tick)
+                        first_tick = False
+                        cursor += 1
+                        held = None
+                    if cursor < now and held is None:
+                        held = previous
+            self.last = now
+            previous, reason = point, status
+        if not self.samples:
+            raise ValueError("Empty capture")
+        if cursor is not None:
+            self.excluded["fractional"] += self.last - cursor
+
+    def report(self):
+        span = self.last - self.first
+        return dict(
+            source="shadow",
+            samples=self.samples,
+            span_s=span,
+            start_utc=datetime.fromtimestamp(self.first, timezone.utc).isoformat(),
+            end_utc=datetime.fromtimestamp(self.last, timezone.utc).isoformat(),
+            short_of_day_s=max(0, DAY - span),
+            compared_s=self.seconds,
+            segments=self.segments,
+            observed_wh={k: round(v / 3600, 5) for k, v in self.observed.items()}
+            or None,
+            position_seconds=dict(self.positions),
+            states=dict(self.states),
+            excluded_s=dict(self.excluded),
+            trial_windows=len(self.windows),
+        )

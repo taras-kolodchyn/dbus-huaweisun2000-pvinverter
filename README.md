@@ -1129,6 +1129,35 @@ Default JSON includes separate PV shortfalls during disconnection and while onli
 
 With `--island-pv`, the model stops issuing commands but leaves Huawei producing as its modeled limit expires. Excess and unmet energy are reported separately with zero grid flow. This stress case omits frequency response, voltage, protection and generator operation. It cannot establish whether an island remains stable or how production firmware will behave.
 
+### Home model with extended Shadow Mode import
+
+[house_twin.py](tools/house_twin.py) compares four policies in both Total and Per Phase. Each of the eight runs has its own battery state, inverter, limit and response history. The tool runs in memory with a local file or a synthetic day. It never connects to D-Bus, Modbus or a live recorder.
+
+```bash
+python3 -I -S tools/house_twin.py --synthetic > home.json
+python3 -I -S tools/house_twin.py --synthetic --gradient 5 --delay 2 > fast.json
+python3 -I -S tools/house_twin.py shadow.jsonl.gz > replay.json
+python3 -I -S tools/house_twin.py shadow.jsonl --trial-dir ./saved-trial --trace steps.jsonl > comparison.json
+```
+
+Use a **completed local copy** of the extended version 1 JSONL recording. Multi-member gzip is supported. The short CSV lacks phase, battery and charger data. The optional trial directory supplies a saved `controller.log` to exclude actual takeover intervals, including an open-ended takeover. Without this log, the tool cannot identify trial periods from the recording alone. The optional trace creates a new file with eight rows per second and can be large.
+
+#### Reading a replay
+
+- Start with `input.compared_s`, `span_s`, `segments` and `excluded_s`. A file with 86,400 evenly spaced observations spans 86,399 seconds. The tool integrates only whole seconds between qualified observations and never extends the final sample. It breaks continuity on gaps over five seconds, invalid telemetry, conflicting meter pairs, source changes and trials. It skips idle periods without paired generation, generator operation and islanding. A 24-hour recording can therefore cover much less than 24 hours of comparison.
+- Each continuous segment starts from the recorded SOC and a fresh modeled controller. SOC then evolves independently. `soc_end` belongs to the final segment. Energy totals cover all eligible segments. Missing hours have no entries. `hours[].start_s` is the UTC hour in Unix seconds for a recording or seconds from simulated midnight. Check each hour's `seconds` before comparing it with a full hour.
+- `input.observed_wh` integrates recorded flows and reconstructed demand over the same seconds. With no qualifying data it is `null` and runs report `available: false`. `results` models Huawei on AC-Out for every run. Recorded generation bounds available PV, so the model cannot recover sunlight already lost to curtailment.
+- [Reconstruction](tools/house_profile.py) assumes equal Huawei output on three phases and grid on AC-In 2. For upstream Huawei, load equals VE.Bus output and the signed upstream residual is meter power minus VE.Bus input plus one third of Huawei power per phase. For AC-Out Huawei, add that share to VE.Bus output instead. The residual can include timing differences and other circuits. It affects reported site exchange only. The simulated control loop uses the three Quattro inputs.
+- Import and export split the signed sum of phases once per second. Separate phase exports can be much larger. `curtailed_wh` includes ramp and delay losses while online. `island_pv_off_wh` counts the separate outage loss. Check `unmet_wh`, `excess_wh`, peak export and `max_balance_error_w` alongside energy totals.
+
+#### Model assumptions
+
+The synthetic day uses the appliance and heating profile above, 14 kW peak Huawei availability, 4 kW peak DC solar and 87% initial SOC. During the half-hour outage Huawei is disconnected and each Quattro supplies its own phase. The model uses three 10 kVA / 8 kW converters at 95% efficiency and 16 US5000 modules. SOC uses 76.8 kWh nominal capacity. The 72.96 kWh usable reference is reported separately. A 20% modeled discharge floor and 14/16 kW net charge/discharge ceilings apply. Captured BMS and VE.Bus limits can further restrict charging, with DC solar counted once.
+
+The simulated ESS proposes a limit every five seconds. As in the grid-return experiments, the three input targets share a 625 W margin above the grid setpoint. The model assumes a 90 s timer with a retained limit, a two-second response delay and 0.5% of 30 kW per second by default. These are experiment settings. The simulation does not reproduce the Dynamic ESS schedule, establish register behaviour or validate electrical protection.
+
+`baseline` uses guarded control. `forecast` adds recovery prediction, `reserve` adds the adaptive margin and `adaptive` combines both. Ordinary validated meter feedback can raise a limit after recovery ends. The additional discharge allowance and predictive steps still require recovery evidence. Check `predictions` before attributing differences to the forecast. When it is zero the corresponding policies can produce identical results.
+
 ### Project layout
 
 - `src/dbus_huaweisun2000_pvinverter/` - packaged Python source

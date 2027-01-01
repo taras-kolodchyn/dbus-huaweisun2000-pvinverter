@@ -120,6 +120,7 @@ class PowerLimitModel:
         check_inputs=False,
         forecast=False,
         adaptive=False,
+        continuous_feedback=False,
     ):
         if check_inputs and not dongle_guard:
             raise ValueError("Input checks require guarded source recovery")
@@ -127,6 +128,13 @@ class PowerLimitModel:
             raise ValueError("Forecast requires checked source recovery")
         if type(adaptive) is not bool or (adaptive and not check_inputs):
             raise ValueError("Adaptive recovery requires checked source recovery")
+        if type(continuous_feedback) is not bool or (
+            continuous_feedback and not check_inputs
+        ):
+            raise ValueError(
+                "Continuous meter feedback requires checked source recovery"
+            )
+        self.continuous_feedback = continuous_feedback
         self.adaptive = None
         if adaptive:
             from ess_adaptive import AdaptiveRecovery
@@ -281,6 +289,18 @@ class PowerLimitModel:
                 self.grid_recovery = False
         self.paths[DIAG + "Recovering"] = self.grid_recovery
 
+    def checked_feedback(self, f, evidence, power):
+        return (
+            isinstance(f, Feedback)
+            and isinstance(f.ve, VEBus)
+            and f.valid(self.second, RATING)
+            and f.position == 1
+            and f.ve.active_input == 1
+            and f.ve.second == self.second
+            and f.pv == power
+            and f.grid == evidence.phases
+        )
+
     def grid_demand(self, snapshot, request, power, readback):
         evidence, f = snapshot.evidence, snapshot.feedback
         sup = self.supervisor
@@ -288,16 +308,7 @@ class PowerLimitModel:
         free = evidence.charge_w - evidence.mppt_reserve
         cap = min(RATING, evidence.load_cap_w + int(free))
         if self.adaptive:
-            if (
-                isinstance(f, Feedback)
-                and isinstance(f.ve, VEBus)
-                and f.valid(self.second, RATING)
-                and f.position == 1
-                and f.ve.active_input == 1
-                and f.ve.second == self.second
-                and f.pv == power
-                and f.grid == evidence.phases
-            ):
+            if self.checked_feedback(f, evidence, power):
                 cap = min(
                     cap, self.adaptive.observe(self.second, f, evidence, readback)
                 )
@@ -398,6 +409,12 @@ class PowerLimitModel:
         self.paths[DIAG + "RequestWatts"] = pending
         if self.forecast:
             self.forecast.observe(self.second, feedback, readback)
+        # A day-long grid run needs ordinary meter-based rises outside the
+        # short recovery window. No extra discharge credit or forecast fit.
+        if self.continuous_feedback and self.supply == "grid" and feedback is None:
+            f = snapshot.feedback
+            if self.checked_feedback(f, evidence, power):
+                feedback = f
         plan = sup.tick(
             self.second,
             request,

@@ -1,0 +1,373 @@
+"""Compare four offline AC-Out policies on the same synthetic or captured home."""
+
+import argparse
+from collections import Counter
+from contextlib import ExitStack
+import gzip
+import json
+from pathlib import Path
+import sys
+import zlib
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from house_profile import (  # noqa: E402
+    Capture,
+    CHARGE_W,
+    DISCHARGE_W,
+    PEAK_W,
+    PV_RATING_W,
+    DAY,
+    synthetic,
+)
+from shadow_daily import trial_windows  # noqa: E402
+from ess_feedback import Feedback, VEBus, grid_import  # noqa: E402
+from ess_telemetry import Evidence  # noqa: E402
+from quattro_balance import balance, CAPACITY_WS, DC_V, DISCHARGE_A  # noqa: E402
+from simulate_ac_coupling import INVERTER_W, PHASE_VA, NOMINAL_WH  # noqa: E402
+from simulate_dbus_power_limit import PowerLimitModel, Supply, DIAG  # noqa: E402
+from stress_grid_return import STRATEGIES  # noqa: E402
+
+HOUSE = dict(
+    huawei_w=PV_RATING_W,
+    synthetic_peak_w=PEAK_W,
+    quattros=3,
+    phase_va=PHASE_VA,
+    phase_w=INVERTER_W,
+    battery="Pylontech US5000",
+    modules=16,
+    nominal_wh=NOMINAL_WH,
+    usable_wh=NOMINAL_WH * 95 // 100,
+    reserve_soc=20,
+    charge_w=CHARGE_W,
+    discharge_w=DISCHARGE_W,
+    modeled_position="AC-Out",
+    request_period_s=5,
+    input_margin_w=625,
+    assumed_timer_s=90,
+    retained_limit=True,
+)
+
+
+class Run:
+    def __init__(self, mode, policy, gradient, delay):
+        self.mode = mode
+        self.policy = policy
+        self.gradient = gradient
+        self.delay = delay
+        self.energy = Counter()
+        self.hours = {}
+        self.counts = Counter(
+            segments=0, grid_s=0, island_s=0, commands=0, predictions=0
+        )
+        self.peaks = Counter()
+        self.reasons = Counter()
+        self.low = 100
+        self.high = 0
+        self.initial = None
+        self.model = None
+
+    def start(self, x):
+        self.model = None
+        self.soc = x.soc
+        self.ws = self.soc * CAPACITY_WS / 100
+        self.counts["segments"] += 1
+        if self.initial is None:
+            self.initial = x.soc
+        self.low = min(self.low, x.soc)
+        self.high = max(self.high, x.soc)
+
+    def control(self, x, flow, pv, charge, discharge, targets):
+        model = self.model
+        t = model.second + 1
+        ve = VEBus(
+            t, 1, flow.active_in, flow.output, targets, discharge, charge, x.mppt
+        )
+        f = Feedback(
+            t,
+            1,
+            self.mode,
+            pv,
+            x.pv if x.grid else 0,
+            flow.grid,
+            flow.battery,
+            x.target,
+            x.grid,
+            x.grid,
+            ve,
+        )
+        evidence = Evidence(
+            t,
+            (t,) * 3,
+            flow.grid,
+            sum(flow.grid),
+            sum(x.loads) - sum(flow.output),
+            t,
+            charge,
+            int(sum(x.loads)),
+            flow.mppt,
+            min(charge, x.mppt),
+        )
+        cap = max(0, int(pv + grid_import(self.mode, flow.grid) - x.target))
+        supply = Supply(
+            t, 1 if x.grid else 240, 1 if x.grid else 240, True, 0, cap, evidence, f
+        )
+        if x.grid and t % HOUSE["request_period_s"] == 1:
+            # Common proposal schedule. Each simulated bank supplies its own CCL.
+            model.request(
+                min(
+                    PV_RATING_W,
+                    max(
+                        0,
+                        int(
+                            grid_import(self.mode, x.loads)
+                            + max(0, charge - x.mppt)
+                            - x.target
+                        ),
+                    ),
+                )
+            )
+        model.step(supply=supply, available=x.pv if x.grid else 0)
+        p = model.paths
+        if p[DIAG + "Evidence"] != "valid":
+            raise ValueError(
+                f"Invalid modeled observation at {x.time}: {p[DIAG+'Evidence']}"
+            )
+        cmd = p[DIAG + "CommandWatts"]
+        if cmd is not None:
+            self.counts["commands"] += 1
+            if cmd > p[DIAG + "ReadbackWatts"]:
+                req = p[DIAG + "RequestWatts"]
+                if (
+                    not x.grid
+                    or req is None
+                    or cmd > min(req, p[DIAG + "RecoveryCapWatts"])
+                ):
+                    raise ValueError(f"Unrequested model rise at {x.time}")
+        self.counts["predictions"] += int(model.prediction is not None)
+        if model.adaptive:
+            self.reasons[p[DIAG + "ForecastReason"]] += 1
+        return cmd
+
+    def step(self, x, trace):
+        if x.start or self.initial is None:
+            self.start(x)
+        if x.grid and not x.pv:
+            self.model = None
+        elif self.model is None:
+            self.model = PowerLimitModel(
+                continuous_feedback=True,
+                source_policy=True,
+                dongle_guard=True,
+                check_inputs=True,
+                forecast=self.policy in ("forecast", "adaptive"),
+                adaptive=self.policy in ("reserve", "adaptive"),
+                available=x.pv if x.grid else 0,
+                gradient=self.gradient,
+                response_delay=self.delay,
+                retained_limit=HOUSE["retained_limit"],
+                device_ttl=HOUSE["assumed_timer_s"],
+            )
+        # A simulated disconnection removes Huawei during the island interval.
+        pv = min(x.pv, self.model.inverter.power) if x.grid and self.model else 0
+        charge = min(CHARGE_W, x.charge, max(0, CAPACITY_WS - self.ws))
+        discharge = min(
+            DISCHARGE_W,
+            DC_V * DISCHARGE_A,
+            max(0, self.ws - CAPACITY_WS * HOUSE["reserve_soc"] / 100),
+        )
+        targets = (
+            ((x.target + HOUSE["input_margin_w"]) / 3,) * 3 if x.grid else (0,) * 3
+        )
+        flow = balance(
+            # With no shared grid, each converter must supply its own phase.
+            self.mode if x.grid else 2,
+            1,
+            x.loads,
+            pv,
+            targets,
+            discharge,
+            charge=charge,
+            mppt=x.mppt,
+        )
+        cmd = (
+            self.control(x, flow, pv, charge, discharge, targets)
+            if self.model
+            else None
+        )
+        self.ws += flow.battery
+        self.soc = 100 * self.ws / CAPACITY_WS
+        self.low = min(self.low, self.soc)
+        self.high = max(self.high, self.soc)
+        self.counts["grid_s" if x.grid else "island_s"] += 1
+        phases = (
+            tuple(a + b for a, b in zip(flow.grid, x.outside)) if x.grid else (0,) * 3
+        )
+        net = sum(phases)
+        unmet = excess = 0
+        if not x.grid:
+            unmet = sum(max(0, w) for w in flow.grid)
+            excess = sum(max(0, -w) for w in flow.grid)
+        error = (
+            net
+            + pv
+            + flow.mppt
+            + unmet
+            - sum(x.loads)
+            - sum(x.outside)
+            - flow.loss
+            - flow.battery
+            - excess
+        )
+        if abs(error) > 1e-5:
+            raise ValueError("Home AC/DC imbalance")
+        watts = dict(
+            pv_available=x.pv,
+            pv=pv,
+            curtailed=x.pv - pv if x.grid else 0,
+            island_pv_off=x.pv if not x.grid else 0,
+            mppt_available=x.mppt,
+            mppt=flow.mppt,
+            loads=sum(x.loads),
+            outside=sum(x.outside),
+            grid_import=max(0, net),
+            export=max(0, -net),
+            charge=max(0, flow.battery),
+            discharge=max(0, -flow.battery),
+            loss=flow.loss,
+            unmet=unmet,
+            excess=excess,
+        )
+        for i, w in enumerate(phases, 1):
+            watts[f"l{i}_export"] = max(0, -w)
+        self.energy.update(watts)
+        hour = int(x.time // 3600) * 3600
+        if hour not in self.hours:
+            self.hours[hour] = Counter()
+        bucket = self.hours[hour]
+        bucket.update(watts)
+        bucket["seconds"] += 1
+        bucket["soc_end"] = self.soc
+        for k, w in (
+            ("export_peak_w", -net),
+            ("import_peak_w", net),
+            ("charge_peak_w", flow.battery),
+            ("discharge_peak_w", -flow.battery),
+            ("max_balance_error_w", abs(error)),
+        ):
+            self.peaks[k] = max(self.peaks[k], w)
+        if trace is not None:
+            p = self.model.paths if self.model else {}
+            row = dict(
+                time=x.time,
+                mode=self.mode,
+                policy=self.policy,
+                segment=self.counts["segments"],
+                loads=x.loads,
+                outside=x.outside,
+                available_w=x.pv,
+                pv_w=pv,
+                mppt_w=flow.mppt,
+                battery_w=flow.battery,
+                soc=self.soc,
+                grid_w=phases if x.grid else None,
+                observed_grid_w=x.measured_grid,
+                observed_battery_w=x.measured_battery,
+                command=cmd,
+                reason=p.get(DIAG + "ForecastReason"),
+                reserve_w=p.get(DIAG + "ReserveWatts"),
+            )
+            print(json.dumps(row, allow_nan=False), file=trace)
+
+    def report(self):
+        if self.initial is None:
+            return dict(grid_s=0, island_s=0, segments=0, available=False)
+        return dict(
+            available=True,
+            **self.counts,
+            **self.peaks,
+            **{k + "_wh": round(v / 3600, 5) for k, v in self.energy.items()},
+            soc_start=self.initial,
+            soc_end=round(self.soc, 6),
+            soc_min=round(self.low, 6),
+            soc_max=round(self.high, 6),
+            reasons=dict(self.reasons),
+            hours=[
+                dict(
+                    start_s=t,
+                    seconds=b["seconds"],
+                    soc_end=round(b["soc_end"], 6),
+                    **{k + "_wh": round(b[k] / 3600, 5) for k in self.energy},
+                )
+                for t, b in self.hours.items()
+            ],
+        )
+
+
+def study(points, gradient=0.5, delay=2, trace=None):
+    runs = {
+        mode: {name: Run(i, name, gradient, delay) for name in STRATEGIES}
+        for i, mode in enumerate(("total", "per_phase"), 1)
+    }
+    for x in points:
+        for group in runs.values():
+            for run in group.values():
+                run.step(x, trace)
+    return {
+        mode: {name: r.report() for name, r in group.items()}
+        for mode, group in runs.items()
+    }
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    source = parser.add_mutually_exclusive_group(required=True)
+    source.add_argument("capture", type=Path, nargs="?")
+    source.add_argument("--synthetic", action="store_true")
+    parser.add_argument("--gradient", type=float, choices=(0.5, 5), default=0.5)
+    parser.add_argument("--delay", type=int, choices=range(11), default=2)
+    parser.add_argument("--trial-dir", type=Path)
+    parser.add_argument("--trace", type=Path)
+    args = parser.parse_args()
+    if args.synthetic and args.trial_dir:
+        parser.error("A trial log requires a capture")
+    try:
+        with ExitStack() as stack:
+            if args.capture:
+                opener = gzip.open if args.capture.suffix == ".gz" else open
+                lines = stack.enter_context(
+                    opener(args.capture, "rt", encoding="utf-8")
+                )
+                points = Capture(lines, trial_windows(args.trial_dir))
+            else:
+                points = synthetic()
+            trace = (
+                stack.enter_context(args.trace.open("x", encoding="utf-8"))
+                if args.trace
+                else None
+            )
+            results = study(points, args.gradient, args.delay, trace)
+            report = (
+                points.report()
+                if args.capture
+                else dict(source="synthetic", span_s=DAY, compared_s=DAY)
+            )
+            report["trial_log_supplied"] = bool(args.trial_dir)
+            print(
+                json.dumps(
+                    dict(
+                        house=HOUSE,
+                        input=report,
+                        gradient_pct_s=args.gradient,
+                        delay_s=args.delay,
+                        results=results,
+                    ),
+                    allow_nan=False,
+                    indent=2,
+                )
+            )
+    except (ValueError, OSError, EOFError, zlib.error, ArithmeticError) as exc:
+        parser.error(str(exc))
+
+
+if __name__ == "__main__":
+    main()
