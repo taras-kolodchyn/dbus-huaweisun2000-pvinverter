@@ -19,6 +19,7 @@ from house_profile import (  # noqa: E402
     DAY,
     synthetic,
 )
+from house_dispatch import Bill, Schedule, WEAR, dispatch  # noqa: E402
 from shadow_daily import trial_windows  # noqa: E402
 from ess_feedback import Feedback, VEBus, grid_import  # noqa: E402
 from ess_telemetry import Evidence  # noqa: E402
@@ -60,7 +61,7 @@ def house_supply(x, flow, f, charge):
         charge,
         int(sum(x.loads)),
         flow.mppt,
-        min(charge, x.mppt),
+        min(charge, x.mppt) if f.ve is None or f.ve.priority == "mppt" else 0,
     )
     cap = max(0, int(pv + grid_import(f.mode, flow.grid) - x.target))
     return Supply(
@@ -76,7 +77,12 @@ def house_supply(x, flow, f, charge):
 
 
 class Run:
-    def __init__(self, mode, policy, gradient, delay, floor=20):
+    def __init__(
+        self, mode, policy, gradient, delay, floor=20, schedule=None, priority="mppt"
+    ):
+        self.schedule = schedule
+        self.priority = priority
+        self.bill = Bill() if schedule else None
         self.floor = floor
         self.mode = mode
         self.policy = policy
@@ -87,8 +93,10 @@ class Run:
         self.counts = Counter(
             segments=0, grid_s=0, island_s=0, commands=0, predictions=0
         )
-        if policy == "responsive":
+        if policy in ("responsive", "anticipate"):
             self.counts["relaxed_s"] = 0
+        if policy == "anticipate":
+            self.counts.update(risk_s=0, predicted_stop_s=0, max_drop_estimate_w=0)
         self.peaks = Counter()
         self.reasons = Counter()
         self.low = 100
@@ -110,7 +118,15 @@ class Run:
         model = self.model
         t = model.second + 1
         ve = VEBus(
-            t, 1, flow.active_in, flow.output, targets, discharge, charge, x.mppt
+            t,
+            1,
+            flow.active_in,
+            flow.output,
+            targets,
+            discharge,
+            charge,
+            x.mppt,
+            self.priority,
         )
         f = Feedback(
             t,
@@ -136,7 +152,7 @@ class Run:
                         0,
                         int(
                             grid_import(self.mode, x.loads)
-                            + max(0, charge - x.mppt)
+                            + max(0, charge - supply.evidence.mppt_reserve)
                             - x.target
                         ),
                     ),
@@ -160,8 +176,15 @@ class Run:
                 ):
                     raise ValueError(f"Unrequested model rise at {x.time}")
         self.counts["predictions"] += int(model.prediction is not None)
-        if self.policy == "responsive":
+        if self.policy in ("responsive", "anticipate"):
             self.counts["relaxed_s"] += int(model.adaptive.relaxed)
+        if self.policy == "anticipate":
+            risk = model.adaptive.risk
+            self.counts["risk_s"] += int(risk.margin > 0)
+            self.counts["predicted_stop_s"] += int(risk.due)
+            self.counts["max_drop_estimate_w"] = max(
+                self.counts["max_drop_estimate_w"], risk.drop
+            )
         if model.adaptive:
             self.reasons[p[DIAG + "ForecastReason"]] += 1
         return cmd
@@ -177,9 +200,12 @@ class Run:
                 source_policy=True,
                 dongle_guard=True,
                 check_inputs=True,
-                forecast=self.policy in ("forecast", "adaptive", "responsive"),
-                adaptive=self.policy in ("reserve", "adaptive", "responsive"),
-                responsive=self.policy == "responsive",
+                forecast=self.policy
+                in ("forecast", "adaptive", "responsive", "anticipate"),
+                adaptive=self.policy
+                in ("reserve", "adaptive", "responsive", "anticipate"),
+                responsive=self.policy in ("responsive", "anticipate"),
+                anticipate=self.policy == "anticipate",
                 available=x.pv if x.grid else 0,
                 gradient=self.gradient,
                 response_delay=self.delay,
@@ -197,6 +223,13 @@ class Run:
         targets = (
             ((x.target + HOUSE["input_margin_w"]) / 3,) * 3 if x.grid else (0,) * 3
         )
+        goal = None
+        if self.schedule:
+            slot, remaining = self.schedule.at(x.time)
+            if x.grid:
+                goal, targets, discharge = dispatch(
+                    x, self.ws, slot, remaining, pv, charge, discharge
+                )
         flow = balance(
             # With no shared grid, each converter must supply its own phase.
             self.mode if x.grid else 2,
@@ -207,6 +240,7 @@ class Run:
             discharge,
             charge=charge,
             mppt=x.mppt,
+            priority=self.priority,
         )
         cmd = (
             self.control(x, flow, pv, charge, discharge, targets)
@@ -258,6 +292,8 @@ class Run:
         )
         for i, w in enumerate(phases, 1):
             watts[f"l{i}_export"] = max(0, -w)
+        if self.bill:
+            self.bill.tick(x, slot, remaining, watts, self.soc, goal)
         self.energy.update(watts)
         hour = int(x.time // 3600) * 3600
         if hour not in self.hours:
@@ -295,6 +331,15 @@ class Run:
                 reason=p.get(DIAG + "ForecastReason"),
                 reserve_w=p.get(DIAG + "ReserveWatts"),
             )
+            if self.bill:
+                row.update(goal_dc_w=goal, target_soc=slot.target_soc)
+            if self.policy == "anticipate":
+                risk = self.model.adaptive.risk if self.model else None
+                row.update(
+                    drop_estimate_w=risk.drop if risk else 0,
+                    predicted_stop=risk.due if risk else False,
+                    risk_margin_w=risk.margin if risk else 0,
+                )
             print(json.dumps(row, allow_nan=False), file=trace)
 
     def report(self):
@@ -302,6 +347,7 @@ class Run:
             return dict(grid_s=0, island_s=0, segments=0, available=False)
         return dict(
             available=True,
+            **(dict(dispatch=self.bill.report()) if self.bill else {}),
             **self.counts,
             **self.peaks,
             **{k + "_wh": round(v / 3600, 5) for k, v in self.energy.items()},
@@ -322,18 +368,51 @@ class Run:
         )
 
 
-def study(points, gradient=0.5, delay=2, trace=None, *, responsive=False, floor=20):
+def study(
+    points,
+    gradient=0.5,
+    delay=2,
+    trace=None,
+    *,
+    responsive=False,
+    floor=20,
+    anticipate=False,
+    schedule=None,
+    priority="mppt",
+):
     if type(floor) not in (int, float) or not 5 <= floor <= 100:
         raise ValueError("Expected a modeled SOC floor of 5 to 100 percent")
     policies = (*STRATEGIES, "responsive") if responsive else STRATEGIES
+    if anticipate:
+        policies = ("responsive", "anticipate")
+    if priority not in ("mppt", "ac"):
+        raise ValueError("Expected ac or mppt priority")
+    if schedule and any(slot.target_soc < floor for slot in schedule.slots):
+        raise ValueError("Target below discharge floor")
     runs = {
-        mode: {name: Run(i, name, gradient, delay, floor) for name in policies}
+        mode: {
+            name: Run(i, name, gradient, delay, floor, schedule, priority)
+            for name in policies
+        }
         for i, mode in enumerate(("total", "per_phase"), 1)
     }
+    all_runs = [r for group in runs.values() for r in group.values()]
+
+    def match_ends(last):
+        if schedule and last is not None:
+            price = schedule.at(last)[0].buy
+            highest = max(r.ws for r in all_runs)
+            for run in all_runs:
+                run.bill.match(highest - run.ws, price)
+
+    last = None
     for x in points:
-        for group in runs.values():
-            for run in group.values():
-                run.step(x, trace)
+        if x.start:
+            match_ends(last)
+        for run in all_runs:
+            run.step(x, trace)
+        last = x.time
+    match_ends(last)
     return {
         mode: {name: r.report() for name, r in group.items()}
         for mode, group in runs.items()
@@ -349,7 +428,11 @@ def main():
     parser.add_argument("--delay", type=int, choices=range(11), default=2)
     parser.add_argument("--trial-dir", type=Path)
     parser.add_argument("--trace", type=Path)
-    parser.add_argument("--responsive", action="store_true")
+    policies = parser.add_mutually_exclusive_group()
+    policies.add_argument("--responsive", action="store_true")
+    policies.add_argument("--anticipate", action="store_true")
+    parser.add_argument("--dess", type=Path)
+    parser.add_argument("--priority", choices=("ac", "mppt"), default="mppt")
     parser.add_argument("--soc-floor", type=float, default=HOUSE["reserve_soc"])
     args = parser.parse_args()
     if args.synthetic and args.trial_dir:
@@ -369,12 +452,16 @@ def main():
                 if args.trace
                 else None
             )
+            schedule = Schedule.read(args.dess, args.soc_floor) if args.dess else None
             results = study(
                 points,
                 args.gradient,
                 args.delay,
                 trace,
                 responsive=args.responsive,
+                anticipate=args.anticipate,
+                schedule=schedule,
+                priority=args.priority,
                 floor=args.soc_floor,
             )
             report = (
@@ -383,6 +470,11 @@ def main():
                 else dict(source="synthetic", span_s=DAY, compared_s=DAY)
             )
             report["trial_log_supplied"] = bool(args.trial_dir)
+            if schedule:
+                report["dispatch_slots"] = [vars(s) for s in schedule.slots]
+                report["wear_uah_kwh"] = WEAR
+            if schedule or args.priority != "mppt":
+                report["priority"] = args.priority
             print(
                 json.dumps(
                     dict(

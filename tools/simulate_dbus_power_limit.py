@@ -22,6 +22,8 @@ from simulate_venus_ess import (  # noqa: E402
 )
 from simulate_smart_dongle import LAB_SERIAL, private_dongle  # noqa: E402
 from ess_telemetry import AGREEMENT_W, Evidence, valid  # noqa: E402
+from ess_ownership import Ownership  # noqa: E402
+from ess_watchdog import Plan  # noqa: E402
 from ess_source_recovery import SourceRecovery  # noqa: E402
 from ess_feedback import Feedback, VEBus, ac_return_cap, placement_room  # noqa: E402
 
@@ -122,7 +124,14 @@ class PowerLimitModel:
         adaptive=False,
         continuous_feedback=False,
         responsive=False,
+        anticipate=False,
+        guard_owner=False,
     ):
+        if type(guard_owner) is not bool:
+            raise ValueError("Expected a boolean ownership guard")
+        self.ownership = (
+            Ownership(ceiling, confirmation_seconds) if guard_owner else None
+        )
         if check_inputs and not dongle_guard:
             raise ValueError("Input checks require guarded source recovery")
         if type(forecast) is not bool or (forecast and not check_inputs):
@@ -137,13 +146,15 @@ class PowerLimitModel:
             )
         if type(responsive) is not bool or (responsive and not adaptive):
             raise ValueError("Responsive reserve requires adaptive recovery")
+        if type(anticipate) is not bool or (anticipate and not responsive):
+            raise ValueError("Load drop prediction requires responsive reserve")
         self.continuous_feedback = continuous_feedback
         self.adaptive = None
         if adaptive:
             from ess_adaptive import AdaptiveRecovery
 
             self.adaptive = AdaptiveRecovery(
-                RATING, responsive, gradient, response_delay
+                RATING, responsive, gradient, response_delay, anticipate
             )
         self.prediction = None
         self.forecast = None
@@ -221,6 +232,8 @@ class PowerLimitModel:
             DIAG + "Transport": "memory",
             DIAG + "Result": "none",
         }
+        if self.ownership:
+            self.paths[DIAG + "Ownership"] = self.ownership.state
         if source_policy:
             self.paths[DIAG + "Supply"] = "unknown"
         if check_inputs:
@@ -248,7 +261,9 @@ class PowerLimitModel:
             finally:
                 self._dongle = None
 
-    def request(self, watts):
+    def request(self, watts, *, sender=None):
+        if self.ownership and not self.ownership.authorize(sender):
+            return False
         # The offline supervisor starts seeded with the assumed ceiling. Wait
         # for the first sample, and never queue work while recovery owns it.
         planner = self.supervisor.planner
@@ -486,7 +501,17 @@ class PowerLimitModel:
         feedback = None
         if sample_site is not None and online:
             feedback = sample_site(self.second, power, self.inverter.available)
-        if self.source_policy:
+        guard = self.ownership
+        if guard:
+            guard.observe(self.second, readback)
+        if guard and guard.blocked:
+            # Do not let timeout, renewal or a queued proposal overwrite a
+            # foreign value. This session only observes until it is closed.
+            self.pending = None
+            self.paths[DIAG + "RequestWatts"] = None
+            self.paths[DIAG + "FallbackState"] = "inhibited"
+            plan = Plan(None, None, guard.state)
+        elif self.source_policy:
             plan = self.source_step(
                 feedback if sample_site is not None else supply,
                 readback,
@@ -508,7 +533,9 @@ class PowerLimitModel:
             self.paths[DIAG + "FallbackState"] = self.supervisor.fallback_state
         planner = self.supervisor.planner
         ready = planner is not None and planner.online and not planner.blocked
-        self.paths[LIMIT] = readback if ready else None
+        self.paths[LIMIT] = (
+            readback if ready and not (guard and guard.blocked) else None
+        )
         self.paths[DIAG + "State"] = plan.state
         self.paths[DIAG + "TargetWatts"] = plan.target_watts
         self.paths[DIAG + "CommandWatts"] = plan.command_watts
@@ -543,6 +570,14 @@ class PowerLimitModel:
                     self.paths[LIMIT] = None
                     self.paths[DIAG + "State"] = blocked.state
                     self.paths[DIAG + "FallbackState"] = "protected"
+        if guard:
+            if command is not None:
+                guard.sent(self.second, command, result)
+            self.paths[DIAG + "Ownership"] = guard.state
+            if guard.blocked:
+                self.paths[LIMIT] = None
+                self.paths[DIAG + "State"] = guard.state
+                self.paths[DIAG + "FallbackState"] = "inhibited"
         self.paths[DIAG + "Result"] = result
         if self.forecast:
             self.forecast.sent(command, result)
@@ -616,11 +651,46 @@ def power_limit_lab(
         raise ValueError("Source recovery lab requires the AC-Out limit path")
     model = PowerLimitModel(**options)
 
+    hub = "com.victronenergy.hub4"
+    writer = None
+
+    def check_owner():
+        if model.ownership:
+            try:
+                owner = server.get_name_owner(hub)
+            except dbus.DBusException:
+                owner = None
+            model.ownership.update(owner)
+            if writer and not server.name_has_owner(writer):
+                model.ownership.stop("writer-lost")
+            if (
+                not model.ownership.blocked
+                and hasattr(site, "controller_sender")
+                and not site.controller_sender(owner, writer or owner)
+            ):
+                model.ownership.stop("unverified-controller")
+
     class LimitItem(VeDbusItemExport):
         # The standard setter skips equal writes and echoes new ones immediately.
-        @dbus.service.method(BUS_ITEM, in_signature="v", out_signature="i")
-        def SetValue(self, value):
-            accepted = model.request(unwrap_dbus_value(value))
+        @dbus.service.method(
+            BUS_ITEM, in_signature="v", out_signature="i", sender_keyword="sender"
+        )
+        def SetValue(self, value, sender=None):
+            nonlocal writer
+            check_owner()
+            guard = model.ownership
+            if guard and not guard.blocked:
+                # The pinned Qt controller publishes hub4 and writes limits on
+                # separate connections. Only its test fixture can attest both.
+                if hasattr(site, "controller_sender"):
+                    if not site.controller_sender(guard.owner, sender):
+                        guard.stop("foreign-sender")
+                    elif writer is not None and sender != writer:
+                        guard.stop("writer-replaced")
+                    else:
+                        writer = sender
+                        sender = guard.owner
+            accepted = model.request(unwrap_dbus_value(value), sender=sender)
             if site is not None:
                 site.request(model.second, value, accepted)
             return 0 if accepted else 2
@@ -659,6 +729,7 @@ def power_limit_lab(
 
         def poll():
             try:
+                check_owner()
                 model.step(
                     sample_site=site.sample if site is not None else None, **kwargs
                 )
@@ -690,6 +761,20 @@ def power_limit_lab(
     with private_bus() as address, model.loopback() if modbus else nullcontext():
         server = dbus.bus.BusConnection(address)
         client = dbus.bus.BusConnection(address)
+        if model.ownership:
+
+            def changed(name, old, new):
+                if name == hub:
+                    model.ownership.update(new or None)
+                elif name == writer and name != model.ownership.owner and not new:
+                    model.ownership.stop("writer-lost")
+
+            server.add_signal_receiver(
+                changed,
+                signal_name="NameOwnerChanged",
+                dbus_interface="org.freedesktop.DBus",
+                bus_name="org.freedesktop.DBus",
+            )
         loop = GLib.MainLoop()
         worker = threading.Thread(target=loop.run, daemon=True)
         try:

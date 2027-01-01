@@ -525,7 +525,78 @@ def check_slow_reads(address):
                 bus.close()
 
 
+def check_ownership():
+    """Independent bus connections and actual loopback counter evidence."""
+    hub = "com.victronenergy.hub4"
+    for fault in (
+        "foreign-sender",
+        "owner-lost",
+        "foreign-limit",
+        "writer-lost",
+        "writer-replaced",
+    ):
+
+        def register(address, client, server):
+            site.owner = dbus.bus.BusConnection(address)
+            site.owner.request_name(hub)
+            site.address = address
+            if fault.startswith("writer-"):
+                site.writer = dbus.bus.BusConnection(address)
+                site.controller_sender = lambda owner, sender: (
+                    owner == site.owner.get_unique_name()
+                    and sender in (owner, site.writer.get_unique_name())
+                )
+
+        site = SimpleNamespace(
+            register=register,
+            sample=lambda *args: None,
+            request=lambda *args: None,
+            publish=lambda model: None,
+            close=lambda: site.owner.close(),
+        )
+        with power_limit_lab(
+            site=site, guard_owner=True, modbus=True, retained_limit=True
+        ) as (item, step):
+            step()
+            bus = getattr(site, "writer", site.owner)
+            limit = dbus.Interface(bus.get_object(SERVICE, LIMIT), BUS_ITEM)
+            assert limit.SetValue(9000) == 0
+            step()
+            assert step()["accepted"] == 1
+            assert item(DIAG + "Ownership").GetValue() == "bound"
+            assert limit.SetValue(7000) == 0
+            if fault.startswith("writer-"):
+                limit = dbus.Interface(site.owner.get_object(SERVICE, LIMIT), BUS_ITEM)
+                if fault == "writer-replaced":
+                    assert limit.SetValue(7000) == 2
+                unique = site.writer.get_unique_name()
+                site.writer.close()
+                deadline = time.monotonic() + 2
+                while site.owner.name_has_owner(unique):
+                    assert time.monotonic() < deadline
+                    time.sleep(0.01)
+            elif fault == "foreign-sender":
+                assert item(LIMIT).SetValue(7000) == 2
+            elif fault == "owner-lost":
+                site.owner.release_name(hub)
+                step()
+                site.owner.close()
+                site.owner = dbus.bus.BusConnection(site.address)
+                site.owner.request_name(hub)
+                limit = dbus.Interface(site.owner.get_object(SERVICE, LIMIT), BUS_ITEM)
+            else:
+                step(dongle_event=("external-limit", 6200))
+            assert step()["accepted"] == 1, fault
+            assert item(DIAG + "Ownership").GetValue() == fault, fault
+            assert limit.SetValue(8000) == 2
+            assert unwrap_dbus_value(limit.GetValue()) is None
+            assert item(DIAG + "ReadbackWatts").GetValue() == (
+                6200 if fault == "foreign-limit" else 9000
+            )
+
+
 def main():
+    check_ownership()
     check_power_limit()
     check_dongle()
     with private_bus() as address:

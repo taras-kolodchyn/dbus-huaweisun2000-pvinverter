@@ -1154,7 +1154,7 @@ Use a **completed local copy** of the extended version 1 JSONL recording. Multi-
 
 The synthetic day uses the appliance and heating profile above, 14 kW peak Huawei availability, 4 kW peak DC solar and 87% initial SOC. During the half-hour outage Huawei is disconnected and each Quattro supplies its own phase. The model uses three 10 kVA / 8 kW converters at 95% efficiency and 16 US5000 modules. SOC uses 76.8 kWh nominal capacity. The 72.96 kWh usable reference is reported separately. A 20% modeled discharge floor and 14/16 kW net charge/discharge ceilings apply. Captured BMS and VE.Bus limits can further restrict charging, with DC solar counted once.
 
-The simulated ESS proposes a limit every five seconds. As in the grid-return experiments, the three input targets share a 625 W margin above the grid setpoint. The model assumes a 90 s timer with a retained limit, a two-second response delay and 0.5% of 30 kW per second by default. These are experiment settings. The simulation does not reproduce the Dynamic ESS schedule, establish register behaviour or validate electrical protection.
+The simulated ESS proposes a limit every five seconds. As in the grid-return experiments, the three input targets share a 625 W margin above the grid setpoint. The model assumes a 90 s timer with a retained limit, a two-second response delay and 0.5% of 30 kW per second by default. These are experiment settings. The default model has no Dynamic ESS schedule. The optional schedule experiment below uses explicit targets. Neither model establishes register behaviour or validates electrical protection.
 
 `baseline` uses guarded control. `forecast` adds recovery prediction, `reserve` adds the adaptive margin and `adaptive` combines both. Ordinary validated meter feedback can raise a limit after recovery ends. The additional discharge allowance and predictive steps still require recovery evidence. Check `predictions` before attributing differences to the forecast. When it is zero the corresponding policies can produce identical results.
 
@@ -1173,6 +1173,25 @@ python3 -IS tools/house_twin.py day.jsonl.gz --responsive --soc-floor 80 --trial
 - Under 3.5 kW of steady load, while discharging more than 200 W outside recovery, the controller can retain its rise hold across MPPT fluctuations within one 50 W band. Charge and discharge limits still have to match exactly. Every preview uses actual DC watts. A new ESS request and the current cap still limit any increase.
 
 On the synthetic day at 0.5%/s, two seconds of delay and an 80% floor, Total import changed from 19.01 to 18.15 kWh and Per Phase from 18.99 to 18.04 kWh. Total export increased from 18.09 to 18.85 Wh. The peak stayed at 4,003 W in both modes. At a 20% floor, both modes imported slightly more and finished with higher SOC. Compare MPPT, final SOC, phase flows, export peaks and command counts before interpreting an increase in Huawei yield.
+
+#### Anticipating load drops and replaying Dynamic ESS targets
+
+```bash
+python3 -IS tools/house_twin.py --synthetic --anticipate --soc-floor 80 \
+  --dess tools/house_schedule.json --priority mppt
+python3 -IS tools/house_twin.py --synthetic --anticipate --soc-floor 80 \
+  --dess tools/house_schedule.json --priority ac --gradient 5
+```
+
+These independent options apply to the in-memory model. Replace `--synthetic` with a completed local capture to use the same filtering and segment boundaries as the other house studies. The original policy set remains the default.
+
+- `--anticipate` compares just `responsive` and `anticipate` in both modes. Above 95% SOC the latter estimates the switchable three-phase load as three times the smallest phase if each carries at least 900 W. It scales the margin up to 35% of that estimate at full charge, rounded up in 250 W steps. Two comparable on/off cycles can raise that fraction to 75% near the predicted stop. The lead time includes the reduction ramp, delay and one ESS interval. After a drop of at least 2.4 kW near full charge, the model temporarily discounts AC charging while the inverter ramps down.
+- The heuristic uses past samples only. It can confuse independent loads with a compressor. Check `predicted_stop_s` (time in the learned window), `risk_s` (time with a nonzero risk margin), trace fields and lost PV. The example day never qualified for a learned window. A separate three-cycle fixture with 70 s on and 30 s off qualified for the last 27 s of the third run at 0.5%/s.
+- `--dess` follows a user-supplied schedule. [The example](tools/house_schedule.json) uses fictional buy/sell prices in UAH/kWh. Each slot ends at exclusive `end_s` from synthetic midnight or UTC midnight for recordings. Slots repeat daily through 86,400. Net DC power is paced towards `target_soc` over the remaining seconds. The floor, 14/16 kW limits, available load, modeled converters and charging evidence constrain the result. Surplus solar may overshoot the target. There is no scheduled battery sale. Island operation ignores the schedule. Check actual SOC at observed slot ends and `tracking_error_wh` against the constrained power goal.
+- `--priority mppt` reserves DC solar first. `--priority ac` prioritizes AC charging when both sources compete for limited headroom. Both use the same DC balance. This experiment does not import VRM settings or reproduce Victron's optimizer.
+- `dispatch.cost_uah` includes imports, export credits and 1.19 UAH per discharged DC kWh. For `matched_cost_uah` each segment ends with a virtual top-up to the highest ending SOC among runs in that invocation. The estimate uses 95% charging efficiency and the segment's last buy price. It does not change energy totals or assume that actual charging was possible. Compare within one invocation and check unmet load separately.
+
+On the synthetic example at 0.5%/s, 2 s delay, MPPT first and an 80% floor, Total peak export fell from 3,996 to 2,700 W and export from 17.57 to 7.73 Wh. Huawei yield fell by 130 Wh, MPPT supplied 96 Wh more and matched cost rose from 140.98 to 141.10 UAH. Per Phase had no material net export in either run. Final SOC was 83.67% against an 80% target. The example uses synthetic grid-connected inputs during the drop.
 
 #### Replay a house window with stock hub4control
 
@@ -1202,6 +1221,23 @@ The JSON summary includes startup. To isolate the 9 kW load drop at offset 45270
 | Per Phase | 5%/s | 7,430 W | 8 | 10.52 Wh |
 
 Controller timing can vary. A faster modeled response shortened export while the initial peak persisted. This grid-connected experiment cannot establish island safety or Huawei register behavior.
+
+#### Controller ownership on the private bus
+
+Add `--policy anticipate --guard-owner` to the house controller check to exercise the drop margin and ownership checks with the stock binary. The daily tariff schedule runs only in the in-memory study. Run `run_venus_test tests/integration/check_venus_ess.py` for competing clients, owner restart, a disappearing or replaced writer and an external limit on the loopback dongle.
+
+The pinned controller issued 23 requests in each of four isolated runs. The model accepted all 92. These 120 s synthetic runs used offset 45270, full initial SOC, an 80% floor, a 0.5%/s ramp and a 2 s delay. Export starts at the 9 kW drop at tick 32. PV yield covers the whole window including preparation. Results vary with controller timing.
+
+| Mode | Policy | Peak W | Seconds above 1 W | Export Wh | Huawei Wh |
+| --- | --- | ---: | ---: | ---: | ---: |
+| Total | responsive | 7,585 | 53 | 58.54 | 291.55 |
+| Total | anticipate | 4,783 | 34 | 24.51 | 239.27 |
+| Per Phase | responsive | 7,430 | 77 | 76.09 | 308.40 |
+| Per Phase | anticipate | 4,783 | 55 | 33.97 | 248.41 |
+
+The optional guard watches the unique owner of `com.victronenergy.hub4`. The pinned controller uses separate D-Bus connections to publish and to send limits. The fixture checks both process IDs against the launched child and binds the first verified writer. Loss or replacement of either connection, a foreign sender, an unexplained limit, communication loss after binding or an ambiguous command inhibits subsequent commands including renewals and fallback. Inspect `/Diagnostics/PowerLimit/Ownership` and `ReadbackWatts`. Reconnection cannot clear the latch within a run.
+
+An external limit could represent a local export controller, FusionSolar or another Modbus client. A register value cannot identify its author, detect all same-value interventions or prevent a race after the last read. The experiment gives no hardware guarantee. It adds no control path to the installed driver.
 
 ### Venus OS upgrade inventory
 

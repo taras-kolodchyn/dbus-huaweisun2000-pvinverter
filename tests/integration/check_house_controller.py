@@ -27,6 +27,7 @@ class HouseSite(Site):
         self.soc_floor = floor
         self.initial = self.input = self.profile_at(0)
         self.rows = []
+        self.process = None
 
     def profile_at(self, second):
         x = as_site_input(self.points[second])
@@ -68,30 +69,40 @@ class HouseSite(Site):
                 cap=p[DIAG + "RecoveryCapWatts"],
                 evidence=p[DIAG + "Evidence"],
                 state=p[DIAG + "State"],
+                ownership=p.get(DIAG + "Ownership"),
                 reserve=p.get(DIAG + "ReserveWatts"),
             )
         )
 
-    def verify_sender(self, proc):
-        senders = (
-            {s for s, _ in self.calls}
-            | self.phase_senders
-            | {self.client.get_name_owner(HUB)}
-        )
-        for name in senders:
-            pid = self.client.call_blocking(
-                "org.freedesktop.DBus",
-                "/org/freedesktop/DBus",
-                "org.freedesktop.DBus",
-                "GetConnectionUnixProcessID",
-                "s",
-                (name,),
-                timeout=2,
+    def controller_sender(self, owner, sender):
+        import dbus
+
+        if not self.process or self.process.poll() is not None:
+            return False
+        try:
+            return all(
+                self.client.call_blocking(
+                    "org.freedesktop.DBus",
+                    "/org/freedesktop/DBus",
+                    "org.freedesktop.DBus",
+                    "GetConnectionUnixProcessID",
+                    "s",
+                    (name,),
+                    timeout=2,
+                )
+                == self.process.pid
+                for name in (owner, sender)
             )
-            assert pid == proc.pid
+        except dbus.DBusException:
+            return False
+
+    def verify_sender(self):
+        owner = self.client.get_name_owner(HUB)
+        for name in {s for s, _ in self.calls} | self.phase_senders | {owner}:
+            assert self.controller_sender(owner, name)
 
 
-def check(points, mode, policy, gradient, floor):
+def check(points, mode, policy, gradient, floor, guard_owner=False):
     if not __debug__:
         raise RuntimeError("Lab assertions must be enabled")
     site = HouseSite(points, mode, floor)
@@ -101,10 +112,12 @@ def check(points, mode, policy, gradient, floor):
         source_policy=True,
         dongle_guard=True,
         check_inputs=True,
+        guard_owner=guard_owner,
         continuous_feedback=True,
-        adaptive=policy in ("reserve", "adaptive", "responsive"),
-        forecast=policy in ("forecast", "adaptive", "responsive"),
-        responsive=policy == "responsive",
+        adaptive=policy in ("reserve", "adaptive", "responsive", "anticipate"),
+        forecast=policy in ("forecast", "adaptive", "responsive", "anticipate"),
+        responsive=policy in ("responsive", "anticipate"),
+        anticipate=policy == "anticipate",
         available=site.initial.available,
         device_ttl=90,
         gradient=gradient,
@@ -113,13 +126,22 @@ def check(points, mode, policy, gradient, floor):
     ) as (item, step):
         step(available=site.initial.available)
         with controller(site.address) as proc:
+            site.process = proc
             start = time.monotonic()
             for t, x in enumerate(points[1:], 1):
                 time.sleep(max(0, start + t - time.monotonic()))
                 if proc.poll() is not None or time.monotonic() - start - t >= 1:
                     raise RuntimeError("Lost real-time controller or missed tick")
                 audit = step(available=int(x.pv))
-            site.verify_sender(proc)
+                if guard_owner and site.rows[-1]["ownership"] not in (
+                    "bound",
+                    "confirming",
+                ):
+                    site.verify_sender()
+                    raise AssertionError(
+                        (site.rows[-1], site.calls, site.client.get_name_owner(HUB))
+                    )
+            site.verify_sender()
             assert item(DIAG + "Transport").GetValue(timeout=2) == "loopback"
             site.verify_feedback()
     rows = site.rows
@@ -129,6 +151,11 @@ def check(points, mode, policy, gradient, floor):
     assert sum(r["command"] is not None for r in rows) == audit["accepted"]
     for r in rows:
         assert abs(r["error_w"]) < 1e-6 and 0 <= r["pv_w"] <= r["available_w"]
+        if guard_owner:
+            if r["t"] == 0:
+                assert r["ownership"] == "waiting-owner" and r["command"] is None
+                continue
+            assert r["ownership"] in ("bound", "confirming"), r
         assert r["evidence"] == "valid" and r["state"] not in (
             "conflict",
             "ac-stalled",
@@ -164,7 +191,14 @@ def main():
     parser.add_argument("--mode", type=int, choices=(1, 2), required=True)
     parser.add_argument(
         "--policy",
-        choices=("baseline", "forecast", "reserve", "adaptive", "responsive"),
+        choices=(
+            "baseline",
+            "forecast",
+            "reserve",
+            "adaptive",
+            "responsive",
+            "anticipate",
+        ),
         default="responsive",
     )
     parser.add_argument("--gradient", type=float, choices=(0.5, 5), default=0.5)
@@ -173,6 +207,7 @@ def main():
     parser.add_argument("--segment", type=int, default=1)
     parser.add_argument("--seconds", type=int, default=60)
     parser.add_argument("--trace", action="store_true")
+    parser.add_argument("--guard-owner", action="store_true")
     parser.add_argument(
         "--full", action="store_true", help="Start a synthetic window at 100% SOC"
     )
@@ -194,7 +229,7 @@ def main():
         else:
             points = replay_window(synthetic(start_soc=100 if a.full else 87), *window)
             report = dict(source="synthetic")
-        result = check(points, a.mode, a.policy, a.gradient, a.soc_floor)
+        result = check(points, a.mode, a.policy, a.gradient, a.soc_floor, a.guard_owner)
     except (ValueError, OSError, EOFError, zlib.error) as exc:
         parser.error(str(exc))
     if not a.trace:

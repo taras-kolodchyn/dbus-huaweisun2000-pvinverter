@@ -124,7 +124,10 @@ def responsive_reserve(
 
 
 class AdaptiveRecovery:
-    def __init__(self, rating, responsive=False, gradient=0.5, delay=2):
+    def __init__(
+        self, rating, responsive=False, gradient=0.5, delay=2, anticipate=False
+    ):
+        self.anticipate = anticipate
         self.responsive = responsive
         self.rate = rating * gradient / 100
         self.delay = delay
@@ -134,6 +137,7 @@ class AdaptiveRecovery:
         self.reset()
 
     def reset(self):
+        self.risk = DropRisk() if self.anticipate else None
         self.history.reset()
         self.loads.clear()
         self.window.clear()
@@ -194,6 +198,18 @@ class AdaptiveRecovery:
                 and f.battery < -200
                 and max(self.delay, self.history.lag, down["delay_s"] or 0) <= 5
             )
+            if self.risk:
+                margin = self.risk.observe(
+                    now,
+                    loads,
+                    f.soc,
+                    min(self.rate, down["w_per_s"] or self.rate),
+                    max(self.delay, down["delay_s"] or 0),
+                )
+                self.watts = max(self.watts, margin)
+                # Brief charging after a drop can vanish when SOC reaches 100%.
+                if now < self.risk.hold_until:
+                    absorbed = 0
         return max(0, int(e.load_cap_w + absorbed - self.watts))
 
     def diagnostics(self, reason):
@@ -202,3 +218,59 @@ class AdaptiveRecovery:
             reserve_w=self.watts,
             response={k: self.history.summary(k) for k in ("up", "down")},
         )
+
+
+class DropRisk:
+    """Recognize repeated balanced switching edges, without future samples."""
+
+    def __init__(self):
+        self.previous = self.on = self.size = None
+        self.cycles = deque(maxlen=2)
+        self.drop = self.margin = 0
+        self.hold_until = -1
+        self.due = False
+
+    def observe(self, now, loads, soc, rate, delay):
+        previous, self.previous = self.previous, loads
+        self.due = False
+        self.margin = 0
+        # Common demand is an upper estimate of a switchable balanced load.
+        self.drop = int(3 * min(loads)) if min(loads) >= 900 else 0
+        if previous is not None:
+            change = [a - b for a, b in zip(loads, previous)]
+            step = sum(change)
+            if min(map(abs, change)) >= 800 and max(change) - min(change) <= 200:
+                if step > 0:
+                    if self.on is not None or (
+                        self.size and abs(step - self.size) > 0.1 * self.size
+                    ):
+                        self.cycles.clear()
+                    self.on, self.size = now, step
+                elif self.on is not None:
+                    duration = now - self.on
+                    if (
+                        abs(step + self.size) <= 0.1 * self.size
+                        and 30 <= duration <= 7200
+                    ):
+                        self.cycles.append(duration)
+                    else:
+                        self.cycles.clear()
+                    self.on = None
+        if self.on is not None:
+            age = now - self.on
+            if age > 7200 or min(loads) < self.size / 3 - 200:
+                self.on = None
+                self.cycles.clear()
+            elif len(self.cycles) == 2 and max(self.cycles) <= 1.1 * min(self.cycles):
+                lead = ceil(self.size / rate + delay + 5)
+                self.due = min(self.cycles) - lead <= age <= max(self.cycles) + 5
+        if self.drop and type(soc) in (int, float) and 95 < soc <= 100:
+            # A learned window gets a stronger margin than a first-seen load.
+            fraction = 0.75 if self.due else 0.35
+            # Avoid restarting a delayed inverter ramp on every tiny SOC change.
+            self.margin = ceil(self.drop * fraction * (soc - 95) / 5 / 250) * 250
+        if previous and type(soc) in (int, float) and 95 < soc <= 100:
+            lost = sum(previous) - sum(loads)
+            if lost >= 2400:
+                self.hold_until = now + ceil(lost / rate + delay)
+        return self.margin
