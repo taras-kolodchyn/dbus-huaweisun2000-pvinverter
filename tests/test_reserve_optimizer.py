@@ -26,6 +26,158 @@ def test_fast_staircase_saves_discharge_without_higher_export_or_more_attempts(r
         assert after["recoveries"] == 0
 
 
+@pytest.mark.parametrize(
+    "hours,reserve,previous_ws,allowed_writes,allowed_export_ws",
+    [
+        (8, 25, 117091350, 905, 825600),
+        (8, 50, 101005000, 1068, 998400),
+        (25, 50, 684604250, 1230, 1057200),
+    ],
+)
+def test_recover_lost_rises_before_selection(
+    hours, reserve, previous_ws, allowed_writes, allowed_export_ws
+):
+    from simulate_write_budget import run
+
+    # Discharge from 03c8ffb, attempt and export ceilings from 7879bdb.
+    result = run("staircase", hours * 3600, recovery_percent=reserve)
+    trial = result["candidate"]
+    assert trial["discharge_ws"] <= previous_ws
+    assert trial["writes"] <= allowed_writes
+    assert trial["export_ws"] <= allowed_export_ws
+    assert trial["cap_above_request_count"] == 0
+    assert result["selected_policy"] == "candidate"
+    assert (trial["cycle_rises"] > 0) == (reserve == 25)
+
+
+@pytest.mark.parametrize("change", ["gap", "cloud", "rebound", "cut", "zero"])
+def test_cycle_plan_needs_matching_samples_and_cancels_on_change(change):
+    from simulate_write_budget import CycleRecovery
+    from write_budget import BatterySample, WriteBudget
+
+    budget = WriteBudget(hourly=120, daily=16, recovery_percent=25)
+    for i in range(15):
+        assert budget.admit(i, 30000 - i, 29999 - i)
+    policy = CycleRecovery(1500)
+    cycle = [11950] * 18 + [8950, 5950, 2950] + [0] * 3
+
+    def feed(tick, request, available=14000):
+        ms = 5000 * tick
+        budget.advance(ms)
+        sample = BatterySample(ms, 0, 0, available, request, request)
+        return policy.observe(sample, budget)
+
+    for i, watts in enumerate([0] + cycle * 2, start=1):
+        assert feed(i, watts) is None
+    for i in range(50, 56):
+        assert feed(i, 11950) is None  # No forecast in the rise hold.
+    assert feed(56, 11950) == 8700
+    t = 58 if change == "gap" else 57
+    watts = {"rebound": 13000, "cut": 3900, "zero": 0}.get(change, 11950)
+    assert feed(t, watts, 6000 if change == "cloud" else 14000) is None
+    assert feed(t + 1, 11950) is None
+
+
+@pytest.mark.parametrize(
+    "cycle,rate",
+    [
+        ([11950] * 18 + [8950, 5950, 2950, 0], 150),  # Slow ramp.
+        ([11950] * 6 + [8950, 5950, 2950, 0], 1500),  # Hold lasts the whole pulse.
+        ([11950] * 18 + [8950, 9050, 2950, 0], 1500),  # Rebound.
+        ([11950] * 18 + [8950, 5950, 250, 0], 1500),  # Rounds to zero.
+        ([11950] * 18 + [8350, 5950, 2950, 0], 1500),  # More than 3 kW.
+        ([11950] * 18 + [8950, 1950, 1650, 0], 900),  # Ramp spans two drops.
+        ([6050] * 18 + [3050, 2050, 1050, 0], 1500),  # Less energy per write.
+        ([11950] * 121 + [8950, 5950, 2950, 0], 1500),  # History bound.
+    ],
+)
+def test_cycle_plan_rejects_unsuitable_repetitions(cycle, rate):
+    from simulate_write_budget import CycleRecovery
+    from write_budget import BatterySample, WriteBudget
+
+    budget = WriteBudget(hourly=100, daily=16, recovery_percent=25)
+    for i in range(15):
+        assert budget.admit(i, 30000 - i, 29999 - i)
+    policy = CycleRecovery(rate)
+    for tick, watts in enumerate([0] + cycle * 3, start=1):
+        ms = tick * 5000
+        budget.advance(ms)
+        sample = BatterySample(ms, 0, 0, 14000, watts, watts)
+        assert policy.observe(sample, budget) is None
+
+
+def test_restart_relearns_cycles_and_never_bypasses_the_rise_hold(
+    tmp_path, monkeypatch
+):
+    import simulate_write_budget as sim
+    from write_budget import WriteBudget
+
+    commands = []
+    dispatch = sim.dispatch
+
+    def trace(budget, ms, cap, wish, renew, aware, sample):
+        value = dispatch(budget, ms, cap, wish, renew, aware, sample)
+        if value is not None:
+            commands.append((ms // 1000, value))
+        return value
+
+    monkeypatch.setattr(sim, "dispatch", trace)
+
+    # A small daily allowance creates pressure after two complete cycles.
+    def replay(restart):
+        commands.clear()
+        return sim.replay(
+            "staircase",
+            430,
+            1500,
+            WriteBudget(hourly=120, daily=16, recovery_percent=25),
+            optimize=True,
+            restart_at=restart,
+            checkpoint=tmp_path / "state" if restart is not None else None,
+        )
+
+    assert replay(None)["cycle_rises"] == 1
+    assert commands[-2:] == [(375, 0), (420, 8700)]
+    assert replay(380)["cycle_rises"] == 0
+    assert commands[-2:] == [(375, 0), (420, 11700)]
+
+
+def test_cycle_pressure_respects_exact_boundaries_and_expiring_attempts():
+    from write_budget import DAY, WriteBudget
+
+    budget = WriteBudget(hourly=120, daily=16, recovery_percent=25)
+    for i in range(15):
+        assert budget.admit(i, 30000 - i, 29999 - i)
+    assert not budget.cycle_pressure(0, 5)
+    assert not budget.cycle_pressure(120001, 5)
+    assert budget.cycle_pressure(120000, 5)
+    budget.advance(DAY - 120000)
+    assert not budget.cycle_pressure(120000, 5)
+    assert budget.status()["day"] == 15
+
+
+def test_post_overrun_conservation_ends_after_one_hour():
+    from write_budget import DAY, HOUR, WriteBudget
+
+    budget = WriteBudget(hourly=30, daily=32)
+    for i in range(9):
+        assert budget.admit(i, 29999, 29999, renew=True)
+    for i in range(1, 25):
+        assert budget.admit(DAY - 200000 + i, 29999, 29999, renew=True)
+    budget.advance(DAY - 1)
+    assert budget.should_conserve()
+    budget.advance(DAY)
+    assert budget.should_conserve()
+    # Leave room in the new day without letting the history go idle.
+    for i in range(1, 7):
+        assert budget.admit(DAY + 550000 * i, 29999, 29999, renew=True)
+    budget.advance(DAY + HOUR - 2)
+    assert budget.status()["day"] == 30
+    assert budget.should_conserve()
+    budget.advance(DAY + HOUR - 1)
+    assert not budget.should_conserve()
+
+
 def test_reserve_goes_to_longer_loads_when_short_and_long_cycles_compete():
     from simulate_write_budget import run
 
@@ -166,6 +318,27 @@ def test_unused_reserve_never_costs_a_premature_fast_cut(seconds, reserve):
     assert data["optimized"] == data["battery_aware"]
 
 
+@pytest.mark.parametrize("reserve", [67, 75, 78, 94, 100])
+def test_daily_overrun_alone_cannot_trigger_unproductive_cuts(reserve):
+    from simulate_write_budget import replay
+    from write_budget import WriteBudget
+
+    baseline, trial = (
+        replay(
+            "staircase",
+            90000,
+            1500,
+            WriteBudget(recovery_percent=reserve),
+            battery_aware=True,
+            optimize=optimize,
+        )
+        for optimize in (False, True)
+    )
+    assert baseline["deferred"] > 0
+    assert trial["discharge_ws"] <= baseline["discharge_ws"]
+    assert trial["writes"] <= baseline["writes"]
+
+
 def test_ending_during_conservation_does_not_claim_a_future_saving():
     from simulate_write_budget import run
 
@@ -186,10 +359,13 @@ def test_daily_fill_alone_cannot_justify_a_costly_cut():
         assert budget.admit(i * 900000, 30000 - i, 29999 - i)
     assert budget.reserve_pressure(percent=75)
     assert not budget.should_conserve()
-    # A new burst would exhaust the daily allowance in the next interval.
-    for i in range(12, 15):
-        assert budget.admit(10000000 + i, 30000 - i, 29999 - i)
+    # Repeating three recent attempts would exceed the two remaining slots.
+    for i in range(12, 14):
+        assert budget.admit(9900000 + i, 30000 - i, 29999 - i)
     assert budget.should_conserve()
+    # One slot cannot cover both the cut and the subsequent increase.
+    assert budget.admit(9900014, 29986, 29985)
+    assert not budget.should_conserve()
 
 
 @pytest.mark.parametrize("window", [3600000, 86400000])

@@ -37,6 +37,7 @@ SCENARIOS = (
 DISCHARGE_LIMIT = 16000
 GRID_TARGET = 50
 SAMPLE_S = SAMPLE_MS // 1000
+RISE_HOLD_S = 30
 STEP_W = 300
 MAX_EARLY_CUT_W = RATING // 10
 SMALL_RISE_W = 2000
@@ -87,6 +88,91 @@ class FallingRequests:
             ):
                 return last[3]
         return request
+
+
+class CycleRecovery:
+    """Share scarce attempts across repeated loads that return to zero."""
+
+    def __init__(self, rate: int) -> None:
+        self._rate = rate
+        self._last: int | None = None
+        self._zero = False
+        self._cycle: list[int] = []
+        self._history: deque[list[int]] = deque(maxlen=2)
+        self._plan: int | None = None
+
+    def _plateau_energy(self, limit: int, seconds: int) -> int:
+        """Delivered watt-seconds from rest, including the one-second ramp."""
+        ramp = min(seconds, (limit - 1) // self._rate)
+        return self._rate * ramp * (ramp + 1) // 2 + limit * (seconds - ramp)
+
+    def _choose(self, budget: WriteBudget) -> int | None:
+        if (
+            len(self._history) != 2
+            or self._history[0] != self._history[1]
+            or self._cycle != self._history[0][: len(self._cycle)]
+        ):
+            return None
+        cycle = self._history[0]
+        # A high plateau, one sample per descending level, then zero.
+        drop = next(i for i, value in enumerate(cycle) if value != cycle[0])
+        levels = [cycle[0], *cycle[drop : cycle.index(0)], 0]
+        steps = [w // STEP_W * STEP_W for w in levels]
+        if not 4 <= len(steps) <= 5 or any(
+            not 0 < a - b <= self._rate * SAMPLE_S for a, b in zip(steps, steps[1:])
+        ):
+            return None
+        if not budget.cycle_pressure(len(cycle) * SAMPLE_MS, len(steps)):
+            return None
+        full, first = steps[:2]
+        if full - first > MAX_EARLY_CUT_W:
+            return None
+        seconds = drop * SAMPLE_S - RISE_HOLD_S
+        if seconds * self._rate < full or levels[0] > DISCHARGE_LIMIT:
+            return None
+
+        # Count the rise, first drop, remaining positive cuts and zero.
+        # Budget for one grouped pair if there are two remaining cuts.
+        # Both ramps settle by the second drop. Credit the full rise with
+        # the whole first interval to avoid overstating partial relief.
+        writes = min(len(steps), 4)
+        partial_ws = self._plateau_energy(first, seconds) + first * SAMPLE_S
+        full_ws = self._plateau_energy(full, seconds) + levels[1] * SAMPLE_S
+        return first if partial_ws * writes > full_ws * (writes - 1) else None
+
+    def observe(self, sample: BatterySample, budget: WriteBudget) -> int | None:
+        """Return a ceiling only while the live request matches the learned prefix."""
+        request = sample.request
+        rising = self._zero and request > 0
+        if (
+            self._last != sample.ms - SAMPLE_MS
+            or sample.available < request
+            or (not rising and len(self._cycle) * SAMPLE_MS >= RENEWAL_MS)
+        ):
+            self._history.clear()
+            self._cycle = []
+            self._plan = None
+            rising = False
+        self._last = sample.ms
+        self._zero = request == 0
+        if rising:
+            if self._cycle:
+                self._history.append(self._cycle)
+            self._cycle = []
+            self._plan = None
+        elif not self._cycle:
+            return None
+        i = len(self._cycle)
+        self._cycle.append(request)
+        # Keep the original request throughout the hold. An abandoned
+        # forecast must never survive in the limiter's pending minimum.
+        if i * SAMPLE_S == RISE_HOLD_S and not sample.limit and not sample.output:
+            self._plan = self._choose(budget)
+        if self._plan is not None and (
+            i >= len(self._history[0]) or request != self._history[0][i] or not request
+        ):
+            self._plan = None
+        return self._plan
 
 
 class ReservePriority:
@@ -202,8 +288,10 @@ def replay(
     if optimize and (budget is None or reference is not None):
         raise ValueError("Reserve optimization requires a local write budget")
     battery_aware = battery_aware or optimize
-    limiter = PowerLimiter(RATING, step_watts=STEP_W)
+    limiter = PowerLimiter(RATING, step_watts=STEP_W, hold_seconds=RISE_HOLD_S)
     falling = FallingRequests()
+    recovery = CycleRecovery(rate)
+    cycle_rises = 0
     priority = ReservePriority(rate)
     held = peak_export = 0
     grouped = 0
@@ -225,14 +313,18 @@ def replay(
                 budget = WriteBudget.resume(
                     checkpoint, now_ms=tick * 1000, readback=cap
                 )
-            limiter = PowerLimiter(RATING, step_watts=STEP_W, fallback_watts=cap)
+            limiter = PowerLimiter(
+                RATING, step_watts=STEP_W, fallback_watts=cap, hold_seconds=RISE_HOLD_S
+            )
             falling = FallingRequests()
+            recovery = CycleRecovery(rate)
             held += priority.held
             priority = ReservePriority(rate)
         available, demand = conditions(scenario, tick)
         now_ms = tick * 1000
         request = max(0, demand - GRID_TARGET) if now_ms % SAMPLE_MS == 0 else None
         target = None
+        cycle_cap = None
         if upstream:
             if request is not None:
                 upstream.request(request, tick)
@@ -256,11 +348,14 @@ def replay(
                 conserve = False
                 if optimize and budget is not None:
                     budget.advance(now_ms)
-                    conserve = budget.should_conserve()
+                    cycle_cap = recovery.observe(sample, budget)
+                    conserve = budget.should_conserve() or cycle_cap is not None
                 proposed = falling.filter(
                     tick, request, min(cap, actual), rate, conserve=conserve
                 )
                 grouped += int(proposed != request)
+                if cycle_cap is not None:
+                    proposed = min(proposed, cycle_cap)
             wish = limiter.update(tick, proposed).limit_watts
             if optimize and sample is not None and budget is not None:
                 using_reserve = (
@@ -274,6 +369,8 @@ def replay(
         if request is not None and (target if target is not None else cap) > request:
             late += 1
         if target is not None:
+            if target > cap and target == cycle_cap:
+                cycle_rises += 1
             last = tick
             cap = target
             writes += 1
@@ -303,6 +400,7 @@ def replay(
         result["grouped_cuts"] = grouped
     if optimize:
         result["reserve_holds"] = held + priority.held
+        result["cycle_rises"] = cycle_rises
     return result
 
 

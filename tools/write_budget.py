@@ -72,6 +72,7 @@ class WriteBudget:
         self._day: deque[int] = deque()
         self._hour: deque[int] = deque()
         self._busy_hour = False
+        self._overrun_until = 0
         self._now = 0
         self._target = RATING
         self._resume_after = 0
@@ -116,6 +117,18 @@ class WriteBudget:
             or 100 * len(self._day) >= percent * day
         )
 
+    def cycle_pressure(self, duration_ms: int, attempts: int) -> bool:
+        """Would repeating the observed cycle fill the hour with little day left?"""
+        if not valid(duration_ms, RENEWAL_MS) or not duration_ms or not valid(attempts):
+            return False
+        hour, day = self._allowances()
+        expiring = bisect_right(self._day, self._now + duration_ms - DAY)
+        return (
+            self.recovery_percent > 0
+            and 4 * (len(self._day) - expiring) >= 3 * day
+            and attempts * HOUR >= duration_ms * hour
+        )
+
     def should_conserve(self) -> bool:
         """Track sustained hourly pressure or a shortage before the next rise."""
         hour, day = self._allowances()
@@ -123,19 +136,35 @@ class WriteBudget:
         recent = count - bisect_right(self._hour, self._now - RENEWAL_MS)
         if not recent:
             self._busy_hour = False
+            self._overrun_until = 0
             return False
+
+        # Mandatory renewals can hide earlier bursts during a long pause.
+        # Retain pressure for one hour only if the current hour or the
+        # hour rolling out of the daily window was actually busy.
+        if len(self._day) > day:
+            outgoing = bisect_right(self._day, self._now + HOUR - DAY)
+            if 4 * max(count, outgoing) > 3 * hour:
+                self._overrun_until = self._now + HOUR
+        if self._now < self._overrun_until and 4 * len(self._day) >= 3 * day:
+            return True
 
         # Require both a busy hour and evidence that saving slots matters.
         # Keep a margin of one recent interval to prevent rapid switching
         # when grouping itself brings traffic back below the threshold.
         if 4 * (count + recent) <= 3 * hour:
             self._busy_hour = False
-        elif 4 * count > 3 * hour and (
-            count >= hour
-            or recent * HOUR > hour * RENEWAL_MS
-            or 2 * len(self._day) >= day
-        ):
-            self._busy_hour = True
+        elif 4 * count > 3 * hour:
+            # Leave one renewal interval of capacity at the hourly rate
+            # before the daily midpoint. Exclude slots due to expire.
+            expiring = bisect_right(self._day, self._now + RENEWAL_MS - DAY)
+            projected = len(self._day) - expiring + hour * RENEWAL_MS // HOUR
+            if (
+                count >= hour
+                or recent * HOUR > hour * RENEWAL_MS
+                or 2 * projected >= day
+            ):
+                self._busy_hour = True
         if self._busy_hour:
             return True
         if not self.reserve_pressure(percent=75):
@@ -146,13 +175,13 @@ class WriteBudget:
         # that will expire. The actual rolling windows remain untouched.
         attempts = count - bisect_right(self._hour, self._now - RISE_DELAY_MS)
         end = self._now + RISE_DELAY_MS
-        return any(
-            len(entries) - bisect_right(entries, end - span) + attempts > limit
-            for entries, span, limit in (
-                (self._hour, HOUR, hour),
-                (self._day, DAY, day),
-            )
+        remaining = min(
+            hour - count + bisect_right(self._hour, end - HOUR),
+            day - len(self._day) + bisect_right(self._day, end - DAY),
         )
+        # Without room for both the cut and a rise, saving a single
+        # attempt cannot unblock the next recovery.
+        return 2 <= remaining < attempts
 
     def _can_recover(
         self, current: int, target: int, sample: BatterySample | None
