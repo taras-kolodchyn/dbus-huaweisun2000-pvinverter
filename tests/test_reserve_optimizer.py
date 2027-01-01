@@ -29,9 +29,10 @@ def test_fast_staircase_saves_discharge_without_higher_export_or_more_attempts(r
 @pytest.mark.parametrize(
     "hours,reserve,previous_ws,allowed_writes,allowed_export_ws",
     [
-        (8, 25, 117091350, 905, 825600),
-        (8, 50, 101005000, 1068, 998400),
-        (25, 50, 684604250, 1230, 1057200),
+        (8, 0, 150422950, 732, 658800),
+        (8, 25, 116548150, 902, 804000),
+        (8, 50, 100958500, 1062, 991200),
+        (25, 50, 684604250, 1220, 1042800),
     ],
 )
 def test_recover_lost_rises_before_selection(
@@ -39,15 +40,149 @@ def test_recover_lost_rises_before_selection(
 ):
     from simulate_write_budget import run
 
-    # Discharge from 03c8ffb, attempt and export ceilings from 7879bdb.
+    # Retain the lower discharge of 7879bdb and 145462f in each run,
+    # with the attempt and export ceilings of 145462f.
     result = run("staircase", hours * 3600, recovery_percent=reserve)
     trial = result["candidate"]
     assert trial["discharge_ws"] <= previous_ws
+    assert trial["discharge_ws"] < result["coarse"]["discharge_ws"]
     assert trial["writes"] <= allowed_writes
     assert trial["export_ws"] <= allowed_export_ws
+    assert trial["peak_export_w"] <= 3500
+    assert trial["hour_peak"] <= result["coarse"]["hour_peak"]
+    assert trial["day_peak"] <= min(allowed_writes, 1176)
     assert trial["cap_above_request_count"] == 0
     assert result["selected_policy"] == "candidate"
     assert (trial["cycle_rises"] > 0) == (reserve == 25)
+
+
+def test_paired_cuts_preserve_the_attempt_trace_and_leave_room_for_noise(monkeypatch):
+    import simulate_write_budget as sim
+
+    original = sim.conditions
+
+    def slightly_lower(name, tick):
+        pv, load = original(name, tick)
+        return pv, load - int(12250 <= tick < 12255)
+
+    monkeypatch.setattr(sim, "conditions", slightly_lower)
+    result = sim.run("staircase")
+    coarse, trial = result["coarse"], result["candidate"]
+    assert trial["paired_cuts"] > 0
+    assert trial["discharge_ws"] < coarse["discharge_ws"]
+    for key in ("writes", "cuts", "raises", "renewals", "hour_peak", "day_peak"):
+        assert trial[key] == coarse[key]
+    assert trial["export_ws"] <= coarse["export_ws"]
+    assert trial["peak_export_w"] <= coarse["peak_export_w"]
+    assert trial["cap_above_request_count"] == 0
+
+
+def test_pair_must_pay_for_the_zero_tail_and_fit_the_observed_peak():
+    from simulate_write_budget import paired_limits
+
+    history = [11950, 8950, 5950, 2950, 0]
+    assert paired_limits(history, 1500, 1400) == (8500, 2900)
+    assert paired_limits(history, 1500, 1399) is None
+    assert paired_limits(history, 150, 3500) is None  # Cannot settle.
+    # A shorter fall from the top ties the coarse run on both energies.
+    assert paired_limits([10350, *history[1:]], 1200, 3500) is None
+    assert paired_limits(history, 2600, 3500) is None  # Adds export.
+    assert paired_limits(history[:-1], 1500, 3500) is None
+    assert paired_limits(history[:-1] + [300], 1500, 3500) is None
+    assert paired_limits(history[:3] + [2750, 0], 1500, 3500) is None
+    assert paired_limits(history[:3] + [2650, 0], 1500, 3500) is None
+
+
+@pytest.mark.parametrize(
+    "change,expected",
+    [
+        ("match", 2900),
+        ("gap", 5700),
+        ("cloud", 5700),
+        ("unsettled", 2700),
+        ("pressure", 5700),
+        ("changed", 5400),
+        ("zero", 0),
+    ],
+)
+def test_second_cut_needs_fresh_confirmation(change, expected):
+    from simulate_write_budget import FallingRequests
+    from write_budget import BatterySample
+
+    history = FallingRequests()
+    for i, w in enumerate([11950, 8950, 5950, 2950, 0] * 2 + [11950]):
+        history.filter(5 * i, w, 11700, 1500)
+
+    def step(t, cap, request, output, pressure=True):
+        sample = BatterySample(t * 1000, cap, output, 14000, 0, request)
+        proposal = history.filter(t, request, output, 1500, conserve=pressure)
+        return history.refine(sample, proposal, 1500, 3500, pressure)
+
+    assert step(55, 11700, 8950, 11700) == 8500
+    tick = 65 if change == "gap" else 60
+    watts = {"changed": 5650, "zero": 0}.get(change, 5950)
+    actual = {"cloud": 4000, "unsettled": 8400}.get(change, 8500)
+    assert step(tick, 8500, watts, actual, change != "pressure") == expected
+    assert history.paired_cuts == int(change == "match")
+
+
+@pytest.mark.parametrize(
+    "restart,descent",
+    [
+        (None, [(12240, 8500), (12245, 2900)]),
+        (12241, [(12240, 8500), (12245, 5700), (12250, 2700)]),
+        (12246, [(12240, 8500), (12245, 2900)]),
+    ],
+)
+def test_restart_forgets_a_pending_pair_and_keeps_the_actual_limit(
+    monkeypatch, tmp_path, restart, descent
+):
+    import simulate_write_budget as sim
+    from write_budget import WriteBudget
+
+    commands = []
+    dispatch = sim.dispatch
+
+    def trace(budget, ms, cap, wish, renew, aware, sample):
+        value = dispatch(budget, ms, cap, wish, renew, aware, sample)
+        if value is not None and ms >= 12240000:
+            commands.append((ms // 1000, value))
+        return value
+
+    monkeypatch.setattr(sim, "dispatch", trace)
+    result = sim.replay(
+        "staircase",
+        12301,
+        1500,
+        WriteBudget(recovery_percent=50),
+        optimize=True,
+        restart_at=restart,
+        checkpoint=tmp_path / "state" if restart is not None else None,
+    )
+    assert commands == descent + [(12255, 0), (12300, 11700)]
+    assert result["peak_export_w"] == 3500
+    assert result["paired_cuts"] == int(restart != 12241)
+    assert result["cap_above_request_count"] == 0
+
+
+def test_unexpected_deeper_drop_gets_an_immediate_cut_and_keeps_the_previous_winner(
+    monkeypatch,
+):
+    import simulate_write_budget as sim
+
+    original = sim.conditions
+
+    def deeper(name, tick):
+        pv, load = original(name, tick)
+        return pv, load - 100 if 12250 <= tick < 12255 else load
+
+    monkeypatch.setattr(sim, "conditions", deeper)
+    result = sim.run("staircase")
+    assert result["candidate"]["cap_above_request_count"] == 0
+    assert result["candidate"]["cuts"] == result["coarse"]["cuts"] + 1
+    assert "writes" in result["rejected_by"]
+    assert result["selected_policy"] == "coarse"
+    assert result["optimized"] == result["coarse"]
 
 
 @pytest.mark.parametrize("change", ["gap", "cloud", "rebound", "cut", "zero"])

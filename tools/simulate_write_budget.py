@@ -44,6 +44,60 @@ SMALL_RISE_W = 2000
 EXTRA_HOLD_MS = 2 * SAMPLE_MS
 
 
+def floor_step(watts: int) -> int:
+    return watts // STEP_W * STEP_W
+
+
+def can_group(first: int, middle: int, low: int, rate: int) -> bool:
+    """Bound the extra reduction using the actual coarse dispatch levels."""
+    step = floor_step(middle) - floor_step(low)
+    return (
+        low >= STEP_W
+        and 0 < step <= min(MAX_EARLY_CUT_W, rate * SAMPLE_S)
+        and step <= floor_step(first) - floor_step(middle)
+    )
+
+
+def paired_limits(levels: list[int], rate: int, peak: int) -> tuple[int, int] | None:
+    """Move rounding slack between two cuts on a previously observed descent."""
+    if len(levels) != 5 or levels[-1] != 0:
+        return None
+    top, first, middle, low, _ = levels
+    start, upper, lower = floor_step(top), floor_step(first), floor_step(low)
+    # Keep another grid-target margin below the anticipated low request.
+    offset = low - lower - GRID_TARGET
+    high, bottom = upper - offset, lower + offset
+    if (
+        offset <= 0
+        or not can_group(first, middle, low, rate)
+        or high < middle
+        or start <= upper
+        or max(start - high, upper - lower, bottom) > rate * SAMPLE_S
+    ):
+        return None
+
+    # Both trajectories settle before the next decision. Spend only
+    # export already avoided within this descent, including the zero tail.
+    old = new = start
+    relief = avoided = 0
+    for request, before, after in zip(
+        levels[1:],
+        (upper, lower, lower, 0),
+        (high, bottom, bottom, 0),
+        strict=True,
+    ):
+        demand = request + GRID_TARGET if request else 0
+        for _ in range(SAMPLE_S):
+            old = max(old - rate, before)
+            new = max(new - rate, after)
+            avoided += max(0, old - demand) - max(0, new - demand)
+            if avoided < 0 or new - demand > peak:
+                return None
+            relief += min(DISCHARGE_LIMIT, max(0, request - old))
+            relief -= min(DISCHARGE_LIMIT, max(0, request - new))
+    return (high, bottom) if relief > 0 else None
+
+
 class FallingRequests:
     """Learn a short descending sequence from past requests only."""
 
@@ -51,6 +105,48 @@ class FallingRequests:
         self._history: deque[list[int]] = deque(maxlen=2)
         self._steps: list[int] = []
         self._last: int | None = None
+        self._pair: tuple[int, int] | None = None
+        self.paired_cuts = 0
+
+    def refine(
+        self, sample: BatterySample, proposed: int, rate: int, peak: int, conserve: bool
+    ) -> int:
+        """Refine two existing reductions. All rises retain the coarse grid."""
+        pair, self._pair = self._pair, None
+        ordinary = floor_step(proposed)
+        if ordinary <= sample.limit <= proposed:
+            # Keep an already dispatched fine cap inside its original bin.
+            return sample.limit
+        if (
+            not conserve
+            or len(self._history) != 2
+            or self._history[0] != self._history[1]
+            or sample.output != sample.limit
+            or sample.available < sample.request
+        ):
+            return ordinary
+        levels = self._history[-1]
+        if self._steps != levels[: len(self._steps)]:
+            return ordinary
+        if (
+            len(self._steps) == 2
+            and proposed == sample.request
+            and sample.limit == floor_step(levels[0])
+        ):
+            self._pair = paired_limits(levels, rate, peak)
+            if self._pair is not None:
+                return self._pair[0]
+        # The normal grouping rule must independently authorize the
+        # second cut on a fresh sample at the expected first limit.
+        if (
+            pair is not None
+            and len(self._steps) == 3
+            and sample.limit == pair[0]
+            and proposed == levels[3]
+        ):
+            self.paired_cuts += 1
+            return pair[1]
+        return ordinary
 
     def filter(
         self, tick: int, request: int, output: int, rate: int, *, conserve: bool = False
@@ -58,6 +154,7 @@ class FallingRequests:
         if self._last is None or tick != self._last + SAMPLE_S:
             self._history.clear()
             self._steps = []
+            self._pair = None
         self._last = tick
         if self._steps and request >= self._steps[-1]:
             if len(self._steps) > 1:
@@ -79,14 +176,13 @@ class FallingRequests:
                 return last[2 + ahead]
         # Under pressure trade at most one interval of the next observed
         # step for one fewer command. Never predict a fast drop to zero.
-        if conserve and len(last) > 3 and output >= request and last[3] >= STEP_W:
-            # Compare actual dispatch levels, including step rounding.
-            step = (request // STEP_W - last[3] // STEP_W) * STEP_W
-            if (
-                0 < step <= min(MAX_EARLY_CUT_W, rate * SAMPLE_S)
-                and step <= (last[1] // STEP_W - request // STEP_W) * STEP_W
-            ):
-                return last[3]
+        if (
+            conserve
+            and len(last) > 3
+            and output >= request
+            and can_group(last[1], request, last[3], rate)
+        ):
+            return last[3]
         return request
 
 
@@ -117,7 +213,7 @@ class CycleRecovery:
         # A high plateau, one sample per descending level, then zero.
         drop = next(i for i, value in enumerate(cycle) if value != cycle[0])
         levels = [cycle[0], *cycle[drop : cycle.index(0)], 0]
-        steps = [w // STEP_W * STEP_W for w in levels]
+        steps = [floor_step(w) for w in levels]
         if not 4 <= len(steps) <= 5 or any(
             not 0 < a - b <= self._rate * SAMPLE_S for a, b in zip(steps, steps[1:])
         ):
@@ -284,17 +380,22 @@ def replay(
     *,
     battery_aware: bool = False,
     optimize: bool = False,
+    refine_cuts: bool = True,
 ) -> dict[str, Any]:
     if optimize and (budget is None or reference is not None):
         raise ValueError("Reserve optimization requires a local write budget")
     battery_aware = battery_aware or optimize
-    limiter = PowerLimiter(RATING, step_watts=STEP_W, hold_seconds=RISE_HOLD_S)
+    # The candidate quantizes before the limiter so a paired reduction
+    # can retain watt precision without changing the hold or admission.
+    refine_cuts = optimize and refine_cuts
+    step = 1 if refine_cuts else STEP_W
+    limiter = PowerLimiter(RATING, step_watts=step, hold_seconds=RISE_HOLD_S)
     falling = FallingRequests()
     recovery = CycleRecovery(rate)
     cycle_rises = 0
     priority = ReservePriority(rate)
-    held = peak_export = 0
-    grouped = 0
+    held = peak_export = prior_peak = 0
+    grouped = paired = 0
     upstream = reference(RATING) if reference else None
     cap = RATING
     output = conditions(scenario, 0)[0]
@@ -314,8 +415,11 @@ def replay(
                     checkpoint, now_ms=tick * 1000, readback=cap
                 )
             limiter = PowerLimiter(
-                RATING, step_watts=STEP_W, fallback_watts=cap, hold_seconds=RISE_HOLD_S
+                RATING, step_watts=step, fallback_watts=cap, hold_seconds=RISE_HOLD_S
             )
+            paired += falling.paired_cuts
+            # Keep the peak for scoring only. Relearn it after a restart.
+            prior_peak, peak_export = peak_export, 0
             falling = FallingRequests()
             recovery = CycleRecovery(rate)
             held += priority.held
@@ -356,6 +460,10 @@ def replay(
                 grouped += int(proposed != request)
                 if cycle_cap is not None:
                     proposed = min(proposed, cycle_cap)
+                if refine_cuts:
+                    proposed = falling.refine(
+                        sample, proposed, rate, peak_export, conserve
+                    )
             wish = limiter.update(tick, proposed).limit_watts
             if optimize and sample is not None and budget is not None:
                 using_reserve = (
@@ -386,7 +494,7 @@ def replay(
     result = dict(
         writes=writes,
         hour_peak=peak,
-        peak_export_w=peak_export,
+        peak_export_w=max(prior_peak, peak_export),
         export_ws=export,
         discharge_ws=discharge,
         export_wh=round(export / 3600, 3),
@@ -401,6 +509,7 @@ def replay(
     if optimize:
         result["reserve_holds"] = held + priority.held
         result["cycle_rises"] = cycle_rises
+        result["paired_cuts"] = paired + falling.paired_cuts
     return result
 
 
@@ -449,9 +558,10 @@ def run(
                     else checkpoint
                 ),
                 battery_aware=name == "battery_aware",
-                optimize=name == "candidate",
+                optimize=name in ("coarse", "candidate"),
+                refine_cuts=name == "candidate",
             )
-            for name in ("adaptive", "battery_aware", "candidate")
+            for name in ("adaptive", "battery_aware", "coarse", "candidate")
         }
 
     if restart_at is None:
@@ -474,9 +584,14 @@ def run(
         stats["extra_discharge_wh"] = round(
             stats["discharge_wh"] - result["unbudgeted"]["discharge_wh"], 3
         )
-    failed = regressions(runs["battery_aware"], runs["candidate"])
+    # Preserve the previous winner even if an interrupted pair still
+    # beats battery_aware but spends an extra command over the coarse run.
+    coarse_failed = regressions(runs["battery_aware"], runs["coarse"])
+    incumbent = "battery_aware" if coarse_failed else "coarse"
+    failed = regressions(runs[incumbent], runs["candidate"])
+    result["coarse_rejected_by"] = coarse_failed
     result["rejected_by"] = failed
-    result["selected_policy"] = "battery_aware" if failed else "candidate"
+    result["selected_policy"] = incumbent if failed else "candidate"
     result["optimized"] = result[result["selected_policy"]].copy()
     if reference:
         result["kcbam"] = replay(scenario, seconds, rate, None, reference)

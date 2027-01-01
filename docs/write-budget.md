@@ -36,7 +36,7 @@ The comparison preserves `unbudgeted` and `adaptive` as controls. Read `extra_di
 - Count all attempts, including cuts, timer renewals and attempts whose acknowledgement is lost. A reduction, including zero, always takes priority over budget. Renewals can also exceed either budget. The separate counters explain why a soft budget can be exceeded.
 - Use the larger fraction consumed across the two windows. The minimum spacing before increases is 5 seconds below 50%, 15 seconds from 50% and 30 seconds from 75%. Exhaustion prevents increases until a slot returns. The next eligible decision uses the current target. A denied rise is never queued for later replay. Repeated identical values are suppressed except for required renewals.
 - The timed Smart Dongle lab also accepts `TimedDongle(budget=WriteBudget(...))`. Its existing preflight, command grouping, confirmation, source and recovery checks remain in force. Accounting happens immediately before dispatch. Tests exercise lost acknowledgements and zero requests with an exhausted budget.
-- The optional restart experiment resets all four local controllers at the same virtual second. Each budget reloads its own counters, rolling timestamps and expected target against a simulated readback. Only the `battery_aware` checkpoint is kept at the requested path. Version 1 reloads with zero reserve. Version 2 records the reserve and its counters. An inconsistent target or clock stops the experiment. Prior observations, pending holds and learned sequences are discarded. Increases are held for 30 seconds after restart. The optional external reference runs continuously.
+- The optional restart experiment resets all local controllers at the same virtual second. Each budget reloads its own counters, rolling timestamps and expected target against a simulated readback. Only the `battery_aware` checkpoint is kept at the requested path. Version 1 reloads with zero reserve. Version 2 records the reserve and its counters. An inconsistent target or clock stops the experiment. Prior observations, pending holds and learned sequences are discarded. Increases are held for 30 seconds after restart. The optional external reference runs continuously.
 
 ## Battery-aware comparison
 
@@ -58,7 +58,7 @@ Compare `candidate` with `battery_aware` at the **same** hourly and daily budget
 - Only under the pressure conditions below can a repeated falling sequence combine one more cut on a fast ramp. The same two earlier sequences and matching first two drops are required. The next level must remain positive after rounding. The additional reduction cannot exceed the previous drop, 3 kW or one five-second ramp interval. A wrong prediction can cost discharge until a fresh rise qualifies.
 - Once a normal window fills, a rise of 1 kW to under 2 kW that needs reserve waits another 10 s for consistent evidence. This only applies if the model can reverse the step in one second. A gap, different target, changed cap or loss of support cancels the accumulated wait. The `reserve_holds` counter records held decisions. This can save attempts for sustained demand.
 
-**Selection happens after the replay.** `optimized` contains the candidate only when discharge strictly decreases, exported energy and peak export power do not rise, total attempts and both rolling peaks do not rise, and no request is exceeded. The comparison uses integer watt-seconds before rounding. Otherwise it retains `battery_aware`. Inspect `selected_policy`, `rejected_by` and the raw `candidate` for ties or adverse results. This comparison cannot guarantee the same outcome on future loads or bound export at every second.
+**Selection happens after the replay.** First compare the previous optimizer (`coarse`, 300 W steps) with `battery_aware`. Then compare the raw `candidate` with the winner. Each comparison requires strictly lower discharge, no increase in exported energy, peak export power, total attempts or either rolling peak, and no cap above a request. Ties retain the earlier policy. The comparison uses integer watt-seconds before rounding. Inspect `coarse_rejected_by` and `rejected_by` for the two decisions. `selected_policy` identifies the complete run copied to `optimized`. This comparison cannot guarantee the same outcome on future loads or bound export at every second.
 
 ### When an early cut costs more than it saves
 
@@ -82,26 +82,40 @@ The decision waits for the normal 30 s hold, a matching prefix and zero cap and 
 
 At 50% reserve the same 150 attempts per hour fit below the 180 allowance. The candidate instead groups cuts earlier under sustained pressure and accounts for the rolling window after an overrun.
 
+### Recovering energy within a pair of cuts
+
+In the 8 h staircase at 50% reserve, `145462f` started grouping at 3 h 24 min 5 s, twelve minutes earlier than `7879bdb`. Six additional groups saved six writes and 2 Wh of export. Each skipped 5.7 kW limit cost 7,750 watt-seconds of discharge. The total penalty was 46,500 watt-seconds, or 12.917 Wh.
+
+The candidate keeps the same command times. After two matching descents to zero, it tests the first cut and the grouped cut together at the modeled ramp. Both trajectories must settle within each five-second interval. The pair must reduce discharge, keep cumulative export at or below the coarse trajectory at every simulated second, and stay within the peak observed since startup or restart. The calculation uses the two past descents. The second command still requires a fresh matching drop, settled output, budget pressure and approval from the ordinary grouping rule. A gap or restart discards the pending pair. `paired_cuts` counts completed pairs.
+
+For the 8 h case, the predicted low request is 2,950 W. Keeping a further 50 W margin leaves 200 W above the usual 2,700 W floor. The candidate takes those 200 W off the first cut and adds them to the grouped cut, giving 8,500 W and 2,900 W. It holds the latter while the current request still supports that cap in the same 300 W interval. An unexpected request below the cap still forces a cut. A test with a 100 W deeper drop incurred an extra write and the selector retained `coarse`.
+
+| 8 h at 50% reserve | Discharge Wh | Export Wh | Writes | Peak export W |
+| --- | ---: | ---: | ---: | ---: |
+| Later grouping (`7879bdb`) | 28,044.028 | 277.333 | 1,068 | 3,500 |
+| Earlier grouping (`coarse`) | 28,056.944 | 275.333 | 1,062 | 3,500 |
+| Paired cuts (`candidate`) | 28,041.611 | 275.333 | 1,062 | 3,500 |
+
+Each of 138 completed pairs saved 400 watt-seconds. The total saving was 15.333 Wh against `coarse` and 2.417 Wh against `7879bdb`. **The export pulses moved.** The one-second surplus at the 6 kW load fell from 1,200 W to 1,000 W. At zero load it rose from 1,200 W to 1,400 W. Total export and the full-run peak stayed unchanged. If the descent stops early, the first tighter cap can cost energy before the second cut recovers it. At 4 h the raw candidate still used 36.750 Wh more than `battery_aware` for 18 fewer writes. The selector kept `battery_aware`.
+
 ### Results with a 1,500 W/s ramp
 
 Values are writes / export kWh / battery discharge kWh. The mixed trace switches a 1.2 kW load on for 35 s and 85 s in each 180 s cycle above a 3.05 kW base, with 8 kW available PV.
 
 | Load | Reserve | Battery-aware baseline | Candidate |
 | --- | ---: | ---: | ---: |
-| Staircase, 8 h | 0% | 737 / 0.191 / 48.641 | 732 / 0.183 / 41.784 |
-| Staircase, 8 h | 25% | 915 / 0.243 / 40.208 | 902 / 0.223 / 32.374 |
-| Staircase, 8 h | 50% | 1088 / 0.291 / 32.725 | 1062 / 0.275 / 28.057 |
+| Staircase, 8 h | 0% | 737 / 0.191 / 48.641 | 732 / 0.183 / 41.767 |
+| Staircase, 8 h | 25% | 915 / 0.243 / 40.208 | 902 / 0.223 / 32.360 |
+| Staircase, 8 h | 50% | 1088 / 0.291 / 32.725 | 1062 / 0.275 / 28.042 |
 | Staircase, 8 h | 75% | 1200 / 0.321 / 27.760 | 1200 / 0.321 / 27.760 |
-| Staircase, 25 h | 50% | 1230 / 0.301 / 195.884 | 1220 / 0.290 / 190.168 |
+| Staircase, 25 h | 50% | 1230 / 0.301 / 195.884 | 1220 / 0.290 / 190.151 |
 | Mixed pulses, 25 h | 50% | 1161 / 0.002 / 14.540 | 1141 / 0.002 / 13.535 |
 
-Compared with `7879bdb`, the 8 h run at 25% saved 547.264 Wh of discharge, 6 Wh of export and three writes. Of 236 rises, 75 went to 8.7 kW instead of 11.7 kW. This beat `03c8ffb` by 150.889 Wh. The 25 h run at 50% recovered one rise, saved 185.250 Wh of discharge, 4 Wh of export and ten writes, matching the earlier energy and attempt totals. The busiest hour remained at 150 attempts in both runs, above the 143 and 147 peaks in `03c8ffb`.
+Compared with `7879bdb`, the 8 h run at 25% saved 561.931 Wh of discharge, 6 Wh of export and three writes. Of 236 rises, 75 went to 8.7 kW instead of 11.7 kW. The 25 h run at 50% recovered one rise and saved 202.139 Wh of discharge, 4 Wh of export and ten writes. The busiest hour remained at 150 attempts in both runs, above the 143 and 147 peaks in `03c8ffb`.
 
-There is a trade-off at 50% reserve. At 8 h, the candidate used 12.917 Wh more battery energy than `7879bdb` while saving six writes and 2 Wh of export. It matched `03c8ffb` on discharge and still saved 4.668 kWh against the battery-aware baseline. Peak export stayed at 3.5 kW. Stopping at 4 h would cost 38.750 Wh against baseline for 18 saved attempts. The selector retains the baseline in that case.
+Against `battery_aware`, three candidates improved and 45 tied across six eight-hour traces at 150 and 1,500 W/s and four reserves (0%, 25%, 50%, 75%). In twelve 25-hour runs at 50%, two improved and ten tied. Against `145462f`, the raw candidate improved four of these 60 runs and tied the other 56. Export energy, peak export, attempts and both rolling peaks were unchanged.
 
-Across six eight-hour traces at 150 and 1,500 W/s and four reserves (0%, 25%, 50%, 75%), three candidates improved and 45 tied. In twelve 25-hour runs at 50%, two improved and ten tied.
-
-The separate fast staircase sweep tested every integer reserve from 0% through 100% at each duration. None of the 303 candidates increased discharge against the battery-aware baseline. Ten candidates per duration saved energy but exceeded a write count or rolling peak, so the selector kept the baseline. These totals apply only to the specified durations.
+The separate fast staircase sweep tested every integer reserve from 0% through 100% at each duration. Compared directly with `145462f`, 159 of 303 raw candidates reduced discharge and 144 tied. Export, peak export, write counts and rolling peaks were identical in all 303 runs. The table below compares against `battery_aware`. Ten candidates per duration saved energy but exceeded a write count or rolling peak, so the selector kept that baseline. These totals apply only to the specified durations.
 
 | Duration | Accepted improvements | Ties | Rejected for writes or peaks |
 | --- | ---: | ---: | ---: |
@@ -109,9 +123,11 @@ The separate fast staircase sweep tested every integer reserve from 0% through 1
 | 8 h | 57 | 34 | 10 |
 | 25 h | 57 | 34 | 10 |
 
+Two further 8 h staircase sweeps at 50% reserve compared the raw candidate with `coarse`. At 150 through 3,000 W/s in steps of 50 W/s, 27 runs improved and 31 tied. Varying the hourly allowance from 1 through 99 with a daily allowance six times as large at 1,500 W/s gave 94 improvements and five ties. No run increased discharge, export, peak export, attempts or either rolling peak.
+
 ## How to interpret the numbers
 
-Each case uses the same synthetic load and available PV for each policy. A five-second demand signal requests the total load less 50 W, floored at zero. The inverter starts unrestricted at 30 kW rating. The local limiter uses 300 W steps rounded down and a 30-second rise hold. The reference uses its own defaults, including upward rounding. Changes are acknowledged immediately. While limited, our policy models a renewal after 600 seconds. This is an assumption about the simulated command stream.
+Each case uses the same synthetic load and available PV for each policy. A five-second demand signal requests the total load less 50 W, floored at zero. The inverter starts unrestricted at 30 kW rating. Local policies round down in 300 W steps and hold rises for 30 seconds. Only the candidate can refine a pair of reductions to whole watts before the limiter. That precision is a simulation assumption and has not been verified on hardware. The reference uses its own defaults, including upward rounding. Changes are acknowledged immediately. While limited, our policy models a renewal after 600 seconds. This is an assumption about the simulated command stream.
 
 The one-second model limits the AC rate of change to `--rate` W/s in both directions. Available sun can fall immediately. Net surplus counts as export. The battery supplies up to 16 kW of residual demand above the 50 W grid target. The model assumes no charging headroom and unlimited discharge energy for scoring. It omits SOC evolution, DC solar, conversion losses, transport delays and device timer expiry. The imbalance case uses total phase power. This is a controller comparison under fixed inputs, not a forecast of actual battery use.
 
