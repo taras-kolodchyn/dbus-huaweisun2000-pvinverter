@@ -11,6 +11,8 @@ python3 -IS tools/simulate_write_budget.py --rate 1500
 python3 -IS tools/simulate_write_budget.py --rate 150 --scenario heat-pump
 python3 -IS tools/simulate_write_budget.py --rate 150 --scenario staircase --recovery-percent 0
 python3 -IS tools/simulate_write_budget.py --scenario cloudy-pump --recovery-percent 25
+python3 -IS tools/simulate_write_budget.py --scenario staircase --rate 1500 --recovery-percent 50
+python3 -IS tools/simulate_write_budget.py --scenario mixed-pulses --seconds 90000
 work="$(mktemp -d)"
 python3 -IS tools/simulate_write_budget.py --scenario heat-pump --seconds 7200 \
   --restart-at 3600 --checkpoint "$work/budget.json"
@@ -30,7 +32,7 @@ The comparison preserves `unbudgeted` and `adaptive` as controls. Read `extra_di
 - Count all attempts, including cuts, timer renewals and attempts whose acknowledgement is lost. A reduction, including zero, always takes priority over budget. Renewals can also exceed either budget. The separate counters explain why a soft budget can be exceeded.
 - Use the larger fraction consumed across the two windows. The minimum spacing before increases is 5 seconds below 50%, 15 seconds from 50% and 30 seconds from 75%. Exhaustion prevents increases until a slot returns. The next eligible decision uses the current target. A denied rise is never queued for later replay. Repeated identical values are suppressed except for required renewals.
 - The timed Smart Dongle lab also accepts `TimedDongle(budget=WriteBudget(...))`. Its existing preflight, command grouping, confirmation, source and recovery checks remain in force. Accounting happens immediately before dispatch. Tests exercise lost acknowledgements and zero requests with an exhausted budget.
-- The optional restart experiment resets all three local controllers at the same virtual second. Each budget reloads its own counters, rolling timestamps and expected target against a simulated readback. Only the battery-aware checkpoint is kept at the requested path. Version 1 reloads with zero reserve. Version 2 records the reserve and its counters. An inconsistent target or clock stops the experiment. Prior observations and learned sequences are discarded. Increases are held for 30 seconds after restart. The optional external reference runs continuously.
+- The optional restart experiment resets all four local controllers at the same virtual second. Each budget reloads its own counters, rolling timestamps and expected target against a simulated readback. Only the `battery_aware` checkpoint is kept at the requested path. Version 1 reloads with zero reserve. Version 2 records the reserve and its counters. An inconsistent target or clock stops the experiment. Prior observations, pending holds and learned sequences are discarded. Increases are held for 30 seconds after restart. The optional external reference runs continuously.
 
 ## Battery-aware comparison
 
@@ -44,6 +46,31 @@ The comparison also models a **separate, bounded allowance** for material discha
 - A rise beyond the original budget needs at least 1 kW of relief. Two readings exactly five seconds apart must show output settled at the same confirmed cap. Both requests, the simulated available PV and the measured discharge in the model must support the **whole** step. The normal 30-second rise hold, spacing and restart checks still apply.
 - Both rolling windows count every attempt, including subsequent cuts and renewals. A recovery is denied when either enlarged window is full. Cuts and required renewals retain priority even then. `recoveries` counts the subset of `over_budget` that raised the cap. No rejected value is queued.
 - `deferred` counts denied decisions. The original budget evaluates every second. The new policy evaluates rises only on a request, so use energy and actual writes for comparisons.
+
+## Using the same reserve more selectively
+
+Compare `candidate` with `battery_aware` at the **same** hourly and daily budgets, reserve percentage, load, PV and ramp. The candidate makes decisions using current and past samples only. It retains the 30 s rise hold, the two-sample reserve checks and priority for cuts and renewals.
+
+- At 75% of either allowance including reserve, a repeated falling sequence can combine one more cut on a fast ramp. The same two earlier sequences and matching first two drops are required. The next level must remain positive after rounding. The additional reduction cannot exceed the previous drop, 3 kW or one five-second ramp interval. A wrong prediction can cost discharge until a fresh rise qualifies.
+- Once a normal window fills, a rise of 1 kW to under 2 kW that needs reserve waits another 10 s for consistent evidence. This only applies if the model can reverse the step in one second. A gap, different target, changed cap or loss of support cancels the accumulated wait. The `reserve_holds` counter records held decisions. This can save attempts for sustained demand.
+
+**Selection happens after the replay.** `optimized` contains the candidate only when discharge strictly decreases, exported energy and peak export power do not rise, total attempts and both rolling peaks do not rise, and no request is exceeded. The comparison uses integer watt-seconds before rounding. Otherwise it retains `battery_aware`. Inspect `selected_policy`, `rejected_by` and the raw `candidate` for ties or adverse results. This comparison cannot guarantee the same outcome on future loads or bound export at every second.
+
+### Results with a 1,500 W/s ramp
+
+Values are writes / export kWh / battery discharge kWh. The mixed trace switches a 1.2 kW load on for 35 s and 85 s in each 180 s cycle above a 3.05 kW base, with 8 kW available PV.
+
+| Load | Reserve | Previous policy | Candidate |
+| --- | ---: | ---: | ---: |
+| Staircase, 8 h | 0% | 737 / 0.191 / 48.641 | 732 / 0.183 / 41.784 |
+| Staircase, 8 h | 25% | 915 / 0.243 / 40.208 | 906 / 0.229 / 32.525 |
+| Staircase, 8 h | 50% | 1088 / 0.291 / 32.725 | 1062 / 0.275 / 28.057 |
+| Staircase, 25 h | 50% | 1230 / 0.301 / 195.884 | 1220 / 0.290 / 190.168 |
+| Mixed pulses, 25 h | 50% | 1161 / 0.002 / 14.540 | 1141 / 0.002 / 13.535 |
+
+At 50% reserve the eight-hour staircase saved 4.668 kWh of discharge, 15.33 Wh of export and 26 writes. Peak export stayed at 3.5 kW. The busiest hour fell from 150 to 147 attempts. The 0% row also satisfies the original budget comparison. Comparing 50% directly with 0% would increase writes and export.
+
+Across six eight-hour traces at 150 and 1,500 W/s and four reserves (0%, 25%, 50%, 75%), three improved and 44 tied. The fast staircase at 75% added 109.792 Wh of discharge and was rejected. A one-hour fast staircase at 50% also lost 6.458 Wh despite saving three attempts. The heat pump saw no change. In twelve 25-hour runs at 50%, two improved and ten tied.
 
 ## How to interpret the numbers
 

@@ -484,8 +484,10 @@ The client checks the transaction, protocol, unit ID, function and decoded paylo
 
 The [offline write budget experiment](docs/write-budget.md) measures the battery
 discharge added by limiting Modbus commands. It compares unrestricted dispatch,
-the original rolling budget and a battery-aware policy on the same inputs.
-Use `--recovery-percent 0` to isolate savings at the original allowances.
+the original rolling budget and two battery-aware policies on the same inputs.
+The offline comparison accepts a change only if discharge falls without
+increasing export or write counts. Use `--recovery-percent 0` to isolate
+savings at the original allowances.
 It can also replay a pinned, separately supplied kcbam limiter.
 
 ### Simulate ESS power limits offline

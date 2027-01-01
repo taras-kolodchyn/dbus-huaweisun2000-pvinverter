@@ -1,0 +1,214 @@
+"""Offline comparisons must pay for battery relief on the same load trace."""
+
+from pathlib import Path
+import sys
+
+import pytest
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
+
+
+@pytest.mark.parametrize("reserve", [0, 25, 50])
+def test_fast_staircase_saves_discharge_without_higher_export_or_more_attempts(reserve):
+    from simulate_write_budget import run
+
+    result = run("staircase", recovery_percent=reserve)
+    before = result["battery_aware"]
+    assert before["extra_discharge_wh"] > 0
+    after = result["optimized"]
+    assert after["discharge_wh"] < before["discharge_wh"]
+    assert after["export_wh"] <= before["export_wh"]
+    assert after["writes"] <= before["writes"]
+    assert after["hour_peak"] <= before["hour_peak"]
+    assert after["day_peak"] <= before["day_peak"]
+    assert after["cap_above_request_count"] == 0
+    if not reserve:
+        assert after["recoveries"] == 0
+
+
+def test_reserve_goes_to_longer_loads_when_short_and_long_cycles_compete():
+    from simulate_write_budget import run
+
+    result = run("mixed-pulses", 3600, hourly=12, daily=80)
+    before, after = result["battery_aware"], result["optimized"]
+    assert 0 < after["recoveries"] <= before["recoveries"]
+    assert after["discharge_wh"] < before["discharge_wh"]
+    assert after["writes"] <= before["writes"]
+    assert after["export_wh"] <= before["export_wh"]
+
+
+@pytest.mark.parametrize(
+    "metric",
+    [
+        "export_ws",
+        "peak_export_w",
+        "writes",
+        "hour_peak",
+        "day_peak",
+        "cap_above_request_count",
+        "discharge_ws",
+    ],
+)
+def test_one_watt_second_or_one_extra_command_is_enough_to_reject(metric):
+    from simulate_write_budget import regressions
+
+    base = dict(
+        export_ws=100,
+        peak_export_w=10,
+        writes=3,
+        hour_peak=1,
+        day_peak=2,
+        cap_above_request_count=0,
+        discharge_ws=500,
+    )
+    trial = dict(base, discharge_ws=100)
+    assert not regressions(base, trial)
+    trial[metric] = base[metric] + 1
+    assert regressions(base, trial) == [metric]
+    assert regressions(base, base) == ["discharge_ws"]
+
+
+def test_pressure_cannot_advance_a_shutdown_or_spend_more_than_one_load_step():
+    from simulate_write_budget import FallingRequests
+
+    for tail, expected in [(0, 6000), (2400, 6000), (3000, 3000), (4400, 4400)]:
+        observed = FallingRequests()
+        for i, watts in enumerate([12000, 9000, 6000, tail, 0] * 2 + [12000, 9000]):
+            assert observed.filter(i * 5, watts, 9000, 1500, conserve=True) == watts
+        assert observed.filter(60, 6000, 9000, 1500, conserve=True) == expected
+
+
+def test_pressure_never_rounds_a_nonzero_prediction_down_to_shutdown():
+    from simulate_write_budget import FallingRequests
+
+    history = FallingRequests()
+    for i, watts in enumerate([7000, 4000, 2000, 250, 0] * 2 + [7000, 4000]):
+        history.filter(i * 5, watts, 4000, 1500, conserve=True)
+    assert history.filter(60, 2000, 4000, 1500, conserve=True) == 2000
+
+
+def test_a_small_rise_can_only_spend_reserve_after_contiguous_evidence():
+    from simulate_write_budget import ReservePriority
+    from write_budget import BatterySample
+
+    policy = ReservePriority(1500)
+
+    def request(t, wish):
+        current = BatterySample(t, 3000, 3000, 9000, 6000, 9000)
+        return policy.filter(current, wish, True)
+
+    assert request(0, 4200) == 3000
+    assert request(5000, 4200) == 3000
+    assert request(15000, 4200) == 3000  # gap
+    assert request(20000, 4500) == 3000  # target changed
+    assert request(25000, 4500) == 3000
+    assert request(30000, 4500) == 4500
+    assert request(35000, 0) == 0
+    assert request(40000, 4500) == 3000
+    assert request(45000, 6000) == 6000
+    assert request(50000, 3900) == 3900  # below minimum, budget decides
+
+
+def test_empty_reserve_never_invents_recovery_opportunities():
+    from simulate_write_budget import run
+
+    data = run("mixed-pulses", 3600, hourly=12, daily=80, recovery_percent=0)
+    assert data["candidate"]["reserve_holds"] == 0
+    assert data["candidate"]["recoveries"] == 0
+    assert data["candidate"]["renewals"] == data["adaptive"]["renewals"] > 0
+    assert data["selected_policy"] == "battery_aware"
+
+
+def test_slow_pulses_cannot_trade_extra_export_for_reduced_discharge():
+    from simulate_write_budget import run
+
+    data = run("mixed-pulses", 3600, hourly=12, daily=80, rate=150)
+    assert data["candidate"]["export_ws"] <= data["battery_aware"]["export_ws"]
+    assert data["candidate"]["reserve_holds"] == 0
+
+
+def test_pressure_does_not_group_a_step_slower_than_the_request_cadence():
+    from simulate_write_budget import FallingRequests
+
+    observed = FallingRequests()
+    for i, watts in enumerate([12000, 9000, 6000, 3000, 0] * 2 + [12000, 9000]):
+        observed.filter(i * 5, watts, 6200, 150, conserve=True)
+    assert observed.filter(60, 6000, 6200, 150, conserve=True) == 6000
+
+
+def test_short_replay_shows_cost_and_retains_the_original_policy():
+    from simulate_write_budget import run
+
+    data = run("staircase", 3600)
+    assert data["candidate"]["discharge_wh"] > data["battery_aware"]["discharge_wh"]
+    assert data["rejected_by"] == ["discharge_ws"]
+    assert data["selected_policy"] == "battery_aware"
+    assert data["optimized"] == data["battery_aware"]
+
+
+@pytest.mark.parametrize("restart", [None, 2879, 2941, 9551])
+def test_budget_separation_and_no_replayed_rise_across_a_restart(restart, tmp_path):
+    from simulate_write_budget import run
+
+    result = run(
+        "staircase",
+        14400,
+        restart_at=restart,
+        checkpoint=tmp_path / "state" if restart is not None else None,
+    )
+    trial = result["candidate"]
+    assert trial["writes"] == trial["raises"] + trial["cuts"] + trial["renewals"]
+    assert trial["cap_above_request_count"] == 0
+    assert result["optimized"]["export_ws"] <= result["battery_aware"]["export_ws"]
+    assert result["optimized"]["writes"] <= result["battery_aware"]["writes"]
+    if restart is not None:
+        assert list(tmp_path.iterdir()) == [tmp_path / "state"]
+
+
+@pytest.mark.parametrize("window, expires", [("hourly", 3600000), ("daily", 86400000)])
+def test_pressure_follows_the_rolling_window_and_counts_renewals(window, expires):
+    from write_budget import WriteBudget
+
+    # Six attempts including reserve. Four are below 75%, five are above it.
+    budget = WriteBudget(**{window: 4}, recovery_percent=50)
+    for i in range(4):
+        assert budget.admit(i, 30000 - i, 29999 - i)
+    assert not budget.reserve_pressure(percent=75)
+    assert budget.admit(4, 29996, 29996, renew=True)
+    assert budget.reserve_pressure(percent=75)
+    assert not budget.reserve_pressure()
+    budget.advance(expires)
+    assert not budget.reserve_pressure(percent=75)
+
+
+def test_renewal_and_zero_always_win_during_a_small_rise_hold():
+    from simulate_write_budget import ReservePriority, dispatch
+    from write_budget import BatterySample, WriteBudget
+
+    budget = WriteBudget(hourly=2, recovery_percent=50)
+    assert budget.admit(0, 30000, 6000)
+    assert budget.admit(1000, 6000, 3000)
+    priority = ReservePriority(1500)
+    sample = BatterySample(601000, 3000, 3000, 9000, 1200, 4200)
+    wish = priority.filter(sample, 4200, True)
+    assert dispatch(budget, 601000, 3000, wish, True, True, sample) == 3000
+    assert dispatch(budget, 602000, 3000, 0, False, True, None) == 0
+    assert budget.status()["renewals"] == 1
+    assert budget.status()["over_budget"] == 2
+
+
+def test_no_optimistic_result_from_an_invalid_limit_comparison():
+    from simulate_write_budget import regressions
+
+    unsafe = dict(
+        export_ws=100,
+        peak_export_w=10,
+        writes=3,
+        hour_peak=1,
+        day_peak=2,
+        cap_above_request_count=1,
+        discharge_ws=500,
+    )
+    assert regressions(unsafe, dict(unsafe, discharge_ws=400)) == [
+        "cap_above_request_count"
+    ]

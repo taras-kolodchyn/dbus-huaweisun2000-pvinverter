@@ -15,14 +15,31 @@ sys.path[:0] = [str(HERE), str(HERE.parent / "src")]
 
 from dbus_huaweisun2000_pvinverter.power_limiter import PowerLimiter  # noqa: E402
 from simulate_shadow_stability import site  # noqa: E402
-from write_budget import RATING, SAMPLE_MS, BatterySample, WriteBudget  # noqa: E402
+from write_budget import (  # noqa: E402
+    MIN_RECOVERY_W,
+    RATING,
+    SAMPLE_MS,
+    BatterySample,
+    WriteBudget,
+)
 
 REVISION = "f8480a673beb7daa1aa75a939e904311f98c74b7"
 REFERENCE_SHA256 = "7cae747fd52f5746a61fa79e06e1d0225478483921e1c4e77126fc3af1b1e655"
-SCENARIOS = ("heat-pump", "clouds", "imbalance", "staircase", "cloudy-pump")
+SCENARIOS = (
+    "heat-pump",
+    "clouds",
+    "imbalance",
+    "staircase",
+    "cloudy-pump",
+    "mixed-pulses",
+)
 DISCHARGE_LIMIT = 16000
 GRID_TARGET = 50
 SAMPLE_S = SAMPLE_MS // 1000
+STEP_W = 300
+MAX_EARLY_CUT_W = RATING // 10
+SMALL_RISE_W = 2000
+EXTRA_HOLD_MS = 2 * SAMPLE_MS
 
 
 class FallingRequests:
@@ -33,7 +50,9 @@ class FallingRequests:
         self._steps: list[int] = []
         self._last: int | None = None
 
-    def filter(self, tick: int, request: int, output: int, rate: int) -> int:
+    def filter(
+        self, tick: int, request: int, output: int, rate: int, *, conserve: bool = False
+    ) -> int:
         if self._last is None or tick != self._last + SAMPLE_S:
             self._history.clear()
             self._steps = []
@@ -56,7 +75,66 @@ class FallingRequests:
         for ahead in range(len(last) - 3, 0, -1):
             if output - ahead * SAMPLE_S * rate >= request:
                 return last[2 + ahead]
+        # Under pressure trade at most one interval of the next observed
+        # step for one fewer command. Never predict a fast drop to zero.
+        if conserve and len(last) > 3 and output >= request and last[3] >= STEP_W:
+            # Compare actual dispatch levels, including step rounding.
+            step = (request // STEP_W - last[3] // STEP_W) * STEP_W
+            if (
+                0 < step <= min(MAX_EARLY_CUT_W, rate * SAMPLE_S)
+                and step <= (last[1] // STEP_W - request // STEP_W) * STEP_W
+            ):
+                return last[3]
         return request
+
+
+class ReservePriority:
+    """Let persistent small loads compete for reserve after a short extra hold."""
+
+    def __init__(self, rate: int) -> None:
+        self._rate = rate
+        self._start = 0
+        self._last: int | None = None
+        self._pair: tuple[int, int] | None = None
+        self.held = 0
+
+    def filter(self, sample: BatterySample, wish: int, using_reserve: bool) -> int:
+        cap, now = sample.limit, sample.ms
+        if (
+            not using_reserve
+            or not MIN_RECOVERY_W <= wish - cap < SMALL_RISE_W
+            # A longer pulse can reach a higher peak. Only reallocate a
+            # step the plant can reverse in one second if demand falls.
+            or wish - cap > self._rate
+            or not sample.supports(wish)
+        ):
+            self._pair = None
+            return wish
+        if self._last != now - SAMPLE_MS or self._pair != (cap, wish):
+            self._start = now
+        self._pair = (cap, wish)
+        self._last = now
+        if now - self._start < EXTRA_HOLD_MS:
+            self.held += 1
+            return cap
+        return wish
+
+
+def regressions(baseline: dict[str, Any], candidate: dict[str, Any]) -> list[str]:
+    """Post-run acceptance only. Compare exact energy before rounding."""
+    limits = (
+        "export_ws",
+        "peak_export_w",
+        "writes",
+        "hour_peak",
+        "day_peak",
+    )
+    failed = [key for key in limits if candidate[key] > baseline[key]]
+    if candidate["cap_above_request_count"]:
+        failed.append("cap_above_request_count")
+    if candidate["discharge_ws"] >= baseline["discharge_ws"]:
+        failed.append("discharge_ws")
+    return failed
 
 
 def reference_class(path: Path) -> Any:
@@ -70,6 +148,10 @@ def reference_class(path: Path) -> Any:
 
 
 def conditions(scenario: str, t: int) -> tuple[int, int]:
+    if scenario == "mixed-pulses":
+        phase = t % 180
+        on = 20 <= phase < 55 or 75 <= phase < 160
+        return 8000, 3050 + 1200 * on
     if scenario == "staircase":
         return 14000, (
             (9000, 6000, 3000, 0)[min(t % 120 // 5, 3)] if t % 120 < 30 else 12000
@@ -114,9 +196,15 @@ def replay(
     checkpoint: Path | None = None,
     *,
     battery_aware: bool = False,
+    optimize: bool = False,
 ) -> dict[str, Any]:
-    limiter = PowerLimiter(RATING, step_watts=300)
+    if optimize and (budget is None or reference is not None):
+        raise ValueError("Reserve optimization requires a local write budget")
+    battery_aware = battery_aware or optimize
+    limiter = PowerLimiter(RATING, step_watts=STEP_W)
     falling = FallingRequests()
+    priority = ReservePriority(rate)
+    held = peak_export = 0
     grouped = 0
     upstream = reference(RATING) if reference else None
     cap = RATING
@@ -136,8 +224,10 @@ def replay(
                 budget = WriteBudget.resume(
                     checkpoint, now_ms=tick * 1000, readback=cap
                 )
-            limiter = PowerLimiter(RATING, step_watts=300, fallback_watts=cap)
+            limiter = PowerLimiter(RATING, step_watts=STEP_W, fallback_watts=cap)
             falling = FallingRequests()
+            held += priority.held
+            priority = ReservePriority(rate)
         available, demand = conditions(scenario, tick)
         now_ms = tick * 1000
         request = max(0, demand - GRID_TARGET) if now_ms % SAMPLE_MS == 0 else None
@@ -162,9 +252,20 @@ def replay(
                     discharge=min(DISCHARGE_LIMIT, max(0, request - actual)),
                     request=request,
                 )
-                proposed = falling.filter(tick, request, min(cap, actual), rate)
+                conserve = False
+                if optimize and budget is not None:
+                    budget.advance(now_ms)
+                    conserve = budget.reserve_pressure(percent=75)
+                proposed = falling.filter(
+                    tick, request, min(cap, actual), rate, conserve=conserve
+                )
                 grouped += int(proposed != request)
             wish = limiter.update(tick, proposed).limit_watts
+            if optimize and sample is not None and budget is not None:
+                using_reserve = (
+                    budget.utilization() >= 1 and not budget.reserve_pressure()
+                )
+                wish = priority.filter(sample, wish, using_reserve)
             renew = last is not None and tick - last >= 600 and cap < RATING
             target = dispatch(budget, now_ms, cap, wish, renew, battery_aware, sample)
         if request is not None and (target if target is not None else cap) > request:
@@ -180,10 +281,14 @@ def replay(
         # One-second response model. Cloud loss can reduce PV instantly.
         output = min(available, max(output - rate, min(output + rate, cap, available)))
         export += max(0, output - demand)
+        peak_export = max(peak_export, output - demand)
         discharge += min(DISCHARGE_LIMIT, max(0, demand - GRID_TARGET - output))
     result = dict(
         writes=writes,
         hour_peak=peak,
+        peak_export_w=peak_export,
+        export_ws=export,
+        discharge_ws=discharge,
         export_wh=round(export / 3600, 3),
         discharge_wh=round(discharge / 3600, 3),
         cap_above_request_count=late,
@@ -193,6 +298,8 @@ def replay(
         result.update(budget.status())
     if battery_aware:
         result["grouped_cuts"] = grouped
+    if optimize:
+        result["reserve_holds"] = held + priority.held
     return result
 
 
@@ -221,20 +328,36 @@ def run(
         or not 0 < rate <= RATING
     ):
         raise ValueError("Invalid simulation parameters")
-    budget = WriteBudget(hourly, daily, recovery_percent=recovery_percent)
+
     # Each policy restarts independently. Keep only the battery-aware journal.
-    if restart_at is None:
-        strict = replay(scenario, seconds, rate, WriteBudget(hourly, daily))
-    else:
-        with TemporaryDirectory() as directory:
-            strict = replay(
+    def comparisons(directory: Path | None) -> dict[str, Any]:
+        return {
+            name: replay(
                 scenario,
                 seconds,
                 rate,
-                WriteBudget(hourly, daily),
+                WriteBudget(
+                    hourly,
+                    daily,
+                    recovery_percent=0 if name == "adaptive" else recovery_percent,
+                ),
                 restart_at=restart_at,
-                checkpoint=Path(directory) / "strict.json",
+                checkpoint=(
+                    directory / f"{name}.json"
+                    if directory is not None and name != "battery_aware"
+                    else checkpoint
+                ),
+                battery_aware=name == "battery_aware",
+                optimize=name == "candidate",
             )
+            for name in ("adaptive", "battery_aware", "candidate")
+        }
+
+    if restart_at is None:
+        runs = comparisons(None)
+    else:
+        with TemporaryDirectory() as directory:
+            runs = comparisons(Path(directory))
     result: dict[str, Any] = dict(
         scenario=scenario,
         seconds=seconds,
@@ -244,21 +367,16 @@ def run(
         recovery_percent=recovery_percent,
         unbudgeted=replay(scenario, seconds, rate, None, restart_at=restart_at),
         restart_at=restart_at,
-        adaptive=strict,
-        battery_aware=replay(
-            scenario,
-            seconds,
-            rate,
-            budget,
-            restart_at=restart_at,
-            checkpoint=checkpoint,
-            battery_aware=True,
-        ),
+        **runs,
     )
-    for policy in ("adaptive", "battery_aware"):
-        result[policy]["extra_discharge_wh"] = round(
-            result[policy]["discharge_wh"] - result["unbudgeted"]["discharge_wh"], 3
+    for stats in runs.values():
+        stats["extra_discharge_wh"] = round(
+            stats["discharge_wh"] - result["unbudgeted"]["discharge_wh"], 3
         )
+    failed = regressions(runs["battery_aware"], runs["candidate"])
+    result["rejected_by"] = failed
+    result["selected_policy"] = "battery_aware" if failed else "candidate"
+    result["optimized"] = result[result["selected_policy"]].copy()
     if reference:
         result["kcbam"] = replay(scenario, seconds, rate, None, reference)
         result["revision"] = REVISION

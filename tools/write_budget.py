@@ -95,6 +95,19 @@ class WriteBudget:
     def status(self) -> dict[str, int]:
         return dict(self._counts, hour=len(self._hour), day=len(self._day))
 
+    def utilization(self) -> float:
+        """Larger rolling fill fraction at the last virtual clock advance."""
+        return max(len(self._hour) / self.hourly, len(self._day) / self.daily)
+
+    def reserve_pressure(self, *, percent: int = 100) -> bool:
+        """True when either window reaches this share of its enlarged limit."""
+        hour = self.hourly * (100 + self.recovery_percent) // 100
+        day = self.daily * (100 + self.recovery_percent) // 100
+        return (
+            100 * len(self._hour) >= percent * hour
+            or 100 * len(self._day) >= percent * day
+        )
+
     def _can_recover(
         self, current: int, target: int, sample: BatterySample | None
     ) -> bool:
@@ -108,8 +121,7 @@ class WriteBudget:
             and previous.matches(self._now - SAMPLE_MS, current)
             and previous.supports(target)
             and sample.supports(target)
-            and len(self._hour) < self.hourly * (100 + self.recovery_percent) // 100
-            and len(self._day) < self.daily * (100 + self.recovery_percent) // 100
+            and not self.reserve_pressure()
         )
 
     def admit(
@@ -142,7 +154,7 @@ class WriteBudget:
         if target == current and not renew:
             self._previous = sample
             return False
-        usage = max(len(self._hour) / self.hourly, len(self._day) / self.daily)
+        usage = self.utilization()
         if target > current:
             # Never spend a command on an already sun-limited inverter.
             # A fresh request must still authorize the next attempt.
