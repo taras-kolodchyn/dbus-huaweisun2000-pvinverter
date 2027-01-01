@@ -376,6 +376,28 @@ The driver reads at most one register range per cycle after PV and any meter rea
 
 The [Huawei register definitions](https://www.holzheizer-forum.de/attachment/36648-huawei-modbus-register-aktuell-pdf/#page=27) and [model-specific definitions](https://community.jeedom.com/uploads/short-url/cEJpNRU5j3k0LvPW43eRU7nKzfr.pdf#page=37) vary by firmware and inverter family. Check `State`, `Reasons` and `LastUpdateTimestamp`. A scan with no detected blocker still reports `unverified`. Reading a register cannot prove write acceptance, response speed, automatic fallback or island protection. `ControlEnabled` stays zero and the driver never publishes `/Ac/PowerLimit`.
 
+### Power control preview for Venus OS 3.90
+
+The driver publishes a read-only summary under `/Diagnostics/PowerControl/` on the existing PV service when either Shadow Mode or the register probe is already enabled. Both options remain off by default. The summary adds no Modbus traffic, settings or ESS endpoints. It shares the GX language setting with the Smart Meter display. The HTML preview runs locally and does not add a page to Remote Console or VRM.
+
+| Fields | Meaning |
+| --- | --- |
+| `PowerControl`, `EssControl`, `AutoRecovery` | Always 0. These describe the driver's capabilities. The system ESS settings are independent. |
+| `ShadowMode` | 1 when the driver is configured to simulate. Check the reasons for missing or invalid measurements. |
+| `MaxPower`, `Position`, `Mode` | Reported `/Ac/MaxPower` in watts, configured PV position (0 AC-In 1, 1 AC-Out, 2 AC-In 2), and observed ESS phase mode (`Total`, `PerPhase`, `External` or `unknown`). The power value clears after a failed PV poll. |
+| `HardwareTimeout`, `EmergencyProtection` | Always `unverified`. Reading a duration from 42019 cannot demonstrate expiry or emergency protection. |
+| `Reasons`, `Blockers`, `Language` | Comma-separated codes, their explanation and the display language. Ukrainian follows the GX language, with English as fallback. |
+
+Generate a self-contained local preview from the repository root. Each command requires a new output file.
+
+```bash
+python3 -IS tools/venus_control_panel.py --demo uk --output preview-uk.html
+python3 -IS tools/venus_control_panel.py --demo en --output preview-en.html
+python3 -IS tools/venus_control_panel.py --snapshot snapshot.json --output panel.html
+```
+
+The demos use synthetic 30,000 W, AC-In 2 and Total values. The snapshot option uses a saved [Venus inventory](tools/venus_snapshot.py) with the `power_panel` section and its recorded GX language. Older inventories and Shadow Mode logs lack this section. Open the generated HTML in a browser to inspect the values and expand the diagnostic codes. The page has no live connection, scripts or controls for applying changes.
+
 ## Updating
 
 ```bash

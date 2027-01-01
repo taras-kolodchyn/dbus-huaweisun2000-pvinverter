@@ -313,11 +313,15 @@ def test_shadow_only_consumes_existing_reads_and_never_advertises_control():
     )
     paths = svc._dbusservice.paths
     assert paths.get(root + "State") == "waiting"
+    panel = "/Diagnostics/PowerControl/"
+    assert paths[panel + "ShadowMode"] == 1
+    assert paths[panel + "MaxPower"] is None
     assert not any(k.startswith("/Diagnostics/PowerReadiness/") for k in paths)
     clock = Mock(return_value=0)
     svc._smart_meter._clock = clock
     svc._update()
     assert paths[root + "State"] == "active"
+    assert paths[panel + "MaxPower"] == 30000
     assert paths[root + "Total/Limit"] == 12000
     assert paths[root + "PerPhase/Limit"] == 9000
     assert paths[root + "PerPhase/Reduction"] == 3000
@@ -329,7 +333,7 @@ def test_shadow_only_consumes_existing_reads_and_never_advertises_control():
     assert paths["/Role"] == "pvinverter"
     assert "/Ac/PowerLimit" not in paths
     for path, meta in svc._dbusservice.meta.items():
-        if path.startswith(root):
+        if path.startswith((root, panel)):
             assert meta["writeable"] is False
             assert meta["onchangecallback"] is None
     svc._update()
@@ -348,6 +352,7 @@ def test_shadow_only_consumes_existing_reads_and_never_advertises_control():
     connector.getData = Mock(return_value=None)
     svc._update()
     assert paths[root + "State"] == "inverter-offline"
+    assert paths[panel + "MaxPower"] is None
     assert paths[root + "PerPhase/Limit"] is None
     assert read.call_count == 3
 
@@ -365,6 +370,9 @@ def test_shadow_never_activates_disabled_meter():
     )
     svc._update()
     assert svc._dbusservice.paths.get("/Diagnostics/Shadow/State") == "meter-disabled"
+    assert (
+        "meter-disabled" in svc._dbusservice.paths["/Diagnostics/PowerControl/Reasons"]
+    )
     assert "/Ac/PowerLimit" not in svc._dbusservice.paths
 
 
@@ -483,10 +491,19 @@ def test_indicator_service_reuses_samples_and_has_no_writable_paths(
     assert services[pv_name].paths["/Ac/Power"] == 42
     (language_changed,) = settings.watch_gui_language.call_args.args
     language_changed("uk")
+    settings.watch_gui_language.assert_called_once()
+    panel = "/Diagnostics/PowerControl/"
+    if shadow_mode:
+        assert services[pv_name].paths[panel + "Language"] == "uk"
+        assert "запис" in services[pv_name].paths[panel + "Blockers"].lower()
+    else:
+        assert not any(k.startswith(panel) for k in services[pv_name].paths)
     assert ui.paths["/GenericInput/5/Settings/PrimaryLabel"] == "Сьогодні"
     assert ui.paths[total + "Settings/PrimaryLabel"] == "Імпорт"
     assert ui.paths[total + "Value"] == 350
     language_changed("en")
+    if shadow_mode:
+        assert services[pv_name].paths[panel + "Language"] == "en"
     assert ui.paths["/GenericInput/5/Settings/PrimaryLabel"] == "Today"
     assert connector.calls == 2 and read.call_count == 1
     clock.return_value = 5
@@ -1189,6 +1206,8 @@ def test_optional_power_probe_runs_after_existing_reads(meter):
     assert calls == ([37100, 40125] if meter else [40125])
     paths = svc._dbusservice.paths
     assert paths[root + "R40125/Value"] == 100 and paths["/Connected"] == 1
+    assert paths["/Diagnostics/PowerControl/ShadowMode"] == 0
+    assert "probe-incomplete" in paths["/Diagnostics/PowerControl/Reasons"]
     assert "/Ac/PowerLimit" not in paths
     assert all(
         not meta["writeable"]
@@ -1199,3 +1218,37 @@ def test_optional_power_probe_runs_after_existing_reads(meter):
     svc._update()
     assert paths[root + "State"] == "unavailable"
     assert paths[root + "R40125/Value"] is None
+
+
+def test_failed_panel_publish_recovers_without_interrupting_polling():
+    class FailingPaths(dict):
+        fail = True
+
+        def __setitem__(self, key, value):
+            if self.fail and key == "/Diagnostics/PowerControl/Reasons":
+                self.fail = False
+                raise RuntimeError("panel update failed")
+            super().__setitem__(key, value)
+
+    settings = FakeSettingsForService()
+    settings.set("shadow_mode", 1)
+    pv = {"/Ac/MaxPower": 30000, "/Ac/Power": 1100}
+    connector = SequencedConnector([pv, None, pv])
+    svc = m.DbusSun2000Service(
+        "test.panel",
+        settings,
+        m._build_dbus_paths(),
+        connector,
+        service_factory=FakeService,
+        timeout_add=SpyTimeout().add,
+    )
+    paths = svc._dbusservice.paths = FailingPaths(svc._dbusservice.paths)
+    svc._update()
+    assert paths["/Ac/Power"] == 1100 and paths["/Connected"] == 1
+    svc._update()
+    root = "/Diagnostics/PowerControl/"
+    assert paths[root + "MaxPower"] is None
+    svc._update()
+    assert paths[root + "MaxPower"] == 30000 and paths["/Connected"] == 1
+    assert paths[root + "PowerControl"] == 0
+    assert "/Ac/PowerLimit" not in paths

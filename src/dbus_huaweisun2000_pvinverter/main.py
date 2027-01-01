@@ -26,7 +26,13 @@ from gi.repository import GLib
 from dbus.mainloop.glib import DBusGMainLoop
 
 from .connector_modbus import ModbusDataCollector2000Delux
-from . import meter_indicators, power_readiness, power_shadow, victron_shadow
+from . import (
+    meter_indicators,
+    power_panel,
+    power_readiness,
+    power_shadow,
+    victron_shadow,
+)
 from .victron_reader import VictronReader
 from .meter_energy import MeterEnergy, STATE_FILE
 from .metrics import SERVICE_METRICS
@@ -251,6 +257,28 @@ class DbusSun2000Service:
                 onchangecallback=self._handlechangedvalue,
             )
 
+        self._panel_inputs = None
+        language = None
+        preview = self._shadow is not None or self._probe is not None
+        if preview or meter_mode == config.SMART_METER_INDICATORS:
+            watch = getattr(settings, "watch_gui_language", None)
+            if watch is not None:
+                language = watch(self._on_gui_language)
+        if preview:
+            self._panel_inputs = dict(
+                language=language,
+                shadow=self._shadow is not None,
+                position=settings.get("position"),
+                probe=power_readiness.empty() if self._probe is not None else None,
+                gx=dict(
+                    State="meter-disabled" if self._smart_meter is None else "waiting"
+                ),
+            )
+            self._panel = power_panel.view(**self._panel_inputs)
+            for name, value in self._panel.items():
+                self._dbusservice.add_path(
+                    power_panel.ROOT + name, value, writeable=False
+                )
         self._dbusservice.register()
 
         if meter_mode == config.SMART_METER_INDICATORS:
@@ -274,7 +302,6 @@ class DbusSun2000Service:
                     source=f"{identity}/{settings.get('modbus_unit')}/{zone}",
                     zone=zone,
                 )
-                language = settings.watch_gui_language(self._on_gui_language)
                 self._indicators = meter_indicators.MeterIndicators(
                     service, instance, energy, language=language
                 )
@@ -292,8 +319,27 @@ class DbusSun2000Service:
         self._schedule_next_update(self._update_interval_ms)
 
     def _on_gui_language(self, language):
+        self._refresh_panel(language=language)
         if self._indicators is not None:
             self._indicators.set_language(language)
+
+    def _refresh_panel(self, **changes):
+        if self._panel_inputs is None:
+            return
+        try:
+            self._panel_inputs.update(changes)
+            row = power_panel.view(**self._panel_inputs)
+            if row != self._panel:
+                with self._dbusservice as service:
+                    for key, value in row.items():
+                        if self._panel is None or self._panel[key] != value:
+                            service[power_panel.ROOT + key] = value
+                self._panel = row
+        except Exception:
+            # An interrupted batch may already have changed some values.
+            # Republish every field on the next refresh, including invalids.
+            self._panel = None
+            LOG.exception("Could not refresh power control diagnostics")
 
     def _schedule_next_update(self, delay_ms):
         self._timeout_add(max(int(delay_ms), 100), self._update)
@@ -468,6 +514,10 @@ class DbusSun2000Service:
 
         # Commit PV first. Count meter time towards the polling interval but
         # don't start another cycle until this one has released the socket.
+        if self._panel_inputs is not None:
+            self._refresh_panel(
+                watts=None if self._failure_count else meter_data.get("/Ac/MaxPower")
+            )
         due = None
         if self._read_executor is None and self._probe is None:
             self._schedule_next_update(next_delay_ms)
@@ -518,7 +568,9 @@ class DbusSun2000Service:
                 with self._dbusservice as service:
                     for key, value in row.items():
                         service[power_readiness.ROOT + key] = value
+                self._refresh_panel(probe=row)
         except Exception:
+            self._refresh_panel(probe=power_readiness.empty("error"))
             LOG.exception("Could not update power readiness diagnostics")
         finally:
             self._schedule_next_update(round((due - time.monotonic()) * 1000))
@@ -583,6 +635,8 @@ class DbusSun2000Service:
                     service[victron_shadow.ROOT + key] = value
         except Exception:
             LOG.exception("Could not publish Victron shadow diagnostics")
+            data = victron_shadow.empty("error")
+        self._refresh_panel(gx=data)
 
     def _publish_shadow(self, result):
         with self._dbusservice as s:
@@ -612,6 +666,7 @@ class DbusSun2000Service:
                 return False
 
             self._settings.set("position", position)
+            self._refresh_panel(position=position)
             LOG.info("Updated runtime position to %d", position)
             return True
 

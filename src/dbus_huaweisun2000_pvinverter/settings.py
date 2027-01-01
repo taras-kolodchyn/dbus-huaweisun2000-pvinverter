@@ -244,7 +244,7 @@ class HuaweiSUN2000Settings(object):
                 if "Value" in changes:
                     on_change(changes["Value"])
             except Exception:
-                logging.exception("Could not refresh Smart Meter labels")
+                logging.exception("Could not refresh Huawei labels")
 
         try:
             from vedbus import VeDbusItemImport
@@ -258,7 +258,7 @@ class HuaweiSUN2000Settings(object):
             )
             return self._gui_language.get_value()
         except Exception as exc:
-            logging.warning("Using English Smart Meter labels: %s", exc)
+            logging.warning("Using English Huawei labels: %s", exc)
             return None
 
     def get_meter_timezone(self):

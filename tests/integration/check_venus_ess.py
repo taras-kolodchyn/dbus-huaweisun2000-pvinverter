@@ -303,6 +303,19 @@ def check_shadow(address):
         assert gx_limit.SetValue(7000) != 0
         assert gx_limit.GetValue() == 11950
         paths = item("/").GetValue()
+        panel = "/Diagnostics/PowerControl/"
+        fields = [
+            "/" + k.lstrip("/") for k in paths if k.lstrip("/").startswith(panel[1:])
+        ]
+        assert item(panel + "Mode").GetValue() == "Total"
+        assert item(panel + "MaxPower").GetValue() == 30000
+        assert item(panel + "Position").GetValue() == 2
+        assert item(panel + "ShadowMode").GetValue() == 1
+        assert item(panel + "PowerControl").GetValue() == 0
+        assert len(fields) >= 12
+        for key in fields:
+            assert item(key).SetValue(1) != 0
+        assert item(panel + "PowerControl").GetValue() == 0
         source = dbus.Interface(
             client.get_object(
                 name, "/", introspect=False, follow_name_owner_changes=True

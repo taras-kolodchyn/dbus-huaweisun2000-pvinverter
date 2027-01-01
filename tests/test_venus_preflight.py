@@ -241,6 +241,10 @@ def test_local_export_only_reads_bus_and_filters_identifiers(tmp_path):
         **s["pv"],
         **{"Diagnostics/Shadow/" + k: v for k, v in s["shadow"].items()},
         "Diagnostics/PowerReadiness/ControlEnabled": 0,
+        "Diagnostics/PowerControl/Language": "uk",
+        "Diagnostics/PowerControl/Blockers": "private",
+        "Diagnostics/PowerControl/Serial": "private",
+        "Diagnostics/PowerControl/MaxPower": 30000,
         "Serial": "private",
     }
     vebus = PREFIX + "vebus.lab"
@@ -274,4 +278,6 @@ def test_local_export_only_reads_bus_and_filters_identifiers(tmp_path):
     data = collect(Bus(), tmp_path / "driver", system_root=tmp_path, read_error=OSError)
     assert data["quattros"] == 3 and data["vaillant"] == 1 and data["modules"] == 16
     assert "private" not in json.dumps(data)
+    assert data["power_panel"]["Language"] == "uk"
+    assert data["power_panel"]["MaxPower"] == 30000
     assert set(data["shadow"]["pv"]) == set(PV_KEYS)

@@ -131,6 +131,24 @@ def collect(bus, root, *, read_error, system_root=Path("/"), backup_dir=None):
         result[key] = get(PREFIX + "settings", "/Settings/DynamicEss/" + path)
     raw = get(SERVICE, "/")
     result.update(inventory(raw, devices))
+    prefix = "Diagnostics/PowerControl/"
+    if raw and prefix + "Language" in raw:
+        result["power_panel"] = {
+            field: raw.get(prefix + field)
+            for field in (
+                "Language",
+                "MaxPower",
+                "Position",
+                "Mode",
+                "ShadowMode",
+                "Reasons",
+                "PowerControl",
+                "EssControl",
+                "AutoRecovery",
+                "HardwareTimeout",
+                "EmergencyProtection",
+            )
+        }
     if raw and "Diagnostics/Shadow/Victron/State" in raw:
         result["shadow"] = next(extended_samples(lambda: raw, 1))
     if backup_dir is not None:

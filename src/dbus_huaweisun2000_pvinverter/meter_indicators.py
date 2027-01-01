@@ -72,7 +72,7 @@ UKRAINIAN = {
 }
 
 
-def _language(code):
+def gui_language(code):
     if isinstance(code, str) and code.lower().replace("_", "-").split("-")[0] == "uk":
         return "uk"
     return "en"
@@ -105,7 +105,7 @@ class MeterIndicators:
         self._service = service
         self._energy = energy if energy is not None else MeterEnergy()
         self._snapshot = {"State": "waiting"}
-        self._language = _language(language)
+        self._language = gui_language(language)
         self._static_labels = {}
         # Ignore a legacy selection without rewriting saved daily openings.
         self._energy.period = 0
@@ -151,7 +151,7 @@ class MeterIndicators:
         self._service.add_path(path, self._translate(text), writeable=False)
 
     def set_language(self, code):
-        language = _language(code)
+        language = gui_language(code)
         if language != self._language:
             self._language = language
             self._refresh(relabel=True)
