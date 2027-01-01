@@ -14,10 +14,11 @@ from simulate_dbus_power_limit import PowerLimitModel, DIAG, Supply  # noqa: E40
 from simulate_grid_return import metrics  # noqa: E402
 
 
-def trial(mode, rate, delay, shed, forecast):
+def trial(mode, rate, delay, shed, forecast, *, adaptive=False):
     """Match the proposal schedule even when the two plants diverge."""
     model = PowerLimitModel(
         forecast=forecast,
+        adaptive=adaptive,
         source_policy=True,
         dongle_guard=True,
         check_inputs=True,
@@ -65,6 +66,10 @@ def trial(mode, rate, delay, shed, forecast):
                 cap=model.paths[DIAG + "RecoveryCapWatts"],
                 forecast=model.prediction,
             )
+            if adaptive:
+                rows[-1].update(
+                    model.adaptive.diagnostics(model.paths[DIAG + "ForecastReason"])
+                )
     return dict(
         **metrics(rows),
         recovery_s=None if shed else recovery_time(rows),
@@ -76,15 +81,32 @@ def trial(mode, rate, delay, shed, forecast):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--trace", action="store_true")
+    parser.add_argument(
+        "--adaptive",
+        action="store_true",
+        help="Add the reserve and response history policy",
+    )
     args = parser.parse_args()
+    names = (
+        ("baseline", "forecast", "reserve", "adaptive")
+        if args.adaptive
+        else ("baseline", "forecast")
+    )
     pairs = []
     for mode in (1, 2):
         for rate in (0.5, 5):
             for delay in (1, 2, 4):
                 for shed in (False, True):
                     pair = dict(mode=mode, rate=rate, delay_s=delay, shed=shed)
-                    for name in ("baseline", "forecast"):
-                        result = trial(mode, rate, delay, shed, name == "forecast")
+                    for name in names:
+                        result = trial(
+                            mode,
+                            rate,
+                            delay,
+                            shed,
+                            name in ("forecast", "adaptive"),
+                            adaptive=name in ("reserve", "adaptive"),
+                        )
                         if not args.trace:
                             del result["rows"]
                         pair[name] = result

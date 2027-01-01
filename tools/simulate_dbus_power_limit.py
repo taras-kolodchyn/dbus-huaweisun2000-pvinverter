@@ -119,17 +119,25 @@ class PowerLimitModel:
         dongle_guard=False,
         check_inputs=False,
         forecast=False,
+        adaptive=False,
     ):
         if check_inputs and not dongle_guard:
             raise ValueError("Input checks require guarded source recovery")
         if type(forecast) is not bool or (forecast and not check_inputs):
             raise ValueError("Forecast requires checked source recovery")
+        if type(adaptive) is not bool or (adaptive and not check_inputs):
+            raise ValueError("Adaptive recovery requires checked source recovery")
+        self.adaptive = None
+        if adaptive:
+            from ess_adaptive import AdaptiveRecovery
+
+            self.adaptive = AdaptiveRecovery(RATING)
         self.prediction = None
         self.forecast = None
         if forecast:
             from ess_forecast import PowerForecast
 
-            self.forecast = PowerForecast(RATING)
+            self.forecast = PowerForecast(RATING, self.adaptive)
         self.check_inputs = check_inputs
         self.grid_recovery = False
         self.return_start = None
@@ -206,6 +214,9 @@ class PowerLimitModel:
             self.paths[DIAG + "Evidence"] = "waiting"
             self.paths[DIAG + "RecoveryCapWatts"] = None
             self.paths[DIAG + "Recovering"] = False
+        if adaptive:
+            self.paths[DIAG + "ReserveWatts"] = None
+            self.paths[DIAG + "ForecastReason"] = "waiting"
         if forecast:
             self.paths[DIAG + "ForecastStepWatts"] = None
 
@@ -276,6 +287,22 @@ class PowerLimitModel:
         # Never allocate the same charging budget to AC and DC solar.
         free = evidence.charge_w - evidence.mppt_reserve
         cap = min(RATING, evidence.load_cap_w + int(free))
+        if self.adaptive:
+            if (
+                isinstance(f, Feedback)
+                and isinstance(f.ve, VEBus)
+                and f.valid(self.second, RATING)
+                and f.position == 1
+                and f.ve.active_input == 1
+                and f.ve.second == self.second
+                and f.pv == power
+                and f.grid == evidence.phases
+            ):
+                cap = min(
+                    cap, self.adaptive.observe(self.second, f, evidence, readback)
+                )
+            else:
+                self.adaptive.reset()
         dropped = self.last_charge is not None and evidence.charge_w < self.last_charge
         # Enforce a tighter budget even between controller calls. After a
         # reconnect the first sample may only verify the recovery journal.
@@ -363,6 +390,10 @@ class PowerLimitModel:
                 if type(request) is int:
                     request = min(request, cap)
                 self.last_charge = evidence.charge_w
+        if self.adaptive:
+            if self.supply not in ("grid", "charge-cut"):
+                self.adaptive.reset()
+            self.paths[DIAG + "ReserveWatts"] = self.adaptive.watts
         self.paths[DIAG + "Supply"] = self.supply
         self.paths[DIAG + "RequestWatts"] = pending
         if self.forecast:
@@ -495,6 +526,26 @@ class PowerLimitModel:
             self.paths[DIAG + "ForecastStepWatts"] = (
                 self.prediction["step_w"] if self.prediction else None
             )
+        if self.adaptive:
+            self.adaptive.history.sent(command, result)
+            reason = self.forecast.reason if self.forecast else "reserve-only"
+            if self.supply not in ("grid", "charge-cut"):
+                reason = "not-grid"
+            elif result not in ("ack", "none"):
+                reason = result
+            elif command is not None and command < readback:
+                reason = "tighten"
+            elif self.prediction:
+                reason = "forecast"
+            elif plan.state == "grid-handoff":
+                reason = "handoff"
+            elif reason == "eligible":
+                reason = (
+                    "waiting-for-request"
+                    if self.paths[DIAG + "RequestWatts"] is None
+                    else "planner-hold"
+                )
+            self.paths[DIAG + "ForecastReason"] = reason
         if self._dongle is None:
             self.inverter.advance(self.second, None if refuse else command)
         else:

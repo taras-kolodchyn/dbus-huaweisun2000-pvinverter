@@ -38,9 +38,13 @@ class DynamicSite(TransferSite):
         )
         if model.forecast:
             self.rows[-1]["forecast"] = model.prediction
+        if model.adaptive:
+            self.rows[-1].update(
+                model.adaptive.diagnostics(model.paths[DIAG + "ForecastReason"])
+            )
 
 
-def check(mode, rate, policy, soc, forecast=False):
+def check(mode, rate, policy, soc, forecast=False, adaptive=False):
     site = DynamicSite(mode, policy, soc)
     with power_limit_lab(
         site=site,
@@ -49,6 +53,7 @@ def check(mode, rate, policy, soc, forecast=False):
         dongle_guard=True,
         check_inputs=True,
         forecast=forecast,
+        adaptive=adaptive,
         device_ttl=90,
         gradient=rate,
         response_delay=2,
@@ -86,6 +91,12 @@ def check(mode, rate, policy, soc, forecast=False):
     for r in rows:
         assert abs(r["error_w"]) < 1e-6 and r["pv_w"] <= r["available_w"]
         assert r["state"] not in ("conflict", "ac-stalled", "ac-rising")
+        if adaptive:
+            assert r["reason"]
+            if r["source"] != "grid" or r["evidence"] != "valid":
+                assert r["reserve_w"] is None
+            if r.get("forecast"):
+                assert r["reason"] == "forecast" and r["response"]["up"]["count"]
         cmd = r["command"]
         if r["source"] != "grid" or r["evidence"] != "valid":
             assert cmd in (None, 0), r
@@ -116,10 +127,18 @@ if __name__ == "__main__":
     parser.add_argument("--priority", choices=trial.POLICIES, default="adaptive")
     parser.add_argument("--soc", type=int, choices=(85, 100), default=85)
     parser.add_argument("--forecast", action="store_true")
+    parser.add_argument("--adaptive", action="store_true")
     args = parser.parse_args()
     print(
         json.dumps(
-            check(args.mode, args.gradient, args.priority, args.soc, args.forecast),
+            check(
+                args.mode,
+                args.gradient,
+                args.priority,
+                args.soc,
+                args.forecast or args.adaptive,
+                args.adaptive,
+            ),
             allow_nan=False,
         )
     )

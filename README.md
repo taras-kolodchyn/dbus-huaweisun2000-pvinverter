@@ -1000,6 +1000,35 @@ For the isolated beta22 controller, use the recovery helper above with `check_ve
 
 **Load rejection remains a limitation.** At 5%/s and 2 s delay, the paired Total case recovers in 25 s instead of 69 s under constant load. With the abrupt 9 to 1 kW drop, peak net export rises from 5 to 7.4 kW and exported energy from 5.83 to 10.22 Wh. Both policies issue the cut on the first changed sample. More PV is already flowing before that sample. This experiment provides no zero-export guarantee.
 
+##### Adaptive reserve and response history (offline only)
+
+These optional AC-Out experiments leave the driver, ESS setpoint, device timer and Shadow Mode untouched. The [reserve](tools/ess_adaptive.py) limits the modeled PV proposal. Quattros may supply part of the difference from the battery. A reserve of 1 kW does not guarantee 1 kW of measured import.
+
+```bash
+python3 -IS tools/compare_power_forecast.py --adaptive --trace > four-policies.json
+python3 -IS tools/simulate_grid_return.py --adaptive --trace > adaptive-mixed.json
+python3 -IS tools/stress_grid_return.py --cases 10000 --seed 390000 --workers 8 --save stress-results
+python3 -IS tools/stress_grid_return.py --seed 391890 --trace > replay.json
+```
+
+The first comparison and [stress sweep](tools/stress_grid_return.py) distinguish four policies. `baseline` retains the 600 W rise filter. `forecast` uses the original forecast. `reserve` adds headroom to the baseline. `adaptive` combines headroom and history-aware forecasting. For the mixed profile, `--adaptive` selects the combined policy, independently of MPPT priority. The same switch works in the isolated `check_dynamic_return.py` controller helper above.
+
+- The reserve starts at 50 W and increases with load above 5 kW, the six-sample load range, limited charging room and measured latency. It is capped at 2 kW for the 50 W fixture. Only observed battery charging after subtracting MPPT can add room, within the remaining DC allowance. The reserve can prolong battery discharge even at constant load.
+- `response.up` and `response.down` summarize up to 16 settled steps over 120 s. Only confirmed steps with two interior slope samples qualify for a rate. Each direction uses its slowest observed rate and longest delay. A change above 10% in rate or one second in delay requires requalification. Gaps, missing evidence, changed sun, lost acknowledgements and rejected commands clear history. The original six-second forecast still requires a fresh rise. Until three consistent rises and one measured fall, its step is at most 1.5 kW. A measured fall can tighten it further. The trace records `reason`, `reserve_w` and the confidence of each direction. Confidence labels describe evidence counts, not statistical probabilities.
+- Each seed fixes 75 one-second samples for all four policies, including a 3–7.5 kW pump, variable sunlight, MPPT, SOC, charge cuts, independent up/down rates, AC lag and readback jitter. A fault can coincide with the pump stop or a request. Faults include stale meter or phase timestamps, BMS loss, offline transport, a GX restart retaining only the journal, island and generator transfers. Non-grid intervals test arbitration only. Energy and peak export use physical grid seconds even if telemetry is unavailable. Commands count all intervals.
+- Use a new directory for `--save`. It contains the summary and reproducible traces for worst peaks, energy, regressions and command violations. The sweep exits nonzero for a failed command invariant. Check export, import, PV, discharge and command counts separately. A valid command can still leave transient export while the plant responds. Compare forecast errors alongside sample counts because the two predictors can qualify different steps.
+
+For seeds 390000–399999, mean energies per case and the 95th percentile of peak net export were:
+
+| Policy | Huawei Wh | Import Wh | Export Wh | Discharge Wh | P95 peak W |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Baseline | 27.43 | 13.92 | 0.294 | 56.53 | 1,150 |
+| Forecast | 28.42 | 13.85 | 0.451 | 55.91 | 2,100 |
+| Reserve | 25.93 | 14.51 | 0.247 | 57.07 | 819 |
+| Adaptive | 26.49 | 14.47 | 0.312 | 56.69 | 1,450 |
+
+All four policies passed the command checks. Both reserve variants still reached 6.58 kW of net export with a stale phase in seed 392641. The combined policy increased peak export over baseline in 461 cases and reduced it in 411. These short synthetic windows emphasize disturbances and cannot estimate daily savings or establish safe equipment limits.
+
 ##### Telemetry and timer experiments
 
 Use the earlier `run_venus_test` helper with the cached image and loopback only.

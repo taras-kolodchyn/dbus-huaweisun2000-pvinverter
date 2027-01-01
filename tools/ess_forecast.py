@@ -15,7 +15,9 @@ HORIZON = 6
 class PowerForecast:
     """Fit an acknowledged rise, then forecast the next step from current data."""
 
-    def __init__(self, rating):
+    def __init__(self, rating, adaptive=None):
+        self.adaptive = adaptive
+        self.reason = "waiting"
         self.rating = rating
         self.reset()
 
@@ -28,6 +30,7 @@ class PowerForecast:
     def observe(self, now, f, readback):
         # The caller supplies only the coherent samples accepted by grid_demand.
         self.decision = None
+        self.reason = "no-recovery-feedback"
         if f is None or readback is None:
             self.reset()
             return
@@ -56,9 +59,13 @@ class PowerForecast:
                 command_w=None,
             )
         )
+        self.reason = "eligible" if self.fit else "no-confirmed-rate"
         if self.fit and (
             now - self.fit["t"] > MAX_AGE or not self.matches(now, f.pv, readback)
         ):
+            self.reason = (
+                "expired" if now - self.fit["t"] > MAX_AGE else "response-changed"
+            )
             self.reset()
             return
         if (
@@ -84,6 +91,7 @@ class PowerForecast:
             self.reset()
             return
         self.fit = step
+        self.reason = "eligible"
 
     def matches(self, now, pv, readback):
         # Even a short rise that cannot identify a new rate can falsify one.
@@ -111,6 +119,7 @@ class PowerForecast:
     def suggest(self, request, limit):
         if not self.fit or len(self.samples) < 3:
             return None
+        self.reason = "not-settled"
         f = self.samples[-1]
         if any(
             r["readback_w"] != limit or r["pv_w"] != limit
@@ -123,11 +132,29 @@ class PowerForecast:
         fall = tuple(
             max(0, max(a[i] - b[i] for a, b in zip(loads, loads[1:]))) for i in range(3)
         )
+        self.reason = "load-falling"
         if max(fall) > 50:
             return 0
         rate = self.fit["w_per_s"]
         delay = self.fit["delay_s"]
         lag = max(delay, self.fit["readback_s"])
+        ceiling = self.rating * 0.1
+        if self.adaptive:
+            history = self.adaptive.history
+            up, down = history.summary("up"), history.summary("down")
+            if "changed" in (up["confidence"], down["confidence"]):
+                self.reason = "response-changed"
+                return None
+            if not up["count"]:
+                self.reason = "no-confirmed-rate"
+                return None
+            lag = max(lag, history.lag)
+            rate = min(rate, up["w_per_s"])
+            delay = max(delay, up["delay_s"])
+            if up["confidence"] != "repeated" or not down["count"]:
+                ceiling = self.rating * 0.05
+            if down["count"]:
+                ceiling = min(ceiling, down["w_per_s"] * max(0, HORIZON - lag))
         horizon = HORIZON
         # Do not assume that increasing demand or future charging permission
         # will absorb PV. Reserve one full response horizon for falling loads.
@@ -138,16 +165,18 @@ class PowerForecast:
         # Keep the usual hold if even a normal step cannot settle within
         # one five-second ESS interval. A slow ramp leaves more PV exposed
         # to a sudden load rejection.
+        self.reason = "slow-response"
         if (
             lag + self.rating * 0.02 / rate > horizon - 1
             or imported < 0
             or discharge <= TOLERANCE
         ):
             return None
+        self.reason = "no-headroom"
         step = int(
             min(
                 request - limit,
-                self.rating * 0.10,
+                ceiling,
                 rate * (horizon - lag),
                 f.available - limit,
                 discharge + imported,
@@ -189,6 +218,7 @@ class PowerForecast:
             ):
                 return 0
             trajectory.append(watts)
+        self.reason = "eligible"
         self.decision = dict(
             step_w=step,
             rate_w_s=rate,

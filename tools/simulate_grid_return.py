@@ -135,10 +135,11 @@ def report(rows, mode, rate, policy, soc):
     )
 
 
-def run(mode, rate, policy, soc=85, *, forecast=False):
+def run(mode, rate, policy, soc=85, *, forecast=False, adaptive=False):
     """Repeatable synthetic requests, distinct from the stock controller run."""
     m = PowerLimitModel(
         forecast=forecast,
+        adaptive=adaptive,
         source_policy=True,
         dongle_guard=True,
         check_inputs=True,
@@ -207,6 +208,8 @@ def run(mode, rate, policy, soc=85, *, forecast=False):
         rows.append(record(t, bank, frames[-1], m.pv["/Ac/Power"], m.paths))
         if forecast:
             rows[-1]["forecast"] = m.prediction
+        if adaptive:
+            rows[-1].update(m.adaptive.diagnostics(m.paths[DIAG + "ForecastReason"]))
     result = report(rows, mode, rate, policy, soc)
     if forecast:
         from ess_forecast import evaluate
@@ -278,7 +281,14 @@ def main():
     parser.add_argument("--trace", action="store_true")
     parser.add_argument("--full-shed", action="store_true")
     parser.add_argument("--forecast", action="store_true")
+    parser.add_argument(
+        "--adaptive",
+        action="store_true",
+        help="Enable reserve and response history with forecasting",
+    )
     args = parser.parse_args()
+    if args.adaptive:
+        args.forecast = True
     if args.full_shed and args.forecast:
         parser.error("The full-shed fixture has no grid recovery")
     if args.full_shed:
@@ -293,7 +303,14 @@ def main():
         for mode in (1, 2):
             for rate in (0.5, 5):
                 for policy in POLICIES:
-                    r = run(mode, rate, policy, soc, forecast=args.forecast)
+                    r = run(
+                        mode,
+                        rate,
+                        policy,
+                        soc,
+                        forecast=args.forecast,
+                        adaptive=args.adaptive,
+                    )
                     if not args.trace:
                         del r["rows"]
                     results.append(r)
