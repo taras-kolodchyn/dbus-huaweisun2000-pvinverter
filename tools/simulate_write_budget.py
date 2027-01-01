@@ -18,6 +18,7 @@ from simulate_shadow_stability import site  # noqa: E402
 from write_budget import (  # noqa: E402
     MIN_RECOVERY_W,
     RATING,
+    RENEWAL_MS,
     SAMPLE_MS,
     BatterySample,
     WriteBudget,
@@ -255,7 +256,7 @@ def replay(
                 conserve = False
                 if optimize and budget is not None:
                     budget.advance(now_ms)
-                    conserve = budget.reserve_pressure(percent=75)
+                    conserve = budget.should_conserve()
                 proposed = falling.filter(
                     tick, request, min(cap, actual), rate, conserve=conserve
                 )
@@ -266,7 +267,9 @@ def replay(
                     budget.utilization() >= 1 and not budget.reserve_pressure()
                 )
                 wish = priority.filter(sample, wish, using_reserve)
-            renew = last is not None and tick - last >= 600 and cap < RATING
+            renew = (
+                last is not None and (tick - last) * 1000 >= RENEWAL_MS and cap < RATING
+            )
             target = dispatch(budget, now_ms, cap, wish, renew, battery_aware, sample)
         if request is not None and (target if target is not None else cap) > request:
             late += 1

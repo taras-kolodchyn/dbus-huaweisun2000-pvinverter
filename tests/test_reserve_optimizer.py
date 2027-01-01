@@ -136,14 +136,95 @@ def test_pressure_does_not_group_a_step_slower_than_the_request_cadence():
     assert observed.filter(60, 6000, 6200, 150, conserve=True) == 6000
 
 
-def test_short_replay_shows_cost_and_retains_the_original_policy():
+@pytest.mark.parametrize(
+    "seconds,reserve",
+    [
+        (3600, 25),  # The 150 attempts fit exactly.
+        (3600, 50),  # The first hour has 30 unused attempts.
+        (10800, 50),  # Sustained activity, ample room in both windows.
+        (28800, 75),  # 1,200 attempts fit within the 1,260 daily allowance.
+        (28800, 67),  # Only two attempts to spare at the end of the run.
+        (28800, 68),
+        (28800, 69),
+        (28800, 70),
+        (28800, 80),
+    ],
+)
+def test_unused_reserve_never_costs_a_premature_fast_cut(seconds, reserve):
     from simulate_write_budget import run
 
-    data = run("staircase", 3600)
-    assert data["candidate"]["discharge_wh"] > data["battery_aware"]["discharge_wh"]
+    data = run("staircase", seconds, recovery_percent=reserve)
+    reference = data["battery_aware"]
+    trial = data["candidate"]
+    assert reference["deferred"] == 0
+    assert trial["discharge_ws"] == reference["discharge_ws"]
+    assert trial["grouped_cuts"] == 0
+    assert trial["writes"] == reference["writes"]
+    assert trial["export_ws"] == reference["export_ws"]
     assert data["rejected_by"] == ["discharge_ws"]
     assert data["selected_policy"] == "battery_aware"
     assert data["optimized"] == data["battery_aware"]
+
+
+def test_ending_during_conservation_does_not_claim_a_future_saving():
+    from simulate_write_budget import run
+
+    data = run("staircase", 14400, recovery_percent=50)
+    reference = data["battery_aware"]
+    trial = data["candidate"]
+    assert trial["writes"] < reference["writes"]
+    assert trial["discharge_ws"] > reference["discharge_ws"]
+    assert data["rejected_by"] == ["discharge_ws"]
+    assert data["optimized"] == reference
+
+
+def test_daily_fill_alone_cannot_justify_a_costly_cut():
+    from write_budget import WriteBudget
+
+    budget = WriteBudget(hourly=12, daily=16)
+    for i in range(12):
+        assert budget.admit(i * 900000, 30000 - i, 29999 - i)
+    assert budget.reserve_pressure(percent=75)
+    assert not budget.should_conserve()
+    # A new burst would exhaust the daily allowance in the next interval.
+    for i in range(12, 15):
+        assert budget.admit(10000000 + i, 30000 - i, 29999 - i)
+    assert budget.should_conserve()
+
+
+@pytest.mark.parametrize("window", [3600000, 86400000])
+def test_projected_attempts_discount_slots_expiring_by_the_next_rise(window):
+    from write_budget import WriteBudget
+
+    budget = WriteBudget(
+        hourly=12 if window == 3600000 else 100,
+        daily=12 if window == 86400000 else 100,
+    )
+    for i in range(4):
+        assert budget.admit(i * 1000, 30000 - i, 29999 - i)
+    for i in range(4, 9):
+        assert budget.admit(window - 50000 + i, 30000 - i, 29999 - i)
+    # All nine attempts still count. Two expire within the forecast,
+    # leaving exactly enough room to repeat the last five attempts.
+    budget.advance(window - 30000 + 999)
+    assert budget.should_conserve()
+    budget.advance(window - 30000 + 1000)
+    assert not budget.should_conserve()
+    assert budget.status()["writes"] == budget.status()["day"] == 9
+    assert budget.admit(window - 30000 + 1001, 29991, 0)
+
+
+def test_stale_attempts_cannot_trigger_a_speculative_cut_after_idle():
+    from write_budget import WriteBudget
+
+    budget = WriteBudget(hourly=12, daily=12)
+    for i in range(13):
+        assert budget.admit(i * 10000, 30000 - i, 29999 - i)
+    assert budget.should_conserve()
+    budget.advance(720000)
+    assert budget.reserve_pressure()
+    assert not budget.should_conserve()
+    assert budget.admit(720000, 29987, 0)
 
 
 @pytest.mark.parametrize("restart", [None, 2879, 2941, 9551])

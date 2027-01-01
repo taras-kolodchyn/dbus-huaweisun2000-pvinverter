@@ -1,5 +1,6 @@
 """Offline write accounting. No transport, background queue or real-time clock."""
 
+from bisect import bisect_right
 from collections import deque
 from dataclasses import dataclass
 import json
@@ -11,6 +12,8 @@ HOUR = 3_600_000
 DAY = 24 * HOUR
 RATING = 30000
 SAMPLE_MS = 5000
+RENEWAL_MS = 600_000
+RISE_DELAY_MS = 30_000
 MIN_RECOVERY_W = 1000
 
 
@@ -68,6 +71,7 @@ class WriteBudget:
         self._previous: BatterySample | None = None
         self._day: deque[int] = deque()
         self._hour: deque[int] = deque()
+        self._busy_hour = False
         self._now = 0
         self._target = RATING
         self._resume_after = 0
@@ -99,13 +103,55 @@ class WriteBudget:
         """Larger rolling fill fraction at the last virtual clock advance."""
         return max(len(self._hour) / self.hourly, len(self._day) / self.daily)
 
-    def reserve_pressure(self, *, percent: int = 100) -> bool:
-        """True when either window reaches this share of its enlarged limit."""
+    def _allowances(self) -> tuple[int, int]:
         hour = self.hourly * (100 + self.recovery_percent) // 100
         day = self.daily * (100 + self.recovery_percent) // 100
+        return hour, day
+
+    def reserve_pressure(self, *, percent: int = 100) -> bool:
+        """True when either window reaches this share of its enlarged limit."""
+        hour, day = self._allowances()
         return (
             100 * len(self._hour) >= percent * hour
             or 100 * len(self._day) >= percent * day
+        )
+
+    def should_conserve(self) -> bool:
+        """Track sustained hourly pressure or a shortage before the next rise."""
+        hour, day = self._allowances()
+        count = len(self._hour)
+        recent = count - bisect_right(self._hour, self._now - RENEWAL_MS)
+        if not recent:
+            self._busy_hour = False
+            return False
+
+        # Require both a busy hour and evidence that saving slots matters.
+        # Keep a margin of one recent interval to prevent rapid switching
+        # when grouping itself brings traffic back below the threshold.
+        if 4 * (count + recent) <= 3 * hour:
+            self._busy_hour = False
+        elif 4 * count > 3 * hour and (
+            count >= hour
+            or recent * HOUR > hour * RENEWAL_MS
+            or 2 * len(self._day) >= day
+        ):
+            self._busy_hour = True
+        if self._busy_hour:
+            return True
+        if not self.reserve_pressure(percent=75):
+            return False
+
+        # A mostly used daily allowance alone is not a reason to underfeed
+        # the load. Project the last rise interval, discounting only slots
+        # that will expire. The actual rolling windows remain untouched.
+        attempts = count - bisect_right(self._hour, self._now - RISE_DELAY_MS)
+        end = self._now + RISE_DELAY_MS
+        return any(
+            len(entries) - bisect_right(entries, end - span) + attempts > limit
+            for entries, span, limit in (
+                (self._hour, HOUR, hour),
+                (self._day, DAY, day),
+            )
         )
 
     def _can_recover(
@@ -159,7 +205,7 @@ class WriteBudget:
             # Never spend a command on an already sun-limited inverter.
             # A fresh request must still authorize the next attempt.
             no_room = sample is not None and sample.available <= current
-            delay = 30000 if usage >= 0.75 else 15000 if usage >= 0.5 else 5000
+            delay = RISE_DELAY_MS if usage >= 0.75 else 15000 if usage >= 0.5 else 5000
             if (
                 no_room
                 or now_ms < self._resume_after

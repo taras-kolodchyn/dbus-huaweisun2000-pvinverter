@@ -12,6 +12,8 @@ python3 -IS tools/simulate_write_budget.py --rate 150 --scenario heat-pump
 python3 -IS tools/simulate_write_budget.py --rate 150 --scenario staircase --recovery-percent 0
 python3 -IS tools/simulate_write_budget.py --scenario cloudy-pump --recovery-percent 25
 python3 -IS tools/simulate_write_budget.py --scenario staircase --rate 1500 --recovery-percent 50
+python3 -IS tools/simulate_write_budget.py --scenario staircase --rate 1500 --recovery-percent 75
+python3 -IS tools/simulate_write_budget.py --scenario staircase --seconds 3600 --recovery-percent 50
 python3 -IS tools/simulate_write_budget.py --scenario mixed-pulses --seconds 90000
 work="$(mktemp -d)"
 python3 -IS tools/simulate_write_budget.py --scenario heat-pump --seconds 7200 \
@@ -51,26 +53,40 @@ The comparison also models a **separate, bounded allowance** for material discha
 
 Compare `candidate` with `battery_aware` at the **same** hourly and daily budgets, reserve percentage, load, PV and ramp. The candidate makes decisions using current and past samples only. It retains the 30 s rise hold, the two-sample reserve checks and priority for cuts and renewals.
 
-- At 75% of either allowance including reserve, a repeated falling sequence can combine one more cut on a fast ramp. The same two earlier sequences and matching first two drops are required. The next level must remain positive after rounding. The additional reduction cannot exceed the previous drop, 3 kW or one five-second ramp interval. A wrong prediction can cost discharge until a fresh rise qualifies.
+- Only under the pressure conditions below can a repeated falling sequence combine one more cut on a fast ramp. The same two earlier sequences and matching first two drops are required. The next level must remain positive after rounding. The additional reduction cannot exceed the previous drop, 3 kW or one five-second ramp interval. A wrong prediction can cost discharge until a fresh rise qualifies.
 - Once a normal window fills, a rise of 1 kW to under 2 kW that needs reserve waits another 10 s for consistent evidence. This only applies if the model can reverse the step in one second. A gap, different target, changed cap or loss of support cancels the accumulated wait. The `reserve_holds` counter records held decisions. This can save attempts for sustained demand.
 
 **Selection happens after the replay.** `optimized` contains the candidate only when discharge strictly decreases, exported energy and peak export power do not rise, total attempts and both rolling peaks do not rise, and no request is exceeded. The comparison uses integer watt-seconds before rounding. Otherwise it retains `battery_aware`. Inspect `selected_policy`, `rejected_by` and the raw `candidate` for ties or adverse results. This comparison cannot guarantee the same outcome on future loads or bound export at every second.
+
+### When an early cut costs more than it saves
+
+The previous rule allowed a fast cut whenever either enlarged window reached 75%. In the eight-hour staircase at 75% reserve, the first such cut came after 6 h 18 min 5 s. The day had used 946 of 1,260 attempts, but the hour had used only 149 of 210. With a 6 kW load the candidate went straight from 8.7 to 2.7 kW, skipping five seconds at 5.7 kW. At 1,500 W/s this cost 7,750 watt-seconds per occurrence. The 51 skipped steps added 109.792 Wh without enabling a single additional rise. The original selector rejected the candidate.
+
+The simulator now checks two risks against allowances including reserve. Neither check changes write admission or uses the remaining replay duration.
+
+1. **Sustained demand.** Above 75% hourly use, start conserving if the hour is full, the last ten minutes imply a rate above the hourly allowance, or at least half the daily allowance has been used. To avoid switching on and off as grouping saves writes, exit when the hourly count plus the last ten minutes of attempts falls to 75% or less of the hourly allowance. Ten minutes without attempts also clears this state.
+2. **Imminent shortage.** At 75% or more in either window, check whether repeating the last 30 seconds of attempts would exceed either allowance by the next rise interval. Discount attempts expiring at or before that boundary only in the forecast. A tie leaves the original steps intact.
+
+The revised candidate matches the baseline command trace for both the eight-hour run at 75% and the one-hour run at 50% that previously cost 6.458 Wh. A discharge tie still produces `rejected_by: ["discharge_ws"]` because selection requires a strict improvement.
 
 ### Results with a 1,500 W/s ramp
 
 Values are writes / export kWh / battery discharge kWh. The mixed trace switches a 1.2 kW load on for 35 s and 85 s in each 180 s cycle above a 3.05 kW base, with 8 kW available PV.
 
-| Load | Reserve | Previous policy | Candidate |
+| Load | Reserve | Battery-aware baseline | Candidate |
 | --- | ---: | ---: | ---: |
 | Staircase, 8 h | 0% | 737 / 0.191 / 48.641 | 732 / 0.183 / 41.784 |
-| Staircase, 8 h | 25% | 915 / 0.243 / 40.208 | 906 / 0.229 / 32.525 |
-| Staircase, 8 h | 50% | 1088 / 0.291 / 32.725 | 1062 / 0.275 / 28.057 |
-| Staircase, 25 h | 50% | 1230 / 0.301 / 195.884 | 1220 / 0.290 / 190.168 |
+| Staircase, 8 h | 25% | 915 / 0.243 / 40.208 | 905 / 0.229 / 32.922 |
+| Staircase, 8 h | 50% | 1088 / 0.291 / 32.725 | 1068 / 0.277 / 28.044 |
+| Staircase, 8 h | 75% | 1200 / 0.321 / 27.760 | 1200 / 0.321 / 27.760 |
+| Staircase, 25 h | 50% | 1230 / 0.301 / 195.884 | 1230 / 0.294 / 190.353 |
 | Mixed pulses, 25 h | 50% | 1161 / 0.002 / 14.540 | 1141 / 0.002 / 13.535 |
 
-At 50% reserve the eight-hour staircase saved 4.668 kWh of discharge, 15.33 Wh of export and 26 writes. Peak export stayed at 3.5 kW. The busiest hour fell from 150 to 147 attempts. The 0% row also satisfies the original budget comparison. Comparing 50% directly with 0% would increase writes and export.
+At 50% reserve the eight-hour staircase saved 4.681 kWh of discharge, 13.33 Wh of export and 20 writes against the baseline. Peak export stayed at 3.5 kW and the busiest hour remained at 150 attempts. The first early cut came after 3 h 36 min 5 s. Ending the run at four hours instead would cost 25.833 Wh for 12 saved attempts. The selector retains the baseline in that case.
 
-Across six eight-hour traces at 150 and 1,500 W/s and four reserves (0%, 25%, 50%, 75%), three improved and 44 tied. The fast staircase at 75% added 109.792 Wh of discharge and was rejected. A one-hour fast staircase at 50% also lost 6.458 Wh despite saving three attempts. The heat pump saw no change. In twelve 25-hour runs at 50%, two improved and ten tied.
+Across six eight-hour traces at 150 and 1,500 W/s and four reserves (0%, 25%, 50%, 75%), three candidates improved and 45 tied. In twelve 25-hour runs at 50%, two improved and ten tied. Delaying conservation has a cost compared with the previous candidate. Discharge rose by 396.375 Wh in the eight-hour staircase at 25% and by 185.250 Wh in the 25-hour staircase at 50%. Both still improved on the battery-aware baseline.
+
+Sweeping every integer reserve from 0% through 100% on the fast eight-hour staircase yielded 56 accepted improvements, 34 ties and 11 lower-discharge candidates rejected for more attempts or higher rolling peaks. None of those 101 candidates increased discharge. This result is specific to that trace and duration.
 
 ## How to interpret the numbers
 
