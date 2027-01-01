@@ -1,4 +1,4 @@
-"""Compare four offline AC-Out policies on the same synthetic or captured home."""
+"""Compare offline AC-Out policies on the same synthetic or captured home."""
 
 import argparse
 from collections import Counter
@@ -48,8 +48,36 @@ HOUSE = dict(
 )
 
 
+def house_supply(x, flow, f, charge):
+    t, pv = f.second, f.pv
+    evidence = Evidence(
+        t,
+        (t,) * 3,
+        flow.grid,
+        sum(flow.grid),
+        sum(x.loads) - sum(flow.output),
+        t,
+        charge,
+        int(sum(x.loads)),
+        flow.mppt,
+        min(charge, x.mppt),
+    )
+    cap = max(0, int(pv + grid_import(f.mode, flow.grid) - x.target))
+    return Supply(
+        t,
+        1 if x.grid else 240,
+        1 if x.grid else 240,
+        True,
+        0,
+        min(PV_RATING_W, cap),
+        evidence,
+        f,
+    )
+
+
 class Run:
-    def __init__(self, mode, policy, gradient, delay):
+    def __init__(self, mode, policy, gradient, delay, floor=20):
+        self.floor = floor
         self.mode = mode
         self.policy = policy
         self.gradient = gradient
@@ -59,6 +87,8 @@ class Run:
         self.counts = Counter(
             segments=0, grid_s=0, island_s=0, commands=0, predictions=0
         )
+        if policy == "responsive":
+            self.counts["relaxed_s"] = 0
         self.peaks = Counter()
         self.reasons = Counter()
         self.low = 100
@@ -94,23 +124,9 @@ class Run:
             x.grid,
             x.grid,
             ve,
+            self.soc,
         )
-        evidence = Evidence(
-            t,
-            (t,) * 3,
-            flow.grid,
-            sum(flow.grid),
-            sum(x.loads) - sum(flow.output),
-            t,
-            charge,
-            int(sum(x.loads)),
-            flow.mppt,
-            min(charge, x.mppt),
-        )
-        cap = max(0, int(pv + grid_import(self.mode, flow.grid) - x.target))
-        supply = Supply(
-            t, 1 if x.grid else 240, 1 if x.grid else 240, True, 0, cap, evidence, f
-        )
+        supply = house_supply(x, flow, f, charge)
         if x.grid and t % HOUSE["request_period_s"] == 1:
             # Common proposal schedule. Each simulated bank supplies its own CCL.
             model.request(
@@ -144,6 +160,8 @@ class Run:
                 ):
                     raise ValueError(f"Unrequested model rise at {x.time}")
         self.counts["predictions"] += int(model.prediction is not None)
+        if self.policy == "responsive":
+            self.counts["relaxed_s"] += int(model.adaptive.relaxed)
         if model.adaptive:
             self.reasons[p[DIAG + "ForecastReason"]] += 1
         return cmd
@@ -159,8 +177,9 @@ class Run:
                 source_policy=True,
                 dongle_guard=True,
                 check_inputs=True,
-                forecast=self.policy in ("forecast", "adaptive"),
-                adaptive=self.policy in ("reserve", "adaptive"),
+                forecast=self.policy in ("forecast", "adaptive", "responsive"),
+                adaptive=self.policy in ("reserve", "adaptive", "responsive"),
+                responsive=self.policy == "responsive",
                 available=x.pv if x.grid else 0,
                 gradient=self.gradient,
                 response_delay=self.delay,
@@ -173,7 +192,7 @@ class Run:
         discharge = min(
             DISCHARGE_W,
             DC_V * DISCHARGE_A,
-            max(0, self.ws - CAPACITY_WS * HOUSE["reserve_soc"] / 100),
+            max(0, self.ws - CAPACITY_WS * self.floor / 100),
         )
         targets = (
             ((x.target + HOUSE["input_margin_w"]) / 3,) * 3 if x.grid else (0,) * 3
@@ -303,9 +322,12 @@ class Run:
         )
 
 
-def study(points, gradient=0.5, delay=2, trace=None):
+def study(points, gradient=0.5, delay=2, trace=None, *, responsive=False, floor=20):
+    if type(floor) not in (int, float) or not 5 <= floor <= 100:
+        raise ValueError("Expected a modeled SOC floor of 5 to 100 percent")
+    policies = (*STRATEGIES, "responsive") if responsive else STRATEGIES
     runs = {
-        mode: {name: Run(i, name, gradient, delay) for name in STRATEGIES}
+        mode: {name: Run(i, name, gradient, delay, floor) for name in policies}
         for i, mode in enumerate(("total", "per_phase"), 1)
     }
     for x in points:
@@ -327,6 +349,8 @@ def main():
     parser.add_argument("--delay", type=int, choices=range(11), default=2)
     parser.add_argument("--trial-dir", type=Path)
     parser.add_argument("--trace", type=Path)
+    parser.add_argument("--responsive", action="store_true")
+    parser.add_argument("--soc-floor", type=float, default=HOUSE["reserve_soc"])
     args = parser.parse_args()
     if args.synthetic and args.trial_dir:
         parser.error("A trial log requires a capture")
@@ -345,7 +369,14 @@ def main():
                 if args.trace
                 else None
             )
-            results = study(points, args.gradient, args.delay, trace)
+            results = study(
+                points,
+                args.gradient,
+                args.delay,
+                trace,
+                responsive=args.responsive,
+                floor=args.soc_floor,
+            )
             report = (
                 points.report()
                 if args.capture
@@ -355,7 +386,7 @@ def main():
             print(
                 json.dumps(
                     dict(
-                        house=HOUSE,
+                        house=dict(HOUSE, reserve_soc=args.soc_floor),
                         input=report,
                         gradient_pct_s=args.gradient,
                         delay_s=args.delay,

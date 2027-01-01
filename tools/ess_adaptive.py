@@ -102,8 +102,33 @@ def reserve(setpoint, load, free, swing, lag):
     return max(setpoint, min(2000, ceil(max(large, no_room, 50) + uncertain + delay)))
 
 
+def responsive_reserve(
+    original, target, *, soc, free, absorbed, load, swing, stable, lag, rate, pump
+):
+    """Keep the original margin unless a small load has been steady."""
+    if (
+        type(soc) not in (int, float)
+        or not 0 <= soc <= 100
+        or stable < 30
+        or pump
+        or load >= 3000
+        or swing >= 100
+        or lag > 5
+        or rate <= 0
+    ):
+        return original
+    # Only actual AC charging below the SOC knee can reduce the margin.
+    credit = min(free, absorbed, 1500) * max(0, min(1, (95 - soc) / 10))
+    guard = max(100, load * 0.25) + 50 * lag + min(200, 15000 / rate)
+    return min(original, max(target, 50, ceil(guard - credit * 0.1)))
+
+
 class AdaptiveRecovery:
-    def __init__(self, rating):
+    def __init__(self, rating, responsive=False, gradient=0.5, delay=2):
+        self.responsive = responsive
+        self.rate = rating * gradient / 100
+        self.delay = delay
+        self.window = deque(maxlen=30)
         self.history = ResponseHistory(rating)
         self.loads = deque(maxlen=6)
         self.reset()
@@ -111,6 +136,8 @@ class AdaptiveRecovery:
     def reset(self):
         self.history.reset()
         self.loads.clear()
+        self.window.clear()
+        self.relaxed = self.steady = False
         self.context = self.watts = None
 
     def observe(self, now, f, e, readback):
@@ -132,6 +159,41 @@ class AdaptiveRecovery:
         # A CCL is permission, not actual absorption. Do not count MPPT
         # watts as an AC sink or spend capacity while the battery discharges.
         absorbed = min(free, max(0, f.battery - e.mppt_used))
+        if self.responsive:
+            # Reconstruct gross demand before looking for phase changes. Use
+            # the most exposed phase even in Total, including load transfers.
+            loads = tuple(w + f.pv / 3 for w in f.ve.output)
+            self.window.append((*loads, e.load_cap_w, free))
+            swing = max(max(xs) - min(xs) for xs in zip(*self.window))
+            # A 3 kW three-phase compressor cannot be excluded at ~1 kW
+            # per phase. This is a risk proxy, not appliance identification.
+            pump = min(loads) >= 900
+            original = self.watts
+            self.watts = responsive_reserve(
+                original,
+                f.setpoint,
+                soc=f.soc,
+                free=free,
+                absorbed=absorbed,
+                load=e.load_cap_w,
+                swing=swing,
+                stable=len(self.window),
+                lag=max(self.delay, self.history.lag, down["delay_s"] or 0),
+                rate=min(self.rate, down["w_per_s"] or self.rate),
+                pump=pump or down["confidence"] == "changed",
+            )
+            self.relaxed = self.watts < original
+            self.steady = (
+                len(self.window) == 30
+                and swing < 100
+                and not pump
+                and e.load_cap_w < 3500
+                and down["confidence"] != "changed"
+                and type(f.soc) in (int, float)
+                and 0 <= f.soc <= 100
+                and f.battery < -200
+                and max(self.delay, self.history.lag, down["delay_s"] or 0) <= 5
+            )
         return max(0, int(e.load_cap_w + absorbed - self.watts))
 
     def diagnostics(self, reason):

@@ -81,6 +81,12 @@ def measurements(flow):
 
 
 class Site:
+    setpoint = SETPOINT
+    soc_floor = 20
+
+    def profile_at(self, second):
+        return point(self.scenario, second)
+
     def __init__(
         self,
         mode,
@@ -137,7 +143,7 @@ class Site:
         soc = self.bank.soc if self.bank else 100
         server.add_message_filter(self.observe)
         settings = dict(
-            AcPowerSetPoint=SETPOINT,
+            AcPowerSetPoint=self.setpoint,
             MaxChargePercentage=100,
             MaxDischargePercentage=100,
             MaxChargePower=-1,
@@ -153,7 +159,9 @@ class Site:
             AcInputLimit=-1,
             AcExportLimit=0,
         )
-        settings.update({"BatteryLife/State": 2, "BatteryLife/MinimumSocLimit": 20})
+        settings.update(
+            {"BatteryLife/State": 2, "BatteryLife/MinimumSocLimit": self.soc_floor}
+        )
         self.service(
             "settings", {"/Settings/CGwacs/" + k: v for k, v in settings.items()}
         )
@@ -168,7 +176,7 @@ class Site:
                 "/Dc/Pv/Power": 0,
                 "/Dc/Pv/Current": 0,
                 "/Control/Dvcc": 1,
-                "/Control/ActiveSocLimit": 20,
+                "/Control/ActiveSocLimit": self.soc_floor,
             },
         )
         self.battery = self.service(
@@ -221,7 +229,7 @@ class Site:
         # A failed Modbus poll can leave a gap in the recorded frames.
         self.next_tick = second + 1
         if self.scenario:
-            self.input = point(self.scenario, second)
+            self.input = self.profile_at(second)
         x = self.input
         args = self.mode, self.position, x.loads, power
         flow = (
@@ -242,7 +250,7 @@ class Site:
             available,
             flow.grid,
             flow.battery,
-            SETPOINT,
+            self.setpoint,
             True,
             self.bank.active,
             (

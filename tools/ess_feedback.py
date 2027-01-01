@@ -38,6 +38,8 @@ class Feedback:
     grid_connected: bool
     phase_control: bool
     ve: VEBus | None = None
+    soc: float | None = None
+    steady_load: bool = False
 
     def valid(self, now, rating):
         def finite(w):
@@ -248,7 +250,13 @@ class ResponseGuard:
                 *context,
                 sample.ve.charge_limit,
                 sample.ve.discharge_limit,
-                sample.ve.mppt,
+                # The optional home study can keep the hold within a 50 W
+                # band. Preview and limits still use exact live DC watts.
+                (
+                    ("band", int(sample.ve.mppt // 50))
+                    if self.placement and sample.steady_load
+                    else sample.ve.mppt
+                ),
                 sample.ve.priority,
             )
         if self.placement and valid:

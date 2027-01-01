@@ -3,7 +3,7 @@
 import argparse
 from concurrent.futures import Future
 from contextlib import contextmanager, nullcontext
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import csv
 from pathlib import Path
 import subprocess
@@ -121,6 +121,7 @@ class PowerLimitModel:
         forecast=False,
         adaptive=False,
         continuous_feedback=False,
+        responsive=False,
     ):
         if check_inputs and not dongle_guard:
             raise ValueError("Input checks require guarded source recovery")
@@ -134,12 +135,16 @@ class PowerLimitModel:
             raise ValueError(
                 "Continuous meter feedback requires checked source recovery"
             )
+        if type(responsive) is not bool or (responsive and not adaptive):
+            raise ValueError("Responsive reserve requires adaptive recovery")
         self.continuous_feedback = continuous_feedback
         self.adaptive = None
         if adaptive:
             from ess_adaptive import AdaptiveRecovery
 
-            self.adaptive = AdaptiveRecovery(RATING)
+            self.adaptive = AdaptiveRecovery(
+                RATING, responsive, gradient, response_delay
+            )
         self.prediction = None
         self.forecast = None
         if forecast:
@@ -415,6 +420,13 @@ class PowerLimitModel:
             f = snapshot.feedback
             if self.checked_feedback(f, evidence, power):
                 feedback = f
+        if (
+            feedback is not None
+            and self.adaptive
+            and self.adaptive.steady
+            and not self.grid_recovery
+        ):
+            feedback = replace(feedback, steady_load=True)
         plan = sup.tick(
             self.second,
             request,

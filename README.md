@@ -1158,6 +1158,64 @@ The simulated ESS proposes a limit every five seconds. As in the grid-return exp
 
 `baseline` uses guarded control. `forecast` adds recovery prediction, `reserve` adds the adaptive margin and `adaptive` combines both. Ordinary validated meter feedback can raise a limit after recovery ends. The additional discharge allowance and predictive steps still require recovery evidence. Check `predictions` before attributing differences to the forecast. When it is zero the corresponding policies can produce identical results.
 
+#### Compare reserve policies
+
+```bash
+python3 -IS tools/house_twin.py --synthetic --responsive --soc-floor 80
+python3 -IS tools/house_twin.py day.jsonl.gz --responsive --soc-floor 80 --trial-dir ./saved-trial
+```
+
+`--soc-floor` sets a fixed modeled discharge floor (5–100%, default 20%). It never adds energy when the starting SOC is below that floor. Choose the floor separately for each sensitivity run. A single GX reading cannot describe a whole day's Dynamic ESS schedule.
+
+`--responsive` adds a fifth policy alongside the original four. It keeps a 30-second window of gross phase loads, total load and charging headroom after MPPT. A spread of 100 W or more in any of them cancels the adjustment. At least 900 W on every phase is treated as possible compressor demand. This heuristic cannot identify a heat pump. A changed reduction rate or lag above five seconds also blocks the adjustment.
+
+- Under 3 kW of steady load, the experiment can reduce the adaptive reserve. It accounts for the configured ramp and observed reductions. Only AC charging already measured below 95% SOC can earn extra credit. `relaxed_s` counts seconds with a smaller margin.
+- Under 3.5 kW of steady load, while discharging more than 200 W outside recovery, the controller can retain its rise hold across MPPT fluctuations within one 50 W band. Charge and discharge limits still have to match exactly. Every preview uses actual DC watts. A new ESS request and the current cap still limit any increase.
+
+On the synthetic day at 0.5%/s, two seconds of delay and an 80% floor, Total import changed from 19.01 to 18.15 kWh and Per Phase from 18.99 to 18.04 kWh. Total export increased from 18.09 to 18.85 Wh. The peak stayed at 4,003 W in both modes. At a 20% floor, both modes imported slightly more and finished with higher SOC. Compare MPPT, final SOC, phase flows, export peaks and command counts before interpreting an increase in Huawei yield.
+
+#### Replay a house window with stock hub4control
+
+Use the verified beta22 runtime and offline container options from the controller check above. Mount only the saved input file and, if needed, a saved trial directory read-only. The example expects the verified runtime in `$lab/root` and a saved capture in `$PWD/day.jsonl.gz`.
+
+```bash
+docker run --rm --pull=never --platform linux/amd64 --network none \
+  --user 65534:65534 --cap-drop ALL --security-opt no-new-privileges --read-only \
+  --tmpfs /tmp --tmpfs /run -v "$PWD:/workspace:ro" -w /workspace \
+  -v "$lab/root:/venus:ro" -v "$PWD/day.jsonl.gz:/day.jsonl.gz:ro" --entrypoint python3 \
+  victronenergy/venus-docker@sha256:41432b730af7e3cb1268713e1f17bf12561d1b662f1b82520b52a9daafdd2882 \
+  -B tests/integration/check_house_controller.py --mode 1 --capture /day.jsonl.gz \
+  --segment 1 --offset 0 --seconds 60 --soc-floor 80 --policy responsive --trace
+```
+
+Use mode 2 for Per Phase. For a synthetic 9 kW load drop, omit the capture mount and replace the arguments after the script name with `--mode 1 --synthetic --offset 45270 --seconds 65 --full`. The synthetic window starts at 87% SOC unless `--full` selects 100%. Both start with a fresh controller. Captures use measured initial SOC. The real-time fixture supports initial SOC and a modeled floor of 20–100%.
+
+The lab validates the file through EOF and selects one continuous grid segment (one-based), with a zero-based offset and at least 20 seconds. It rejects gaps, changed targets, disconnected inputs and short windows. Supply `--trial-dir` to exclude logged takeover intervals. The controller runs at wall-clock speed, so use the faster in-memory model for day sweeps. Only the selected window runs through stock ESS, private D-Bus, simulated Quattros and loopback FC16/FC03. The lab checks caller PIDs, feedback, command accounting and AC/DC balance. Recorded PV is rounded down to whole watts for the emulator. As in the day model, upstream residuals affect reported site exchange only. The BMS, MPPT and phase services are simulated.
+
+The JSON summary includes startup. To isolate the 9 kW load drop at offset 45270, use `--trace` and integrate `max(0, -sum(grid_w))` from tick 32 inclusive. Count samples above 1 W. Allow enough time to finish the ramp. The following full-battery runs used an 80% floor and a two-second delay. Slower runs lasted 135 s and faster runs 65 s.
+
+| Mode | Ramp | Peak after drop | Seconds exporting after drop | Export after drop |
+| --- | ---: | ---: | ---: | ---: |
+| Total | 0.5%/s | 7,585 W | 53 | 58.54 Wh |
+| Per Phase | 0.5%/s | 7,430 W | 77 | 76.37 Wh |
+| Total | 5%/s | 7,585 W | 8 | 10.61 Wh |
+| Per Phase | 5%/s | 7,430 W | 8 | 10.52 Wh |
+
+Controller timing can vary. A faster modeled response shortened export while the initial peak persisted. This grid-connected experiment cannot establish island safety or Huawei register behavior.
+
+### Venus OS upgrade inventory
+
+[venus_preflight.py](tools/venus_preflight.py) processes saved files only. Compare a before/after pair from the same site or run a partial check on an extended recording.
+
+```bash
+python3 -IS tools/venus_preflight.py --shadow day.jsonl.gz
+python3 -IS tools/venus_preflight.py --snapshot after.json --before before.json
+```
+
+The optional one-shot [inventory exporter](tools/venus_snapshot.py) is separate from the driver. On a GX with the tools and extended Shadow Mode installed, `python3 -B tools/venus_snapshot.py --local-gx` prints one JSON snapshot using local file reads and D-Bus discovery and GetValue. It makes no Modbus requests and changes no settings. Save each snapshot separately outside the repository. Use `--driver-dir` if the tools and installed driver have different roots.
+
+The report checks the v3.87 baseline or v3.90-beta22 with hub4control 1.4.6, startup entry, service link, monitoring-only interface, GX fields, AC inputs, ESS, DVCC, three Quattros, 16 battery modules, two MPPTs, Huawei and meter evidence. Site-specific Dynamic ESS expectations are 72.96 kWh and 14/16 kW. Vaillant needs a uniquely identified EEBUS device with a connection flag. Missing identifiers, package metadata or inventory fields remain unknown. A Shadow file supplies interval coverage and a check of the final sample only. It cannot confirm installed firmware, autostart or EEBUS. Review changes and regressions even if monitoring passes. A snapshot cannot prove successful reboot, active control, electrical safety or fallback.
+
 ### Project layout
 
 - `src/dbus_huaweisun2000_pvinverter/` - packaged Python source

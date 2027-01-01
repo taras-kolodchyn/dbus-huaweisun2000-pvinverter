@@ -30,9 +30,13 @@ class Point:
     measured_battery: float | None = None
 
 
-def synthetic():
+def synthetic(*, start_soc=87):
     config = Config(
-        peak_w=PEAK_W, mppt_peak_w=4000, charge_w=CHARGE_W, discharge_w=DISCHARGE_W
+        start_soc=start_soc,
+        peak_w=PEAK_W,
+        mppt_peak_w=4000,
+        charge_w=CHARGE_W,
+        discharge_w=DISCHARGE_W,
     )
     for t, x in enumerate(profile(config)):
         yield Point(
@@ -242,3 +246,45 @@ class Capture:
             excluded_s=dict(self.excluded),
             trial_windows=len(self.windows),
         )
+
+
+def replay_window(points, segment, offset, seconds):
+    """Select a contiguous grid window. Consume the full file to verify its trailer."""
+    if segment < 1 or offset < 0 or seconds < 1:
+        raise ValueError("Invalid replay window")
+    current = index = 0
+    selected = []
+    for p in points:
+        if p.start:
+            current += 1
+            index = 0
+        if current == segment and offset <= index < offset + seconds:
+            if not p.grid or (
+                selected
+                and (
+                    p.position != selected[0].position
+                    or p.target != selected[0].target
+                    or abs(p.time - selected[-1].time - 1) > 1e-6
+                )
+            ):
+                raise ValueError(
+                    "Expected continuous grid with fixed topology and target"
+                )
+            selected.append(p)
+        index += 1
+    if len(selected) != seconds:
+        raise ValueError("Selected segment is too short")
+    return selected
+
+
+def as_site_input(x):
+    from ess_site import Point as SitePoint
+    from quattro_balance import DC_V
+
+    return SitePoint(
+        loads=x.loads,
+        available=int(x.pv),
+        ccl=min(CHARGE_W, x.charge) / DC_V,
+        dcl=DISCHARGE_W / DC_V,
+        mppt=x.mppt,
+    )
