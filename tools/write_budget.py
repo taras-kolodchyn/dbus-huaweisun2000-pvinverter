@@ -1,6 +1,7 @@
 """Offline write accounting. No transport, background queue or real-time clock."""
 
 from collections import deque
+from dataclasses import dataclass
 import json
 import os
 from pathlib import Path
@@ -9,10 +10,42 @@ from tempfile import NamedTemporaryFile
 HOUR = 3_600_000
 DAY = 24 * HOUR
 RATING = 30000
+SAMPLE_MS = 5000
+MIN_RECOVERY_W = 1000
 
 
 def valid(n: int, bound: int | None = None) -> bool:
     return type(n) is int and n >= 0 and (bound is None or n <= bound)
+
+
+@dataclass(frozen=True)
+class BatterySample:
+    """One synchronous grid replay observation. Available PV is synthetic."""
+
+    ms: int
+    limit: int
+    output: int
+    available: int
+    discharge: int
+    request: int
+
+    def matches(self, now_ms: int, current: int) -> bool:
+        return (
+            valid(self.ms)
+            and self.ms == now_ms
+            and valid(self.limit, RATING)
+            and self.limit == current
+            and valid(self.output, RATING)
+            and valid(self.available, RATING)
+            and self.output <= self.available
+            and valid(self.discharge, RATING)
+            and valid(self.request, RATING)
+        )
+
+    def supports(self, target: int) -> bool:
+        return self.output == self.limit and target <= min(
+            self.request, self.available, self.limit + self.discharge
+        )
 
 
 class WriteBudget:
@@ -22,11 +55,17 @@ class WriteBudget:
     reasons. The caller must establish ownership, freshness and safety first.
     """
 
-    def __init__(self, hourly: int = 120, daily: int = 720) -> None:
+    def __init__(
+        self, hourly: int = 120, daily: int = 720, *, recovery_percent: int = 0
+    ) -> None:
         if not valid(hourly) or not hourly or not valid(daily) or not daily:
             raise ValueError("Expected positive integer budgets")
+        if not valid(recovery_percent, 100):
+            raise ValueError("Expected an integer reserve from 0 to 100 percent")
         self.hourly = hourly
         self.daily = daily
+        self.recovery_percent = recovery_percent
+        self._previous: BatterySample | None = None
         self._day: deque[int] = deque()
         self._hour: deque[int] = deque()
         self._now = 0
@@ -38,6 +77,8 @@ class WriteBudget:
             raises=0,
             renewals=0,
             over_budget=0,
+            recoveries=0,
+            no_headroom=0,
             deferred=0,
             hour_peak=0,
             day_peak=0,
@@ -54,8 +95,31 @@ class WriteBudget:
     def status(self) -> dict[str, int]:
         return dict(self._counts, hour=len(self._hour), day=len(self._day))
 
+    def _can_recover(
+        self, current: int, target: int, sample: BatterySample | None
+    ) -> bool:
+        """Reserve is bounded by total attempts, including cuts and renewals."""
+        previous = self._previous
+        return (
+            target - current >= MIN_RECOVERY_W
+            and current == self._target
+            and sample is not None
+            and previous is not None
+            and previous.matches(self._now - SAMPLE_MS, current)
+            and previous.supports(target)
+            and sample.supports(target)
+            and len(self._hour) < self.hourly * (100 + self.recovery_percent) // 100
+            and len(self._day) < self.daily * (100 + self.recovery_percent) // 100
+        )
+
     def admit(
-        self, now_ms: int, current: int, target: int, *, renew: bool = False
+        self,
+        now_ms: int,
+        current: int,
+        target: int,
+        *,
+        renew: bool = False,
+        sample: BatterySample | None = None,
     ) -> bool:
         if (
             not valid(current, RATING)
@@ -65,18 +129,37 @@ class WriteBudget:
         ):
             raise ValueError("Invalid simulated limit")
         self.advance(now_ms)
+        if sample is not None and (
+            not isinstance(sample, BatterySample)
+            or not sample.matches(now_ms, current)
+            or (target > current and target > sample.request)
+        ):
+            sample = None
+            if target > current:
+                self._previous = None
+                self._counts["deferred"] += 1
+                return False
         if target == current and not renew:
+            self._previous = sample
             return False
         usage = max(len(self._hour) / self.hourly, len(self._day) / self.daily)
         if target > current:
+            # Never spend a command on an already sun-limited inverter.
+            # A fresh request must still authorize the next attempt.
+            no_room = sample is not None and sample.available <= current
             delay = 30000 if usage >= 0.75 else 15000 if usage >= 0.5 else 5000
             if (
-                usage >= 1
+                no_room
                 or now_ms < self._resume_after
                 or (self._day and now_ms - self._day[-1] < delay)
+                or (usage >= 1 and not self._can_recover(current, target, sample))
             ):
+                self._previous = sample
+                self._counts["no_headroom"] += int(no_room)
                 self._counts["deferred"] += 1
                 return False
+            self._counts["recoveries"] += int(usage >= 1)
+        self._previous = None
         self._hour.append(now_ms)
         self._day.append(now_ms)
         self._target = target
@@ -91,12 +174,13 @@ class WriteBudget:
     def save(self, path: Path) -> None:
         """Atomically save one virtual device at a simulation checkpoint."""
         data = dict(
-            version=1,
+            version=2,
             now=self._now,
             target=self._target,
             times=list(self._day),
             hourly=self.hourly,
             daily=self.daily,
+            recovery_percent=self.recovery_percent,
             counts=self._counts,
         )
         with NamedTemporaryFile("w", dir=path.parent, delete=False) as f:
@@ -114,22 +198,37 @@ class WriteBudget:
     def resume(cls, path: Path, *, now_ms: int, readback: int) -> "WriteBudget":
         """Reject ambiguous state. Never persist or reissue a postponed rise."""
         data = json.loads(path.read_text())
-        if not isinstance(data, dict) or data.keys() != {
+        if not isinstance(data, dict) or type(data.get("version")) is not int:
+            raise ValueError("Invalid budget checkpoint")
+        if data["version"] == 1:
+            counts = data.get("counts")
+            if (
+                "recovery_percent" in data
+                or not isinstance(counts, dict)
+                or {"recoveries", "no_headroom"}.intersection(counts)
+            ):
+                raise ValueError("Inconsistent legacy checkpoint")
+            data["recovery_percent"] = 0
+            counts.update(recoveries=0, no_headroom=0)
+        if data.keys() != {
             "version",
             "now",
             "target",
             "times",
             "hourly",
             "daily",
+            "recovery_percent",
             "counts",
         }:
             raise ValueError("Invalid budget checkpoint")
-        budget = cls(data["hourly"], data["daily"])
+        budget = cls(
+            data["hourly"], data["daily"], recovery_percent=data["recovery_percent"]
+        )
         entries = data["times"]
         end = data["now"]
         counts = data["counts"]
         if not (
-            data["version"] == 1
+            data["version"] in (1, 2)
             and valid(end)
             and valid(now_ms)
             and now_ms >= end
@@ -147,6 +246,8 @@ class WriteBudget:
             and len(entries) <= counts["day_peak"] <= counts["writes"]
             and counts["hour_peak"] <= counts["day_peak"]
             and counts["over_budget"] <= counts["writes"]
+            and counts["recoveries"] <= min(counts["raises"], counts["over_budget"])
+            and counts["no_headroom"] <= counts["deferred"]
         ):
             raise ValueError("Inconsistent checkpoint, readback or clock")
         budget._target = readback

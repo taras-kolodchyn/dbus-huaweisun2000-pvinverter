@@ -482,8 +482,10 @@ The client checks the transaction, protocol, unit ID, function and decoded paylo
 
 ## Development
 
-The [offline write budget experiment](docs/write-budget.md) compares the same
-load and PV inputs with and without rolling limits on simulated commands.
+The [offline write budget experiment](docs/write-budget.md) measures the battery
+discharge added by limiting Modbus commands. It compares unrestricted dispatch,
+the original rolling budget and a battery-aware policy on the same inputs.
+Use `--recovery-percent 0` to isolate savings at the original allowances.
 It can also replay a pinned, separately supplied kcbam limiter.
 
 ### Simulate ESS power limits offline
