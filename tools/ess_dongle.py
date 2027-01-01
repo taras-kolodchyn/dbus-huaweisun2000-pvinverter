@@ -5,6 +5,7 @@ import heapq
 import io
 
 from simulate_dongle_latency import (
+    BLOCK_READ,
     CONFIRM,
     LAB_SERIAL,
     RATING,
@@ -19,7 +20,8 @@ from ess_watchdog import ESS_TIMEOUT
 from ess_reconciliation import Intent, Reconciliation
 from dbus_huaweisun2000_pvinverter.power_limiter import PowerLimiter
 
-POLICIES = ("fixed-1s", "fixed-5s", "adaptive")
+POLICIES = ("fixed-1s", "fixed-5s", "adaptive", "adaptive-blocks")
+DEFAULT_POLICY = "adaptive-blocks"
 INTERRUPT = (
     "lost-ack",
     "old-limit",
@@ -36,11 +38,47 @@ CASES = ("fixed", "jitter", "slow-read", "slow-confirm", "late-write", *INTERRUP
 AUDIT_MS = 15000
 GROUP_MS = 6000
 SMALL_CUT_W = RATING // 200
-PAIR = ("limit", "pv")
+BLOCK_INVENTORY = ("identity", "rating", "control")
+# Match the nth RTT of the existing read that a block replaces.
+RTT_KEYS = {"limits": "limit", "recheck-limits": "recheck", "control": "gradient"}
 READ_TIMEOUT = 5000
 RECONCILE_MS = 100000
 FAST_WINDOW = 6000
 MAX_SAMPLE_AGE = 6000
+
+
+class BlockAudit:
+    """Track independent audit deadlines without stretching the 15 s sweep.
+
+    The first checks occupy their original slots. Each subsequent deadline
+    is measured from the start of the last successful read. Every limits
+    block also checks percent, so only a quiet channel needs a separate poll.
+    """
+
+    slots = (*BLOCK_INVENTORY, "percent")
+
+    def __init__(self, slot_ms):
+        self.slot_ms = slot_ms
+        self.due = {}
+        self.checked = {}
+
+    def record(self, kind, sent):
+        if kind in ("limits", "recheck-limits"):
+            kind = "percent"
+        if kind not in self.slots:
+            return
+        initial = len(self.checked) < len(self.slots)
+        self.checked[kind] = sent
+        # Reserve an audit slot for a busy channel before the hard age limit.
+        self.due[kind] = sent + AUDIT_MS - self.slot_ms
+        if initial and len(self.checked) == len(self.slots):
+            for i, key in enumerate(self.slots, 1):
+                self.due[key] = min(self.due[key], sent + i * self.slot_ms)
+
+    def fresh(self, now):
+        return len(self.checked) == len(self.slots) and (
+            now - min(self.checked.values()) < AUDIT_MS
+        )
 
 
 class TimedDongle:
@@ -52,7 +90,7 @@ class TimedDongle:
 
     def __init__(
         self,
-        policy="adaptive",
+        policy=DEFAULT_POLICY,
         case="fixed",
         seed=0,
         gradient=5,
@@ -61,6 +99,7 @@ class TimedDongle:
         *,
         ramp_mode="restart",
         group_ms=GROUP_MS,
+        block_overhead_ms=0,
     ):
         if (
             policy not in POLICIES
@@ -70,9 +109,14 @@ class TimedDongle:
             or type(loopback) is not bool
             or type(group_ms) is not int
             or not 0 <= group_ms <= GROUP_MS
+            or type(block_overhead_ms) is not int
+            or not 0 <= block_overhead_ms <= READ_TIMEOUT
         ):
             raise ValueError("Invalid offline timing experiment")
         self.policy, self.case, self.seed = policy, case, seed
+        self.adaptive = policy in ("adaptive", "adaptive-blocks")
+        self.blocks = policy == "adaptive-blocks"
+        self.block_overhead_ms = block_overhead_ms if self.blocks else 0
         self.device = Device(gradient, 2, loopback, ramp_mode=ramp_mode)
         self.config = dict(
             identity=LAB_SERIAL,
@@ -85,10 +129,11 @@ class TimedDongle:
         self.ramp_mode = ramp_mode
         self.group_ms = group_ms
         self.group_until = self.grouped = 0
-        self.audit = deque(self.config)
+        self.inventory = BLOCK_INVENTORY if self.blocks else tuple(self.config)
+        self.pair = ("limits" if self.blocks else "limit", "pv")
+        self.recheck = "recheck-limits" if self.blocks else "recheck"
         self.audit_slot = AUDIT_MS // len(self.config)
-        self.periodic = deque(self.config)
-        self.next_audit = 0
+        self._reset_audit()
         self.drift = self.evidence = None
         self.limiter = PowerLimiter(RATING)
         self.now = self.epoch = self.tx = self.seq = 0
@@ -108,6 +153,12 @@ class TimedDongle:
         self.pair_limit = self.power = self.sample_at = None
         self.verify_at = self.target = self.last_request = None
         self.device.connect()
+
+    def _reset_audit(self):
+        self.audit = deque(self.inventory)
+        self.periodic = deque(self.config)
+        self.block_audit = BlockAudit(self.audit_slot) if self.blocks else None
+        self.next_audit = 0
 
     def close(self):
         self.device.channel.close()
@@ -133,6 +184,7 @@ class TimedDongle:
             or not self.online
             or self.sample_at is None
             or self.now - self.sample_at > MAX_SAMPLE_AGE
+            or (self.block_audit and not self.block_audit.fresh(self.now))
         ):
             return None
         return self.expected
@@ -155,7 +207,7 @@ class TimedDongle:
     def interval(self):
         if self.check:
             return 1000
-        if self.policy != "adaptive":
+        if not self.adaptive:
             return 1000 if self.policy == "fixed-1s" else 5000
         if self.sleeping and self.expected == RATING:
             return 30000
@@ -178,7 +230,7 @@ class TimedDongle:
 
     def load_drop(self):
         self.fast_until = self.now + FAST_WINDOW
-        if self.policy == "adaptive":
+        if self.adaptive:
             self.next_poll = self.now
 
     def accepts(self, watts):
@@ -262,13 +314,13 @@ class TimedDongle:
             and not self._grouping(self.expected)
         ):
             if self.recovery == "matched":
-                self.preflight.extend((*self.config, "recheck"))
+                self.preflight.extend((*self.inventory, self.recheck))
                 self._send(self.preflight.popleft())
             else:
                 self._dispatch()
             return
         if not self.reads and self.now >= self.next_poll:
-            self.reads.extend(PAIR)
+            self.reads.extend(self.pair)
             self.next_poll = self.now + self.interval
         if self.reads:
             self._send(self.reads.popleft())
@@ -276,6 +328,10 @@ class TimedDongle:
             self._audit_one()
 
     def _audit_one(self):
+        if self.block_audit:
+            due = self.block_audit.due
+            self._send(min(due, key=due.get))
+            return
         self._send(self.periodic[0])
         self.periodic.rotate(-1)
         self.next_audit = self.now + self.audit_slot
@@ -298,7 +354,9 @@ class TimedDongle:
     def _send(self, kind, watts=None):
         index = self.counts[kind]
         self.counts[kind] += 1
-        delay = latency(self.case, self.seed, kind, index)
+        delay = latency(self.case, self.seed, RTT_KEYS.get(kind, kind), index)
+        if kind in BLOCK_READ:
+            delay += self.block_overhead_ms
         if self.case == "late-write" and kind == "urgent" and not index:
             # Accepted just before the 3 s deadline. Response arrives in a new session.
             delay = 5600
@@ -317,7 +375,13 @@ class TimedDongle:
         if interrupt and self.case == "old-limit":
             self._disconnect()
             return
-        reply = self.device.exchange(op)
+        try:
+            reply = self.device.exchange(op)
+        except OSError:
+            # Loopback reports FC03 exceptions as OSError. End the exchange
+            # at the same virtual time as a rejected frame in memory.
+            self._at(op.sent + op.rtt, self._reply, op, b"")
+            return
         if interrupt:
             self._disconnect()
             if self.case == "foreign":
@@ -377,8 +441,7 @@ class TimedDongle:
         self.device.connect()
         self.online = True
         self.reads.clear()
-        self.audit = deque(self.config)
-        self.periodic = deque(self.config)
+        self._reset_audit()
         self.next_poll = self.now
 
     def _reply(self, op, frame):
@@ -388,33 +451,30 @@ class TimedDongle:
         self.active = None
         if self.stop_reason:
             return
-        tx, pdu = _receive(io.BytesIO(frame))
+        try:
+            stream = io.BytesIO(frame)
+            tx, pdu = _receive(stream)
+            if stream.read(1):
+                raise ValueError("Unexpected Modbus frame length")
+            value = op.decode(pdu)
+        except (OSError, ValueError):
+            self.stop("invalid-reply")
+            return
         if tx != op.tx:
             self.stop("invalid-transaction")
             return
-        value = op.decode(pdu)
-        if self.policy == "adaptive" and self.now - op.sent > 500:
+        if self.adaptive and self.now - op.sent > 500:
             self.slow_until = self.now + 10000
             if op.kind == "pv" and not self.check:
                 # Give a congested connection breathing room. Never defer
                 # register verification, a new command or reconciliation.
                 self.next_poll = max(self.next_poll, self.now + 1000)
         self._log("reply", kind=op.kind, value=value)
+        if op.kind in self.config or op.kind == "control":
+            self._configuration(op, value)
+            return
         if op.kind in WRITE:
             self.verify_at = self.now + 1000
-        elif op.kind in self.config:
-            if value != self.config[op.kind]:
-                self.drift = op.kind
-                self.stop(
-                    "identity-mismatch" if op.kind == "identity" else "config-changed"
-                )
-            elif op.kind == "timer" and not self.preflight:
-                self.next_audit = self.now + self.audit_slot
-        elif op.kind == "recheck":
-            if value != self.expected:
-                self.stop("foreign-limit")
-            else:
-                self._dispatch()
         elif op.kind == "verify":
             if value != self.pending.target:
                 self.stop("foreign-limit")
@@ -424,13 +484,42 @@ class TimedDongle:
             self.pending = self.evidence = None
             self.reads.clear()
             self.next_poll = self.now
-        elif op.kind == "limit":
+        elif op.kind in (self.recheck, self.pair[0]):
+            if self.blocks and not self._configuration(op, value):
+                return
+            if self.blocks:
+                value = value[1]
             if not self.check and value != self.expected:
                 self.stop("foreign-limit")
                 return
-            self.pair_limit = value
+            if op.kind == self.recheck:
+                self._dispatch()
+            else:
+                self.pair_limit = value
         elif op.kind == "pv":
             self._sample(op.sent, value)
+
+    def _configuration(self, op, value):
+        if op.kind == "control":
+            scheduling, _, gradient, timer = value
+            fields = dict(scheduling=scheduling, gradient=gradient, timer=timer)
+        elif op.kind in ("limits", "recheck-limits"):
+            fields = dict(percent=value[0])
+        else:
+            fields = {op.kind: value}
+        for field, raw in fields.items():
+            if self.config[field] != raw:
+                self.drift = field
+                self.stop(
+                    "identity-mismatch" if field == "identity" else "config-changed"
+                )
+                return False
+        if self.block_audit:
+            self.block_audit.record(op.kind, op.sent)
+            self.next_audit = min(self.block_audit.due.values())
+        elif op.kind == "timer" and not self.preflight:
+            self.next_audit = self.now + self.audit_slot
+        return True
 
     def _sample(self, stamp, power):
         if not 0 <= power <= RATING:
@@ -452,7 +541,7 @@ class TimedDongle:
                 # Keep the limit unavailable through a fresh inventory and
                 # one last corroborated limit/power pair.
                 self.check.revalidating = True
-                self.preflight.extend((*self.config, *PAIR))
+                self.preflight.extend((*self.inventory, *self.pair))
                 return
             self.recovery = result
             if result != "matched":
@@ -517,6 +606,8 @@ class TimedDongle:
             grouped=self.grouped,
             reversals=sum(a * b < 0 for a, b in zip(changes, changes[1:])),
             sent=dict(self.counts),
+            requests=sum(self.counts.values()),
+            block_overhead_ms=self.block_overhead_ms,
             busy_ms=self.busy,
             writes=len(self.commands),
             confirmed=self.confirmed,

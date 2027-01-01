@@ -862,7 +862,7 @@ run_venus_test tools/simulate_dbus_power_limit.py --modbus --device-ttl 90 \
   --retained-limit --fault refuse --fault-second 63
 ```
 
-The following register behavior is specific to the emulator. A single operation must cover one whole register, most significant word first.
+The following register behavior is specific to the emulator. Writes cover one whole register, most significant word first. The timing lab also accepts two exact FC03 blocks for [adaptive polling](docs/timed-ess.md#adaptive-block-reads).
 
 | Address | Words | Model |
 | --- | ---: | --- |
@@ -881,6 +881,8 @@ Compare `set_value_result` (D-Bus return code), `result` (simulated transport ou
 #### Smart Dongle latency and emergency priority
 
 For repeated ESS requests, see the [timed controller experiment](docs/timed-ess.md). It couples the pinned Venus OS 3.90 controller to the private Smart Dongle and three Quattros. The experiment compares fixed and adaptive polling, then checks what happens when a write acknowledgement is lost. The installed driver and the scheduled timer trial are independent of this lab.
+
+The lab defaults to `adaptive-blocks`. It groups adjacent reads and keeps a dedicated 40126 verification after every acknowledged command. Run `python3 -IS tools/compare_ess_polling.py --seeds 1000 --gradient 5` to compare requests, link occupancy and missed confirmations with single-register polling. Support for these blocks on physical hardware remains unverified.
 
 The [recovery checks](docs/timed-ess.md#coincident-clouds-and-independent-observations) require independent site evidence and recheck the rating and gradient before resuming cuts. The [staircase experiment](docs/timed-ess.md#repeated-reductions) compares two possible responses to repeated reductions. Run `python3 -IS tools/compare_ess_polling.py --staircase --gradient 5` to see AC output alongside limit readback.
 

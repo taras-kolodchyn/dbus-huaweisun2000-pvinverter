@@ -24,6 +24,12 @@ WORDS = {
     42017: 2,
     42019: 2,
 }
+# The timing lab can opt into exactly two complete, contiguous FC03 ranges.
+# Keep the FC16 allowlist and the single-register API independent of these.
+READ_BLOCKS = {
+    (40125, 3): (struct.Struct(">HI"), (40125, 40126)),
+    (42014, 7): (struct.Struct(">HIII"), (42014, 42015, 42017, 42019)),
+}
 LAB_SERIAL = int.from_bytes(b"LAB-SUN2000-00000001", "big")
 MBAP = struct.Struct(">HHHB")
 UNIT = 1
@@ -76,6 +82,7 @@ class _Registers:
             30075: RATING,
             40125: 1000,
             42014: 1,
+            42015: 0,  # Reactive gradient, carried only inside the FC03 block.
             42017: int(gradient * 1000),
             42019: device_ttl,
         }
@@ -212,19 +219,30 @@ class _Registers:
         if len(pdu) < 5:
             return bytes([function | 128, 3])
         address, count = struct.unpack(">HH", pdu[1:5])
-        # Each operation must cover exactly one complete register.
-        if WORDS.get(address) != count:
-            return bytes([function | 128, 2])
-        size = count * 2
         if function == 3:
+            block = READ_BLOCKS.get((address, count))
+            if block is None:
+                if WORDS.get(address) != count:
+                    return bytes([131, 2])
+                fields = (address,)
+            else:
+                layout, fields = block
             if len(pdu) != 5:
                 return bytes([131, 3])
-            if address == 40126 and self.second < self.missing_limit_until:
+            if 40126 in fields and self.second < self.missing_limit_until:
                 return bytes([131, 4])
             if self.timer_mode == "read" or self.link_down:
                 self.link_down = False
                 self.arm_timer()
-            return bytes([3, size]) + self.read(address).to_bytes(size, "big")
+            payload = (
+                layout.pack(*(self.read(key) for key in fields))
+                if block
+                else self.read(address).to_bytes(count * 2, "big")
+            )
+            return bytes([3, count * 2]) + payload
+        if WORDS.get(address) != count:
+            return bytes([144, 2])
+        size = count * 2
         if len(pdu) != 6 + size or pdu[5] != size:
             return bytes([144, 3])
         error = self.write(address, int.from_bytes(pdu[6:], "big"))

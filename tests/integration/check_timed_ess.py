@@ -6,7 +6,7 @@ import json
 import time
 
 from check_venus_controller import BUILD, LOADS, VerifiedSite, controller
-from ess_dongle import CASES, GROUP_MS, POLICIES, TimedDongle
+from ess_dongle import CASES, DEFAULT_POLICY, GROUP_MS, POLICIES, TimedDongle
 from simulate_venus_ess import RAMP_MODES
 from ess_site import Point
 from ess_timed_site import INVENTORY_MS
@@ -165,7 +165,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--mode", type=int, choices=(1, 2), default=1)
     parser.add_argument("--position", type=int, choices=(1, 2), default=1)
-    parser.add_argument("--policy", choices=POLICIES, default="adaptive")
+    parser.add_argument("--policy", choices=POLICIES, default=DEFAULT_POLICY)
     parser.add_argument("--case", choices=CASES, default="fixed")
     parser.add_argument("--gradient", type=float, choices=(0.5, 5), default=5)
     parser.add_argument("--ramp-mode", choices=RAMP_MODES, default="restart")

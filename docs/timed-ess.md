@@ -9,6 +9,8 @@ Run from the repository root. The paired request sweep uses virtual time and no 
 ```bash
 python3 -IS tools/compare_ess_polling.py --seeds 1000 --gradient 5
 python3 -IS tools/compare_ess_polling.py --seeds 1000 --gradient 0.5
+python3 -IS tools/compare_ess_polling.py --seeds 1000 --gradient 5 --block-overhead-ms 50
+python3 -IS tools/compare_ess_polling.py --seeds 1000 --gradient 5 --block-overhead-ms 100
 python3 -IS tools/compare_ess_polling.py --staircase --gradient 5
 python3 -IS tools/compare_ess_polling.py --staircase --gradient 0.5
 ```
@@ -25,7 +27,7 @@ run_timed_ess() {
     -B tests/integration/check_timed_ess.py "$@"
 }
 for position in 1 2; do
-  for policy in fixed-1s fixed-5s adaptive; do
+  for policy in fixed-1s fixed-5s adaptive adaptive-blocks; do
     run_timed_ess --position "$position" --mode 1 --policy "$policy"
   done
   run_timed_ess --position "$position" --mode 2 --seconds 36
@@ -35,6 +37,7 @@ for fault in cloud-at-limit rating-changed gradient-changed; do
   run_timed_ess --case "$fault" --seconds 20
 done
 run_timed_ess --position 2 --case lost-ack --seconds 22 --ramp-mode continue
+run_timed_ess --position 2 --case lost-ack --seconds 36 --ramp-mode continue
 ```
 
 `--trace` adds incoming controller requests, per-second site samples and millisecond frame events. The wire clock starts two seconds before the first site sample for inventory. D-Bus requests are considered at the next site tick. The lab checks the sender PID on the private bus. Grid and battery measurements use modeled AC output even during a Huawei outage. The PV service only receives fresh decoded telemetry. The simulation separates register visibility, AC response and measurement age.
@@ -44,9 +47,22 @@ run_timed_ess --position 2 --case lost-ack --seconds 22 --ramp-mode continue
 - One exchange can be in flight. A tighter request takes precedence over a simultaneous poll. A queued rebound cannot replace a cut. A frame already sent can take effect after contact is lost.
 - The adaptive intervals for a 40126 and 32080 read pair are 30 s during explicit unrestricted night, 5 s unrestricted by day, 1 s under a limit and 0.5 s for 6 s after a grid power drop of at least 3 kW. The grid signal is a proxy for a load change. A reply above 500 ms or a disconnect slows busy polling to 2 s for 10 s. The fixed baselines request pairs every 1 or 5 s. No policy builds a backlog of missed polls.
 - A write acknowledgement reserves a verification read after 1 s. The deadline is 3 s **from dispatch**. No other command can pass verification. A stale PV sample over 6 s old blocks new requests. After 60 s without a fresh accepted request the timed experiment stops issuing commands. It assumes the last limit persists. It does not test automatic release, island operation or generator protection.
-- A full inventory checks identity, rating (30075), gradient (42017), percentage (40125), scheduling (42014) and timer (42019). The lab expects 30 kW and the selected raw gradient of 500 or 5000. Read all six on startup, reconnect, before accepting recovery and before every subsequent cut. During normal operation, stagger the six reads at nominal 2.5 s intervals. Transport delays and verification can extend the sweep. A mismatch latches a stop and identifies the field in `config_drift`. The checks cannot exclude a competing change between reads.
+- A full inventory checks identity, rating (30075), gradient (42017), percentage (40125), scheduling (42014) and timer (42019). The lab expects 30 kW and the selected raw gradient of 500 or 5000. Read all six on startup, reconnect, before accepting recovery and before every subsequent cut in cuts-only mode. Single-register policies stagger the six reads at nominal 2.5 s intervals. Transport delays and verification can extend the sweep. A mismatch latches a stop and identifies the field in `config_drift`. The checks cannot exclude a competing change between reads.
 - On a missing acknowledgement or verification timeout, discard queued requests and reconnect after 2 s. Ignore old-session replies. Never retry the uncertain command. A [reconciled cut](../tools/ess_reconciliation.py) permits **fresh, tighter requests only**. A rise cannot qualify. The observation window ends 100 s from original dispatch.
 - `writes` counts dispatches, `confirmed` counts timely register confirmations and `recovery` records the later reconciliation outcome. A matched recovery never retroactively increments `confirmed`. `reversals` counts direction changes of dispatched limits. `first_dispatch_after_drop_ms` measures the next dispatch before load returns. It does not measure AC settling.
+
+### Adaptive block reads
+
+The timed lab defaults to `adaptive-blocks`. Select `--policy adaptive` in the controller experiment to reproduce the single-register baseline. Both use the same telemetry intervals, one in-flight request, urgent priority, 6 s PV age limit and 3 s command deadline. The first inventory and PV sample take five exchanges instead of eight. Identity, rating and PV power stay separate.
+
+| FC03 start | Words | Data checked |
+|---|---:|---|
+| 40125 | 3 | Percentage and 32-bit watt limit. Check both on each regular poll, during recovery and before a fresh cuts-only command. |
+| 42014 | 7 | Scheduling, active gradient and timer. Skip the two words of reactive gradient at 42015–42016 when interpreting the block. |
+
+Each valid limit block refreshes the percentage check. A separate 40125 poll remains due on a quiet link, including at night. After the initial stagger, the scheduler requests each configuration group again after 12.5 s, measured from dispatch of its last successful read. This leaves 2.5 s for contention. At 15 s of age, missing or overdue configuration blocks new commands until fresh validated data arrives. Reconnecting discards all previous audit timestamps.
+
+Verification still reads 40126 alone, one second after acknowledgement. Neither a routine block nor a cached value can confirm the command. A rejected, incomplete or malformed block stops the session. A timeout follows the existing disconnect and recovery path. The emulator permits only these two combined FC03 ranges. FC16 remains restricted to the original single-register operations. The physical dongle's support for both ranges and their timing are unknown.
 
 ### Coincident clouds and independent observations
 
@@ -75,22 +91,43 @@ The staircase starts at 12 kW and requests 9,000, 8,950, 8,900 and 8,850 W at 0,
 
 Each 240 s trace includes 60 s of night, 90 s of daylight and five-second requests for 9 kW, zero and 10.5 kW starting at seconds 150, 165 and 185. Each seed adds the same 0–4,999 ms phase offset to all three transitions across policies. The [synthetic RTT distribution](../README.md#smart-dongle-latency-and-emergency-priority) is shared by request type and occurrence. Each row uses 1,000 seeds. Busy time includes inventory and verification.
 
-| Ramp | Polling | Median channel busy | Zero verified within 3 s | Zero verified within 20 s | Median to verify |
-|---|---|---:|---:|---:|---:|
-| 5%/s | 1 s | 75.31% | 385 | 708 | 2,774 ms |
-| 5%/s | 5 s | 44.27% | 532 | 733 | 1,724 ms |
-| 5%/s | Adaptive | 46.31% | 458 | 720 | 2,135 ms |
-| 0.5%/s | 1 s | 75.31% | 385 | 708 | 2,774 ms |
-| 0.5%/s | 5 s | 44.27% | 532 | 733 | 1,724 ms |
-| 0.5%/s | Adaptive | 46.31% | 458 | 720 | 2,135 ms |
+| Ramp | Polling | Median requests | Median channel busy | Zero verified within 3 s | Within 20 s | Median to verify |
+|---|---|---:|---:|---:|---:|---:|
+| Both | 1 s | 325 | 75.31% | 385 | 708 | 2,774 ms |
+| Both | 5 s | 189 | 44.27% | 532 | 733 | 1,724 ms |
+| Both | Adaptive | 200 | 46.31% | 458 | 720 | 2,135 ms |
+| Both | Adaptive blocks | 175 | 40.27% | 491 | 737 | 2,055 ms |
+| 5%/s | Blocks + 50 ms | 175 | 41.53% | 486 | 738 | 2,072 ms |
+| 5%/s | Blocks + 100 ms | 174 | 42.75% | 489 | 738 | 2,067 ms |
 
 The sweep measures from the first zero request. The median includes only confirmed results before the rebound. Missing confirmations remain in the denominator for both counts. These synthetic latencies favor leaving the link free for commands. No interval guarantees zero export.
 
-The stronger inventory and evidence checks cost channel time. At 5%/s adaptive polling, median busy time rose from 28.87% to 46.31% and confirmations within 3 s fell from 528 to 458 per 1,000 requests. Both gradients now produce equal register counts because this sweep cannot independently corroborate an ambiguous response.
+The 0.5%/s and 5%/s runs produced the same register counts. The trace has no independent site measurements to corroborate an ambiguous AC response. The combined reads reuse the latency draws for the limit, recheck and gradient reads they replace. The two slower scenarios add a fixed cost to every combined read. Changing timing can also change which requests time out.
+
+With no extra block cost, median requests fell 12.5% and median reconnects fell from six to five. Under `paired_vs_adaptive`, 986 seeds used less channel time and 14 used more. Of 1,000 seeds, 156 gained a zero confirmation within 3 s and 123 lost one. The net gain of 33 does not guarantee a faster response on an individual trace.
+
+At a fixed 200 ms round trip, requests fell from 325 to 292 over four minutes. Both adaptive policies took 111 PV samples and confirmed all three commands with dedicated reads.
+
+## Controller runs with adaptive blocks
+
+Eight isolated Total mode runs used the pinned Venus OS 3.90 beta22 controller, a 5%/s gradient and loopback Modbus. Use `--policy adaptive-blocks --seconds 36` at both positions for the first two rows and the fault commands above for the rest. The controller and D-Bus run in real time, so dispatches near the end of a run can vary by one tick.
+
+| Scenario | Position | Time | Exchanges sent | Result |
+|---|---|---:|---:|---|
+| Fixed RTT | AC-Out | 36 s | 86 | 4/4 commands verified |
+| Fixed RTT | AC-In 2 | 36 s | 82 | 5/5 commands verified |
+| Lost acknowledgement | AC-Out | 20 s | 41 | Matched, then verified a fresh cut |
+| Lost acknowledgement, continuing descent | AC-In 2 | 22 s | 48 | Matched, verified a fresh cut, one further cut pending at cutoff |
+| Lost acknowledgement, longer repeat | AC-In 2 | 36 s | 77 | Matched, then verified all three fresh cuts |
+| Stalled response and cloud at target | AC-Out | 20 s | 42 | Ambiguous, no further command |
+| Rating changed | AC-Out | 20 s | 12 | Blocked on rating mismatch |
+| Gradient changed | AC-Out | 20 s | 13 | Blocked on gradient mismatch |
+
+All six fault runs lost the first acknowledgement. None repeated the uncertain command or counted it as a timely confirmation.
 
 ## Recovery checks with the stock controller
 
-Five isolated runs used Total mode, adaptive polling, 5%/s and the pinned Venus OS 3.90 beta22 controller. The first 8,950 W command lost its acknowledgement in each run. The driver under test sent no duplicate. Command counts refer only to the loopback emulator.
+Five earlier isolated runs used Total mode, single-register `adaptive` polling, 5%/s and the pinned Venus OS 3.90 beta22 controller. The first 8,950 W command lost its acknowledgement in each run. The driver under test sent no duplicate. Command counts refer only to the loopback emulator.
 
 | Scenario | Position | Time | Outcome |
 |---|---|---:|---|

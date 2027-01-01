@@ -35,9 +35,18 @@ def staircase(gradient, mode, group_ms):
         return dict(**result, commands=lab.commands, confirmed=lab.confirmed)
 
 
-def trial(policy, case, seed, gradient):
+def trial(policy, case, seed, gradient, *, block_overhead_ms=0):
     """One minute of night, 90 s unrestricted, a cut, load loss and rebound."""
-    with closing(TimedDongle(policy, case, seed, gradient, trace=True)) as lab:
+    with closing(
+        TimedDongle(
+            policy,
+            case,
+            seed,
+            gradient,
+            trace=True,
+            block_overhead_ms=block_overhead_ms,
+        )
+    ) as lab:
         lab.device.registers.inject("sun", 0)
         lab.night(True)
         lab.advance(60000)
@@ -72,15 +81,39 @@ def trial(policy, case, seed, gradient):
         return result
 
 
-def compare(count, gradient):
+def _paired(reference, blocks):
+    """Keep regressions visible even if the aggregate success count improves."""
+    counts = dict(less_busy=0, more_busy=0, equal_busy=0, gained_3s=0, lost_3s=0)
+    for (busy, timely), (new_busy, new_timely) in zip(reference, blocks, strict=True):
+        counts["less_busy"] += new_busy < busy
+        counts["more_busy"] += new_busy > busy
+        counts["equal_busy"] += new_busy == busy
+        counts["gained_3s"] += new_timely and not timely
+        counts["lost_3s"] += timely and not new_timely
+    return counts
+
+
+def compare(count, gradient, *, block_overhead_ms=0):
     if type(count) is not int or not 1 <= count <= 10000:
         raise ValueError("Expected 1 to 10000 seeds")
     report = {}
+    adaptive = {}
     for policy in POLICIES:
-        runs = [trial(policy, "jitter", seed, gradient) for seed in range(count)]
+        runs = [
+            trial(policy, "jitter", seed, gradient, block_overhead_ms=block_overhead_ms)
+            for seed in range(count)
+        ]
         times = [r["cut_ms"] for r in runs if r["cut_ms"] is not None]
+        if policy in ("adaptive", "adaptive-blocks"):
+            adaptive[policy] = [
+                (r["busy_ms"], r["cut_ms"] is not None and r["cut_ms"] <= 3000)
+                for r in runs
+            ]
         report[policy] = dict(
             states=Counter(r["state"] for r in runs),
+            block_overhead_ms=runs[0]["block_overhead_ms"],
+            median_requests=median(r["requests"] for r in runs),
+            median_reconnects=median(r["reconnects"] for r in runs),
             median_busy_pct=round(median(r["busy_ms"] for r in runs) / 2400, 2),
             median_writes=median(r["writes"] for r in runs),
             cut_count=len(times),
@@ -88,6 +121,9 @@ def compare(count, gradient):
             within_3s=sum(t <= 3000 for t in times),
             median_cut_ms=median(times) if times else None,
         )
+    report["adaptive-blocks"]["paired_vs_adaptive"] = _paired(
+        adaptive["adaptive"], adaptive["adaptive-blocks"]
+    )
     return report
 
 
@@ -95,7 +131,14 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--seeds", type=int, default=100)
     parser.add_argument("--gradient", type=float, choices=(0.5, 5), default=5)
-    parser.add_argument(
+    experiment = parser.add_mutually_exclusive_group()
+    experiment.add_argument(
+        "--block-overhead-ms",
+        type=int,
+        default=0,
+        help="Add 0–5000 ms per combined FC03 read to test slower block replies",
+    )
+    experiment.add_argument(
         "--staircase",
         action="store_true",
         help="Compare repeated cuts with and without grouping",
@@ -109,7 +152,9 @@ if __name__ == "__main__":
                 for g in (0, GROUP_MS)
             ]
         else:
-            report = compare(args.seeds, args.gradient)
+            report = compare(
+                args.seeds, args.gradient, block_overhead_ms=args.block_overhead_ms
+            )
         print(json.dumps(report, allow_nan=False))
     except ValueError as exc:
         parser.error(str(exc))

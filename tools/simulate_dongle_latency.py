@@ -17,6 +17,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from simulate_smart_dongle import (  # noqa: E402
     LAB_SERIAL,
     RATING,
+    READ_BLOCKS,
     WORDS,
     _Registers,
     _frame,
@@ -56,6 +57,11 @@ READ = {
     "timer": 42019,
 }
 WRITE = {"urgent": 0, "normal": 9000}
+BLOCK_READ = {
+    "limits": (40125, 3),
+    "recheck-limits": (40125, 3),
+    "control": (42014, 7),
+}
 
 
 def latency(case, seed, kind, index):
@@ -87,23 +93,32 @@ class Exchange:
     rtt: int
     watts: int | None = None
 
+    def read_range(self):
+        if self.kind in BLOCK_READ:
+            return BLOCK_READ[self.kind]
+        addr = READ[self.kind]
+        return addr, WORDS[addr]
+
     def request(self):
         if self.kind in WRITE:
             value = WRITE[self.kind] if self.watts is None else self.watts
             if type(value) is not int or not 0 <= value <= RATING:
                 raise ValueError("Invalid simulated watt limit")
             return struct.pack(">BHHBI", 16, 40126, 2, 4, value)
-        addr = READ[self.kind]
-        return struct.pack(">BHH", 3, addr, WORDS[addr])
+        return struct.pack(">BHH", 3, *self.read_range())
 
     def decode(self, pdu):
         if self.kind in WRITE:
             if pdu != self.request()[:5]:
                 raise ValueError("Bad simulated FC16 acknowledgement")
             return None
-        n = 2 * WORDS[READ[self.kind]]
+        address, count = self.read_range()
+        n = 2 * count
         if len(pdu) != n + 2 or pdu[:2] != bytes([3, n]):
             raise ValueError("Bad simulated FC03 reply")
+        if (address, count) in READ_BLOCKS:
+            layout, _ = READ_BLOCKS[address, count]
+            return layout.unpack_from(pdu, 2)
         return int.from_bytes(pdu[2:], "big")
 
 

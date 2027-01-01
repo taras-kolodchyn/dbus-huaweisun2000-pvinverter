@@ -18,17 +18,34 @@ class DongleTest(unittest.TestCase):
         from contextlib import closing
         from ess_dongle import CASES, TimedDongle
 
-        def run(case, loopback):
-            with closing(TimedDongle(case=case, loopback=loopback, trace=True)) as lab:
+        def run(policy, case, loopback):
+            with closing(
+                TimedDongle(policy, case, loopback=loopback, trace=True)
+            ) as lab:
                 for second in (2, 6, 19):
                     lab.advance(second * 1000)
                     lab.request(9000 if second < 19 else 0)
                 lab.advance(110000)
                 return lab.summary(), lab.trace, lab.device.writes
 
-        for case in CASES:
-            with self.subTest(case=case):
-                self.assertEqual(run(case, True), run(case, False))
+        for policy in ("adaptive", "adaptive-blocks"):
+            for case in CASES:
+                with self.subTest(case=case, policy=policy):
+                    self.assertEqual(run(policy, case, True), run(policy, case, False))
+
+    def test_rejected_fc03_block_cannot_publish_partial_feedback(self):
+        from contextlib import closing
+        from ess_dongle import TimedDongle
+
+        for loopback in (False, True):
+            with closing(TimedDongle("adaptive-blocks", loopback=loopback)) as lab:
+                lab.device.registers.inject("missing-limit", 60)
+                lab.advance(6000)
+                self.assertEqual(lab.state, "invalid-reply")
+                self.assertIsNone(lab.observed)
+                self.assertEqual(lab.summary()["busy_ms"], 800)
+                self.assertFalse(lab.request(0))
+                self.assertEqual(lab.device.writes, [])
 
     def test_latency_clock_matches_private_tcp_across_reconnections(self):
         from simulate_dongle_latency import CASES, simulate as timed
