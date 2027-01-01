@@ -6,6 +6,7 @@ from datetime import datetime, timezone
 import json
 
 from replay_victron_shadow import Strategy, inputs, number
+from shadow_daily import overlaps_trial
 from simulate_home_day import Config, DAY, PV_RATING_W, profile
 
 CHARGE_W = 14000
@@ -131,8 +132,7 @@ class Capture:
         ):
             raise ValueError("expected increasing capture timestamps")
         sample = inputs(r)
-        earliest = min(now, sample[0], sample[3]) if sample else now
-        if any(now >= lo and (hi is None or earliest <= hi) for lo, hi in self.windows):
+        if overlaps_trial(self.windows, now, sample):
             return None, "trial"
         if r.get("error"):
             return None, "bus-unavailable"

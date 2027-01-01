@@ -93,17 +93,28 @@ class Quality:
         self.live = Coverage()
         self.comparison = Coverage()
         self.first_mismatch = None
+        self.stale_reasons = Counter()
+        self.limit_mismatch_reasons = Counter()
 
     def add(self, record, row, gap):
         now = record["timestamp"]
         shadow = record.get("shadow", {})
         state = record.get("error") or shadow.get("Victron/State", "missing")
         self.states[state] += 1
+        if shadow.get("State") == "stale":
+            self.stale_reasons[shadow.get("PairIssue") or "unclassified"] += 1
+        gx_stamp = shadow.get(
+            "Victron/GxTimestamp", shadow.get("Victron/LastUpdateTimestamp")
+        )
+        if "PvStartTimestamp" in shadow or "pv_start" in self.timing:
+            if "pv_start" not in self.timing:
+                self.timing["pv_start"] = Timing()
+            self.timing["pv_start"].add(now, shadow.get("PvStartTimestamp"), gap)
         self.reasons[f"{state}/{shadow.get('Victron/Reason') or 'unknown'}"] += 1
         for key, stamp in (
             ("pv", record.get("pv", {}).get("Diagnostics/LastUpdateTimestamp")),
             ("meter_pair", shadow.get("LastUpdateTimestamp")),
-            ("gx", shadow.get("Victron/LastUpdateTimestamp")),
+            ("gx", gx_stamp),
         ):
             self.timing[key].add(now, stamp, gap)
         # Follow the captured mode, including resets on ESS mode changes.
@@ -114,7 +125,7 @@ class Quality:
             shadow.get("Victron/ActiveInput"),
         )
         keys = ("Target", "Limit", "Reduction")
-        stamp = shadow.get("Victron/LastUpdateTimestamp")
+        stamp = gx_stamp
         live = (
             state in ("grid", "island", "generator")
             and number(stamp)
@@ -131,6 +142,10 @@ class Quality:
                 delta = abs(shadow["Victron/" + k] - row[k])
                 if delta:
                     self.differences[k] += 1
+                    if k == "Limit":
+                        captured = shadow.get("Victron/LimiterReason") or "unknown"
+                        modeled = row.get("LimiterReason") or "unknown"
+                        self.limit_mismatch_reasons[f"{captured}/{modeled}"] += 1
                     self.max_delta[k] = max(self.max_delta[k], delta)
                     same = False
             self.matches += same
@@ -149,6 +164,7 @@ class Quality:
         elapsed = self.last - self.first
         return dict(
             live_states=dict(self.states),
+            stale_reasons=dict(self.stale_reasons),
             live_reasons=dict(self.reasons),
             timing={key: stream.report() for key, stream in self.timing.items()},
             longest_capture_interval_s=round(self.max_interval, 3),
@@ -167,5 +183,6 @@ class Quality:
             matching_rows=self.matches,
             first_mismatch_timestamp=self.first_mismatch,
             mismatches=dict(self.differences),
+            limit_mismatch_reasons=dict(self.limit_mismatch_reasons),
             max_error_w=dict(self.max_delta),
         )

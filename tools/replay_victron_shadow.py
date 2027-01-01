@@ -33,7 +33,7 @@ def inputs(record):
     gx = {k: shadow.get("Victron/" + k) for k in FIELDS}
     if any(v is not None and not number(v) for v in gx.values()):
         raise ValueError("invalid GX field")
-    gx_time = shadow["Victron/LastUpdateTimestamp"]
+    gx_time = shadow.get("Victron/GxTimestamp", shadow["Victron/LastUpdateTimestamp"])
     position = shadow["Victron/Position"]
     if not number(gx_time) or type(position) is not int or pv["Connected"] != 1:
         return None
@@ -64,6 +64,36 @@ def inputs(record):
         if pair["State"] != "meter-only":
             return None
         pair.update(State="active", Generation=live["/Ac/Power"])
+        if any(
+            k in shadow
+            for k in (
+                "PvStartTimestamp",
+                "MeterTimestamp",
+                "PairIssue",
+                "Victron/GxTimestamp",
+                "Victron/PairTimestamp",
+            )
+        ):
+            # Reject torn snapshots rather than falling back to legacy times.
+            start = shadow.get("PvStartTimestamp")
+            if (
+                not number(start)
+                or shadow.get("PairIssue") is not None
+                or not 0 < start <= now
+                or not number(shadow.get("Victron/GxTimestamp"))
+                or not 0 < gx_time <= now
+                or type(shadow["Victron/LastUpdateTimestamp"]) is not int
+                or int(gx_time) != shadow["Victron/LastUpdateTimestamp"]
+                or not number(shadow.get("MeterTimestamp"))
+                or not number(shadow.get("Victron/PairTimestamp"))
+                or shadow.get("MeterTimestamp") != stamp
+                or shadow.get("Victron/PairTimestamp") != stamp
+                or abs(start - stamp) > pv_model.MAX_SKEW
+                or pv_model.pv_problem(live, start, now)
+            ):
+                return None
+            pair.update(PvStartTimestamp=start, MeterTimestamp=stamp)
+            stamp = start
     return stamp, live, pair, gx_time, gx, position
 
 
@@ -83,6 +113,7 @@ class Strategy:
     def reset(self):
         self.model = VictronShadow()
         self.last_stamp = self.last_gx = self.previous = None
+        self.precise_pair = None
         self.controller = None
         self.context = None
         self.target = None
@@ -136,6 +167,15 @@ class Strategy:
             self.reset()
             self.states["out-of-order"] += 1
             return {"State": "out-of-order"}
+        if self.precise_pair is not None and pair.get("MeterTimestamp") is not None:
+            if (stamp == self.last_stamp and pair != self.precise_pair) or (
+                stamp > self.last_stamp
+                and pair["MeterTimestamp"] <= self.precise_pair["MeterTimestamp"]
+            ):
+                self.reset()
+                self.states["pair-conflict"] += 1
+                return {"State": "pair-conflict"}
+        self.precise_pair = pair if pair.get("MeterTimestamp") is not None else None
         gx = gx.copy()
         if self.mode is not None and gx["Hub4Mode"] in (1, 2):
             gx["Hub4Mode"] = self.mode

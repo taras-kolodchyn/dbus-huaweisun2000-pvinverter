@@ -1,5 +1,7 @@
 """Compare two zero-export estimates from existing PV and meter samples only."""
 
+import math
+
 from .power_limiter import PowerLimiter
 
 ROOT = "/Diagnostics/Shadow/"
@@ -8,6 +10,9 @@ MAX_AGE = 12
 MODES = ("Total", "PerPhase")
 FIELDS = (
     "LastUpdateTimestamp",
+    "PvStartTimestamp",
+    "MeterTimestamp",
+    "PairIssue",
     "Generation",
     "MaxPower",
     "DeviceStatus",
@@ -43,6 +48,12 @@ def _power(value):
 
 def _fresh(stamp, now):
     return type(stamp) in (int, float) and stamp > 0 and 0 <= now - stamp <= MAX_AGE
+
+
+def _time_issue(source, stamp, now):
+    if type(stamp) not in (int, float) or not math.isfinite(stamp) or stamp <= 0:
+        return source + "-invalid"
+    return source + ("-future" if stamp > now else "-expired")
 
 
 def meter_only(meter):
@@ -102,35 +113,56 @@ class PowerShadow:
     """Keep separate rise holds for total and symmetric three-phase estimates."""
 
     def __init__(self):
+        self._last_pv = None
         self._last = None
         self._maximum = None
         self._limiters = {}
 
     def reset(self, state):
-        self._last = self._maximum = None
+        self._last_pv = self._last = self._maximum = None
         self._limiters.clear()
         return empty(state)
 
     def update(self, pv, pv_time, meter, now):
         """Return a complete diagnostic snapshot, or None between valid pairs."""
+        stamp = meter.get("LastUpdateTimestamp") if meter is not None else None
+
+        def stale(issue):
+            row = self.reset("stale")
+            row["PairIssue"] = issue
+            for name, value in (
+                ("PvStartTimestamp", pv_time),
+                ("MeterTimestamp", stamp),
+            ):
+                if type(value) in (float, int) and math.isfinite(value):
+                    row[name] = value
+            return row
+
         if meter is not None and meter.get("State") != "online":
             return self.reset(meter.get("State") or "meter-unavailable")
         problem = pv_problem(pv, pv_time, now)
+        if problem == "stale":
+            return stale(_time_issue("pv", pv_time, now))
         if problem:
             return self.reset(problem)
         generation = pv["/Ac/Power"]
         maximum = pv["/Ac/MaxPower"]
         status = pv["/Diagnostics/DeviceStatus"]
         if meter is None:
-            if self._last is not None and not _fresh(self._last, now):
-                return self.reset("stale")
+            if self._last is not None and (
+                not _fresh(self._last, now) or not _fresh(self._last_pv, now)
+            ):
+                return stale("pair-expired")
             return None
 
-        stamp = meter.get("LastUpdateTimestamp")
-        if not _fresh(stamp, now) or abs(stamp - pv_time) > MAX_SKEW:
-            return self.reset("stale")
+        if not _fresh(stamp, now):
+            return stale(_time_issue("meter", stamp, now))
         if self._last is not None and stamp <= self._last:
-            return self.reset("stale")
+            return stale("meter-not-advanced")
+        if self._last_pv is not None and pv_time <= self._last_pv:
+            return stale("pv-not-advanced")
+        if abs(stamp - pv_time) > MAX_SKEW:
+            return stale("pair-skew")
         result = meter_only(meter)
         if result["State"] != "meter-only":
             return self.reset(result["State"])
@@ -138,9 +170,11 @@ class PowerShadow:
         maximum = int(maximum)
         if self._maximum != maximum or not _fresh(self._last, stamp):
             self._limiters = {mode: PowerLimiter(maximum) for mode in MODES}
-        self._last, self._maximum = stamp, maximum
+        self._last_pv, self._last, self._maximum = pv_time, stamp, maximum
         result.update(
             State="active",
+            PvStartTimestamp=pv_time,
+            MeterTimestamp=stamp,
             Generation=generation,
             MaxPower=maximum,
             DeviceStatus=int(status),

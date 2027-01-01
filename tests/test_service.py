@@ -357,6 +357,33 @@ def test_shadow_only_consumes_existing_reads_and_never_advertises_control():
     assert read.call_count == 3
 
 
+def test_precise_gx_time_stays_bound_to_the_poll(monkeypatch):
+    svc = object.__new__(m.DbusSun2000Service)
+    svc._settings = {"position": 2}
+    svc._victron = m.victron_shadow.VictronShadow()
+    svc._gx_reader = types.SimpleNamespace(snapshot=(21.25, {}))
+    svc._dbusservice = FakeService("test.service")
+    svc._refresh_panel = Mock()
+    clock = types.SimpleNamespace(
+        monotonic=Mock(side_effect=[22, 23, 24, 30]),
+        time=Mock(side_effect=[1022, 1024.1]),
+    )
+    monkeypatch.setattr(m, "time", clock)
+    root = m.victron_shadow.ROOT
+    for poll, expected in [
+        (21.25, 1021.25),
+        (21.25, 1021.25),
+        (23.5, 1023.6),
+        (23.5, None),
+    ]:
+        svc._gx_reader.snapshot = (poll, {})
+        svc._refresh_victron()
+        assert svc._dbusservice.paths[root + "GxTimestamp"] == pytest.approx(expected)
+        stamp = None if expected is None else int(expected)
+        assert svc._dbusservice.paths[root + "LastUpdateTimestamp"] == stamp
+    assert clock.time.call_count == 2
+
+
 def test_shadow_never_activates_disabled_meter():
     settings = FakeSettingsForService()
     settings.set("shadow_mode", 1)

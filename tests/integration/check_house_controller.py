@@ -1,4 +1,4 @@
-"""Real-time AC-Out replay using only a pinned private controller and loopback."""
+"""Real-time home replay using only a pinned private controller and loopback."""
 
 import argparse
 from dataclasses import replace
@@ -18,9 +18,10 @@ from simulate_grid_return import metrics
 
 
 class HouseSite(VerifiedSite):
-    def __init__(self, points, mode, floor):
+    def __init__(self, points, mode, floor, *, position=1, placement=False):
         first = points[0]
-        super().__init__(mode, 1, first.loads, quattro=True, soc=first.soc)
+        super().__init__(mode, position, first.loads, quattro=True, soc=first.soc)
+        self.placement = placement
         self.points = points
         self.scenario = "capture"
         self.setpoint = first.target
@@ -37,6 +38,8 @@ class HouseSite(VerifiedSite):
     def sample(self, second, power, available):
         soc = self.bank.soc
         f = super().sample(second, power, available)
+        if self.placement:
+            return replace(f, soc=soc)
         return house_supply(
             self.points[second],
             self.frames[-1],
@@ -66,8 +69,8 @@ class HouseSite(VerifiedSite):
                 command=p[DIAG + "CommandWatts"],
                 observed=p[DIAG + "ReadbackWatts"],
                 request=p[DIAG + "RequestWatts"],
-                cap=p[DIAG + "RecoveryCapWatts"],
-                evidence=p[DIAG + "Evidence"],
+                cap=p.get(DIAG + "RecoveryCapWatts"),
+                evidence=p.get(DIAG + "Evidence"),
                 state=p[DIAG + "State"],
                 ownership=p.get(DIAG + "Ownership"),
                 reserve=p.get(DIAG + "ReserveWatts"),
@@ -75,18 +78,36 @@ class HouseSite(VerifiedSite):
         )
 
 
-def check(points, mode, policy, gradient, floor, guard_owner=False):
+def check(points, mode, policy, gradient, floor, guard_owner=False, *, position=1):
     if not __debug__:
         raise RuntimeError("Lab assertions must be enabled")
-    site = HouseSite(points, mode, floor)
+    placement = policy == "placement"
+    if position not in (1, 2) or (position == 2 and not placement):
+        raise ValueError("Use the grid-only placement policy for AC-In 2")
+    if placement and (
+        not points
+        or any(
+            not x.grid
+            or x.target != points[0].target
+            or x.position != points[0].position
+            or abs(x.time - points[0].time - i) > 1e-6
+            or (i and x.start)
+            for i, x in enumerate(points)
+        )
+    ):
+        raise ValueError("Expected one uninterrupted grid window")
+    guard_owner = guard_owner or placement
+    site = HouseSite(points, mode, floor, position=position, placement=placement)
     with power_limit_lab(
         site=site,
         modbus=True,
-        source_policy=True,
-        dongle_guard=True,
-        check_inputs=True,
+        position=position,
+        source_policy=not placement,
+        dongle_guard=not placement,
+        check_inputs=not placement,
+        rise_hold="placement" if placement else 30,
         guard_owner=guard_owner,
-        continuous_feedback=True,
+        continuous_feedback=not placement,
         adaptive=policy in ("reserve", "adaptive", "responsive", "anticipate"),
         forecast=policy in ("forecast", "adaptive", "responsive", "anticipate"),
         responsive=policy in ("responsive", "anticipate"),
@@ -98,6 +119,7 @@ def check(points, mode, policy, gradient, floor, guard_owner=False):
         retained_limit=True,
     ) as (item, step):
         step(available=site.initial.available)
+        assert item("/Position").GetValue(timeout=2) == position
         with controller(site.address) as proc:
             site.process = proc
             start = time.monotonic()
@@ -129,15 +151,15 @@ def check(points, mode, policy, gradient, floor, guard_owner=False):
                 assert r["ownership"] == "waiting-owner" and r["command"] is None
                 continue
             assert r["ownership"] in ("bound", "confirming"), r
-        assert r["evidence"] == "valid" and r["state"] not in (
+        assert (placement or r["evidence"] == "valid") and r["state"] not in (
             "conflict",
             "ac-stalled",
             "ac-rising",
         ), r
         if r["command"] is not None and r["command"] > r["observed"]:
-            assert r["request"] is not None and r["command"] <= min(
-                r["request"], r["cap"]
-            ), r
+            assert r["request"] is not None and r["command"] <= r["request"], r
+            if not placement:
+                assert r["command"] <= r["cap"], r
     return dict(
         build=BUILD,
         mode=mode,
@@ -147,6 +169,8 @@ def check(points, mode, policy, gradient, floor, guard_owner=False):
         start_soc=points[0].soc,
         end_soc=site.bank.soc,
         source_position=points[0].position,
+        modeled_position=position,
+        curtailed_wh=sum(r["available_w"] - r["pv_w"] for r in rows) / 3600,
         phase_ticks=site.bank.active_ticks,
         requests=site.requests,
         accepted_loopback=audit["accepted"],
@@ -162,6 +186,7 @@ def main():
     source.add_argument("--capture", type=Path)
     parser.add_argument("--trial-dir", type=Path)
     parser.add_argument("--mode", type=int, choices=(1, 2), required=True)
+    parser.add_argument("--position", type=int, choices=(1, 2), default=1)
     parser.add_argument(
         "--policy",
         choices=(
@@ -171,6 +196,7 @@ def main():
             "adaptive",
             "responsive",
             "anticipate",
+            "placement",
         ),
         default="responsive",
     )
@@ -202,7 +228,15 @@ def main():
         else:
             points = replay_window(synthetic(start_soc=100 if a.full else 87), *window)
             report = dict(source="synthetic")
-        result = check(points, a.mode, a.policy, a.gradient, a.soc_floor, a.guard_owner)
+        result = check(
+            points,
+            a.mode,
+            a.policy,
+            a.gradient,
+            a.soc_floor,
+            a.guard_owner,
+            position=a.position,
+        )
     except (ValueError, OSError, EOFError, zlib.error) as exc:
         parser.error(str(exc))
     if not a.trace:

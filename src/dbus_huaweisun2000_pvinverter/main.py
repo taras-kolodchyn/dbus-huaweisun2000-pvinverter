@@ -624,7 +624,12 @@ class DbusSun2000Service:
             now = time.monotonic()
             data = self._victron.evaluate(now, sample, self._settings.get("position"))
             if sample and 0 <= now - sample[0] <= victron_shadow.GX_MAX_AGE:
-                data["LastUpdateTimestamp"] = int(time.time() - (now - sample[0]))
+                # Repeated evaluations of one GX poll must use one timestamp.
+                if getattr(self, "_gx_wall_sample", None) != sample[0]:
+                    self._gx_wall_time = time.time() - (now - sample[0])
+                    self._gx_wall_sample = sample[0]
+                data["GxTimestamp"] = self._gx_wall_time
+                data["LastUpdateTimestamp"] = int(self._gx_wall_time)
         except Exception:
             LOG.exception("Could not calculate Victron shadow diagnostics")
             self._victron = victron_shadow.VictronShadow()

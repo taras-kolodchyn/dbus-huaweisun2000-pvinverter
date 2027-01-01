@@ -312,6 +312,24 @@ Replay validates meter pairs and recomputes both strategies using the GX source,
 
 ### Capture quality and delayed response
 
+Extended Shadow records include read-only timing fields under `/Diagnostics/Shadow/`. `PvStartTimestamp` estimates the start of the paired inverter read including retries. `MeterTimestamp` identifies the meter observation. `Victron/GxTimestamp` retains the fractional GX poll time across refreshes and `Victron/PairTimestamp` identifies the pair used by that evaluation. These are driver timestamps in Unix seconds. The devices can sample internally at different times. No extra Modbus reads are needed.
+
+Grid calculations require a new PV and meter pair and a GX observation within a common three-second window. A repeated evaluation may retain the last decision without advancing a rise hold. Incomplete or inconsistent new timestamps invalidate a replay pair. Older recordings use meter time for the PV observation and the original GX time. They cannot recover missing fractions, poll starts or intervening decisions. Inspect `quality.stale_reasons` for expired, future, invalid, repeated or misaligned observations. Older stale records count as `unclassified`. The keys in `quality.limit_mismatch_reasons` give the recorded and replayed limiter reasons in that order.
+
+#### Investigate grid export
+
+Run [shadow_export.py](tools/shadow_export.py) on a completed local recording. Supply the saved trial directory whenever a trial took control during the capture.
+
+```bash
+python3 -IS tools/shadow_export.py samples.jsonl.gz --trial-dir ./saved-trial > exports.json
+```
+
+The tool selects the nearest eligible GX reading for each distinct meter update on grid input 2. It rejects conflicts and meter/GX time differences over one second. Gaps, trial windows and invalid samples break continuity. `episodes` counts contiguous export runs and `above_episodes` counts runs where export exceeds measured Huawei power. A negative grid reading denotes export. Negative battery power denotes discharge. A negative sum of Quattro inputs denotes reverse flow at that boundary.
+
+Signals can overlap. `load-drop` requires a fall of at least 200 W between adjacent observations. `delayed-response` also requires discharge and a recovery of at least 200 W in both grid and battery power at the next observation. These are diagnostic thresholds only. The signed residual is meter power minus summed Quattro inputs, plus Huawei generation for AC-In 2. Other loads, meter accuracy and asynchronous sampling all affect it. Concurrent battery discharge and MPPT generation alone cannot establish which source supplied an export.
+
+#### Check replay coverage and dynamics
+
 Replay reads plain JSONL and multi-member gzip files such as the GX recorder's `samples.jsonl.gz`. Use a completed local copy. A corrupt or truncated gzip member fails the run. An intact prefix can still be incomplete, so check the sample count and duration against the recording window.
 
 ```bash
@@ -1316,6 +1334,17 @@ These independent options apply to the in-memory model. Replace `--synthetic` wi
 
 On the synthetic example at 0.5%/s, 2 s delay, MPPT first and an 80% floor, Total peak export fell from 3,996 to 2,700 W and export from 17.57 to 7.73 Wh. Huawei yield fell by 130 Wh, MPPT supplied 96 Wh more and matched cost rose from 140.98 to 141.10 UAH. Per Phase had no material net export in either run. Final SOC was 83.67% against an 80% target. The example uses synthetic grid-connected inputs during the drop.
 
+#### Compare PV placement over the same captured intervals
+
+```bash
+python3 -IS tools/house_comparison.py day.jsonl.gz --trial-dir ./saved-trial \
+  --soc-floor 80 --dess tools/house_schedule.json > placements.json
+```
+
+[house_comparison.py](tools/house_comparison.py) runs 16 grid-only cases, combining AC-Out (1) and AC-In 2 (2), Total (1) and Per Phase (2), 0.5 and 5%/s, and recorded or zero MPPT. `--dess` adds 16 cases with a supplied UTC SOC schedule. The example is hypothetical. Recording the Dynamic ESS active flag does not capture its plan. Each segment starts with recorded SOC, fresh command state and a fresh setpoint. Inspect `input.compared_s`, `segments`, excluded time, and `observed_wh` before comparing simulated energy. Do not scale these fragments to a full day.
+
+The quick model uses synthetic five-second proposals, an assumed 90 s timer, a two-second inverter delay and a one-second AC setpoint delay after initialization. In grid-target cases it adds a 625 W import margin. AC-In 2 compensation uses the preceding PV observation. BMS bounds apply immediately. The MPPT comparison holds the battery charge ceiling fixed. Signed upstream residuals enter site accounting only. Compare `export_wh` with `export_without_residual_wh`. `phase_export_wh` sums outward flow on individual phases before netting. `curtailed_wh` includes ramp shortfalls relative to the captured PV trace. These simulations cannot establish the physical timer response or safe island operation.
+
 #### Replay a house window with stock hub4control
 
 Use the verified beta22 runtime and offline container options from the controller check above. Mount only the saved input file and, if needed, a saved trial directory read-only. The example expects the verified runtime in `$lab/root` and a saved capture in `$PWD/day.jsonl.gz`.
@@ -1331,6 +1360,8 @@ docker run --rm --pull=never --platform linux/amd64 --network none \
 ```
 
 Use mode 2 for Per Phase. For a synthetic 9 kW load drop, omit the capture mount and replace the arguments after the script name with `--mode 1 --synthetic --offset 45270 --seconds 65 --full`. The synthetic window starts at 87% SOC unless `--full` selects 100%. Both start with a fresh controller. Captures use measured initial SOC. The real-time fixture supports initial SOC and a modeled floor of 20–100%.
+
+For paired grid-only runs, replace `--policy responsive` with `--policy placement --position 1 --gradient 0.5`. Repeat on the same segment and offset with position 2, both modes and both gradients. This fixture verifies the advertised D-Bus position and controller ownership. It uses the same placement planner for both positions, without the separate AC-Out source-transfer policy or its recovery guards. It accepts continuous grid windows only. `source_position` describes the recording and `modeled_position` identifies the tested wiring. Inspect both the controller's requests and `accepted_loopback`. A request at rated power may require no simulated write.
 
 The lab validates the file through EOF and selects one continuous grid segment (one-based), with a zero-based offset and at least 20 seconds. It rejects gaps, changed targets, disconnected inputs and short windows. Supply `--trial-dir` to exclude logged takeover intervals. The controller runs at wall-clock speed, so use the faster in-memory model for day sweeps. Only the selected window runs through stock ESS, private D-Bus, simulated Quattros and loopback FC16/FC03. The lab checks caller PIDs, feedback, command accounting and AC/DC balance. Recorded PV is rounded down to whole watts for the emulator. As in the day model, upstream residuals affect reported site exchange only. The BMS, MPPT and phase services are simulated.
 

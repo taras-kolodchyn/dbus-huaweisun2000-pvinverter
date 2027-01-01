@@ -27,6 +27,8 @@ OUTPUTS = (
     "Reduction",
     "LimiterReason",
     "LastUpdateTimestamp",
+    "GxTimestamp",
+    "PairTimestamp",
 )
 
 
@@ -145,8 +147,14 @@ class VictronShadow:
         row["Position"] = position
         row["Watchdog"] = "healthy"
         row["MeterState"] = self._pair["State"]
-        if row["MeterState"] == "active" and not 0 <= now - self._pair_time <= MAX_AGE:
-            row["MeterState"] = "meter-timeout"
+        row["PairTimestamp"] = self._pair.get("MeterTimestamp")
+        meter_time = self._pair_time
+        if row["MeterState"] == "active":
+            # Transfer only the wall-clock difference to the monotonic clock.
+            if row["PairTimestamp"] is not None:
+                meter_time += row["PairTimestamp"] - self._pair["PvStartTimestamp"]
+            if not all(0 <= now - t <= MAX_AGE for t in (meter_time, self._pair_time)):
+                row["MeterState"] = "meter-timeout"
         previous = self._last_seen
         self._last_seen = self._pv_time
 
@@ -255,18 +263,20 @@ class VictronShadow:
             )
             return row
         target = int(max(0, min(self._maximum, target)))
+        times = (stamp, gx_time, meter_time) if mode == "grid" else (stamp, gx_time)
+        skew = max(times) - min(times)
         if self._matched is not None and self._matched[0] == stamp:
             # New GX data can tighten a synchronized estimate. Never start or
             # advance a rise hold from repeated use of the same Huawei data.
             if self._decision is not None and target >= self._decision["Target"]:
                 row.update(self._decision)
                 return row
-            if self._limiter is not None and abs(stamp - gx_time) > MAX_SKEW:
+            if self._limiter is not None and skew > MAX_SKEW:
                 self._decision = None
                 row.update(State="waiting", Reason="waiting-for-pv")
                 return row
         else:
-            if abs(stamp - gx_time) > MAX_SKEW:
+            if skew > MAX_SKEW:
                 if gx_time > stamp:
                     return stop("waiting", "unsynchronized")
                 row.update(State="waiting", Reason="waiting-for-gx")

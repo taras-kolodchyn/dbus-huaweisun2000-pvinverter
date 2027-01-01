@@ -10,6 +10,17 @@ from shadow_dynamics import GridRun
 from shadow_quality import number
 
 
+def overlaps_trial(windows, now, sample, previous=None):
+    """Exclude any session touching the interval or any contributing read."""
+    earliest = now if previous is None else previous
+    if sample is not None:
+        pv_time, _, pair, gx_time, _, _ = sample
+        earliest = min(
+            earliest, pv_time, pair.get("MeterTimestamp") or pv_time, gx_time
+        )
+    return any(now >= lo and (hi is None or earliest <= hi) for lo, hi in windows)
+
+
 def trial_windows(directory):
     """Exclude actual takeovers, not the entire window spent waiting for sun."""
     if directory is None:
@@ -198,12 +209,7 @@ class DayReport:
     def excluded(self, now, last, sample):
         # Neither a poll straddling the session nor a pre-recovery cached
         # meter/GX pair should seed the next replay segment.
-        earliest = last if last is not None else now
-        if sample is not None:
-            earliest = min(earliest, sample[0], sample[3])
-        return any(
-            now >= lo and (hi is None or earliest <= hi) for lo, hi in self.windows
-        )
+        return overlaps_trial(self.windows, now, sample, last)
 
     def add(self, data, sample, output, trial, gap):
         now = data["timestamp"]
