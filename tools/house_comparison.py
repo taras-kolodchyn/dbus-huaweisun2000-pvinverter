@@ -65,7 +65,7 @@ class GridCase:
             rise_hold="placement",
         )
 
-    def observe(self, x, t, pv, available):
+    def observe(self, x, t, pv, available, *, previous_input=None):
         bank = self.bank
         charge = min(CHARGE_W, x.charge, max(0, CAPACITY_WS - bank.energy_ws))
         discharge = min(
@@ -81,7 +81,17 @@ class GridCase:
         # Initialize each window in equilibrium. The unfitted model holds
         # targets for one tick. BMS limits always apply immediately.
         demand = input_targets(targets, pv, self.position)
-        if self.history is not None:
+        if previous_input is not None:
+            # Replay the previous VE.Bus input as a held setpoint. It is
+            # already on the sensor side of any upstream PV. The bank still
+            # sees current loads, MPPT and instantaneous BMS bounds.
+            if self.schedule:
+                raise ValueError("Cannot combine a previous input with a schedule")
+            targets = previous_input
+            self.pending = None
+            if self.history is not None:
+                self.history.clear()
+        elif self.history is not None:
             # Delay converter demand only. Actual loads and BMS constraints
             # still reach the plant at the current tick, including at SOC limits.
             output = tuple(w - (pv / 3 if self.position == 1 else 0) for w in x.loads)
@@ -200,7 +210,148 @@ class GridCase:
         )
 
 
-def compare(points, floor, schedule):
+def energy(grid, battery):
+    return dict(
+        grid_import=max(0, grid),
+        export=max(0, -grid),
+        charge=max(0, battery),
+        discharge=max(0, -battery),
+    )
+
+
+def wh(totals):
+    return {k: round(w / 3600, 5) for k, w in totals.items()}
+
+
+class ExportErrors:
+    """Compare outward power at each tick, including errors that cancel in Wh."""
+
+    def __init__(self):
+        self.missed_s = self.false_s = 0
+        self.false_pairs = set()
+        self.missed_pairs = set()
+        self.missed = self.false = self.matched = self.difference = 0
+
+    def add(self, observed, modeled, stamp):
+        actual = max(0, -observed)
+        predicted = max(0, -modeled)
+        if actual and not predicted:
+            self.missed_s += 1
+            self.missed_pairs.add(stamp)
+            self.missed += actual
+        if predicted and not actual:
+            self.false_s += 1
+            self.false_pairs.add(stamp)
+            self.false += predicted
+        self.matched += min(actual, predicted)
+        self.difference += abs(actual - predicted)
+
+    def report(self):
+        return dict(
+            missed_export_pairs=len(self.missed_pairs),
+            false_export_pairs=len(self.false_pairs),
+            missed_export_s=self.missed_s,
+            missed_export_wh=round(self.missed / 3600, 5),
+            false_export_s=self.false_s,
+            false_export_wh=round(self.false / 3600, 5),
+            matched_export_wh=round(self.matched / 3600, 5),
+            absolute_export_error_wh=round(self.difference / 3600, 5),
+        )
+
+
+class GridReplay:
+    """Score the recorded placement only, independently of synthetic PV requests."""
+
+    def __init__(self, floor, profile=None, *, guard=False, rolling=False):
+        self.floor = floor
+        self.profile = profile
+        self.guard = guard
+        self.rolling = rolling
+        self.case = self.context = None
+        self.seconds = self.reference_s = 0
+        self.referenced = set()
+        self.totals = Counter()
+        self.errors = Counter()
+        self.maximum = 0
+        self.export = ExportErrors()
+        self.persistence = ExportErrors()
+
+    def step(self, x, *, restart=False):
+        # Suppress current answers before creating or stepping the plant.
+        site = replace(
+            x,
+            measured_grid=None,
+            measured_battery=None,
+            ac_flow=None,
+            outside=(0, 0, 0),
+            reference=None,
+        )
+        context = x.position, x.hub_mode, x.dess_active, x.target
+        selected = self.profile
+        if self.guard and selected:
+            lo, hi = selected["soc_range"]
+            if not lo <= x.soc <= hi:
+                selected = None
+        if restart or x.start or self.context != context:
+            self.context = context
+            self.case = GridCase(
+                x.position, x.hub_mode, 0.5, self.floor, None, True, profile=selected
+            )
+            self.case.start(site)
+        elif self.case.profile is not selected:
+            self.case.set_response(selected)
+        prior = x.reference if self.rolling else None
+        # Observed PV is already realized. Apply no second, hypothetical cap.
+        self.case.observe(
+            site,
+            self.seconds,
+            x.pv,
+            x.pv,
+            previous_input=prior.active_in if prior else None,
+        )
+        flow = self.case.flow
+        upstream = sum(selected["upstream_w"]) if selected else 0
+        if prior is not None:
+            upstream = prior.upstream_w
+            self.reference_s += 1
+            self.referenced.add(x.pair_time)
+        grid = sum(flow.grid) + upstream
+        if abs(grid) < 1e-6:
+            grid = 0
+        self.seconds += 1
+        self.totals.update(energy(grid, flow.battery))
+        self.export.add(x.measured_grid, grid, x.pair_time)
+        if self.rolling:
+            # The comparison holds the prior meter value, with the same fallback.
+            self.persistence.add(
+                x.measured_grid, prior.grid_w if prior else grid, x.pair_time
+            )
+        self.errors["grid"] += abs(grid - x.measured_grid)
+        self.errors["battery"] += abs(flow.battery - x.measured_battery)
+        self.maximum = max(self.maximum, abs(flow.error))
+        return grid
+
+    def report(self):
+        if not self.seconds:
+            return None
+        result = dict(
+            energy_wh=wh(self.totals),
+            **self.export.report(),
+            max_balance_error_w=self.maximum,
+            grid_mae_w=round(self.errors["grid"] / self.seconds, 3),
+            battery_mae_w=round(self.errors["battery"] / self.seconds, 3),
+        )
+        if self.rolling:
+            result.update(
+                reference_s=self.reference_s,
+                reference_pairs=len(self.referenced),
+                fallback_s=self.seconds - self.reference_s,
+                persistence=self.persistence.report(),
+            )
+        return result
+
+
+def compare(points, floor, schedule, *, recorded=None):
     if not 20 <= floor <= 100:
         raise ValueError("Invalid SOC floor")
     runs = [
@@ -224,6 +375,8 @@ def compare(points, floor, schedule):
             )
         ):
             raise ValueError("Missing grid segment boundary")
+        if recorded is not None:
+            recorded.step(x)
         for run in runs:
             run.step(x)
         prev = x
@@ -244,7 +397,8 @@ def main():
         opener = gzip.open if args.capture.suffix == ".gz" else open
         with opener(args.capture, "rt", encoding="utf-8") as file:
             profile = Capture(file, trial_windows(args.trial_dir))
-            cases = compare(profile, args.soc_floor, plan)
+            recorded = GridReplay(args.soc_floor, rolling=True)
+            cases = compare(profile, args.soc_floor, plan, recorded=recorded)
         print(
             json.dumps(
                 dict(
@@ -259,6 +413,7 @@ def main():
                     initial_state="reset to recorded SOC per segment",
                     policy="grid-only placement, synthetic proposals",
                     schedule_utc=[vars(slot) for slot in plan.slots] if plan else None,
+                    rolling=recorded.report(),
                     cases=cases,
                 ),
                 indent=2,

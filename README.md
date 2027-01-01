@@ -1349,6 +1349,8 @@ python3 -IS tools/house_comparison.py day.jsonl.gz --trial-dir ./saved-trial \
 
 [house_comparison.py](tools/house_comparison.py) runs 16 grid-only cases, combining AC-Out (1) and AC-In 2 (2), Total (1) and Per Phase (2), 0.5 and 5%/s, and recorded or zero MPPT. `--dess` adds 16 cases with a supplied UTC SOC schedule. The example is hypothetical. Recording the Dynamic ESS active flag does not capture its plan. Each segment starts with recorded SOC, fresh command state and a fresh setpoint. Inspect `input.compared_s`, `segments`, excluded time, and `observed_wh` before comparing simulated energy. Do not scale these fragments to a full day.
 
+The separate [rolling replay](docs/offline-checks.md#check-missed-exports-with-the-previous-meter-poll) in `rolling` uses the last distinct paired observation, current PV and the recorded placement. Compare it with `input.observed_wh` for the same intervals. It does not feed historical meter observations into the alternative dispatch policies.
+
 The quick model uses synthetic five-second proposals, an assumed 90 s timer, a two-second inverter delay and a one-second AC setpoint delay after initialization. In grid-target cases it adds a 625 W import margin. AC-In 2 compensation uses the preceding PV observation. BMS bounds apply immediately. The MPPT comparison holds the battery charge ceiling fixed. Signed upstream residuals enter site accounting only. Compare `export_wh` with `export_without_residual_wh`. `phase_export_wh` sums outward flow on individual phases before netting. `curtailed_wh` includes ramp shortfalls relative to the captured PV trace. These simulations cannot establish the physical timer response or safe island operation.
 
 #### Replay a house window with stock hub4control

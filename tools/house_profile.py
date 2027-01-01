@@ -8,10 +8,24 @@ import json
 from replay_victron_shadow import Strategy, inputs, number
 from shadow_daily import overlaps_trial
 from simulate_home_day import Config, DAY, PV_RATING_W, profile
+from dbus_huaweisun2000_pvinverter.power_shadow import MAX_AGE, MAX_SKEW
 
 CHARGE_W = 14000
 DISCHARGE_W = 16000
 PEAK_W = 14000
+
+
+@dataclass(frozen=True)
+class GridReference:
+    """One fully observed earlier meter poll and its aligned VE.Bus reading."""
+
+    meter_time: float
+    pv_start: float
+    gx_time: float
+    seen: float
+    active_in: tuple
+    upstream_w: float
+    grid_w: float
 
 
 @dataclass(frozen=True)
@@ -35,6 +49,8 @@ class Point:
     ac_flow: tuple | None = None
     dess_active: int | None = None
     hub_mode: int | None = None
+    battery_life: int | None = None
+    reference: GridReference | None = None
 
 
 def synthetic(*, start_soc=87):
@@ -58,8 +74,8 @@ def synthetic(*, start_soc=87):
         )
 
 
-def reconstruct(now, sample, row):
-    """Keep signed upstream residuals outside the modeled converter outputs."""
+def _read_site(now, sample, row):
+    """Read both signed sides before deciding whether loads can be simulated."""
     pair_time, pv, pair, gx_time, gx, position = sample
     if (
         position not in (1, 2)
@@ -80,8 +96,7 @@ def reconstruct(now, sample, row):
     )
     solar = row["MpptPower"]
     if (
-        min(loads) < -1e-6
-        or sum(loads) > PV_RATING_W
+        sum(loads) > PV_RATING_W
         or not 0 <= solar <= PV_RATING_W
         or max(map(abs, outside)) > PV_RATING_W
         or not 0 <= gx["GridSetpoint"] <= PV_RATING_W
@@ -95,7 +110,7 @@ def reconstruct(now, sample, row):
         charge = 0
     return Point(
         now,
-        tuple(max(0, w) for w in loads),
+        loads,
         generation,
         solar,
         gx["Soc"],
@@ -110,8 +125,86 @@ def reconstruct(now, sample, row):
         ac_flow=tuple(a - b for a, b in zip(outgoing, incoming)),
         dess_active=gx.get("DynamicEssActive"),
         hub_mode=gx.get("Hub4Mode"),
+        battery_life=gx.get("BatteryLifeState"),
         bms_charge_w=gx["Voltage"] * gx["ChargeCurrentLimit"],
     )
+
+
+class GridHistory:
+    """Keep the best aligned observation from the preceding distinct poll."""
+
+    def __init__(self):
+        self.reset()
+
+    def reset(self):
+        self.context = self.epoch = self.candidate = self.reference = None
+
+    def observe(self, point, sample):
+        start, _, pair, gx_time, gx, position = sample
+        meter = pair["LastUpdateTimestamp"]
+        context = (
+            position,
+            point.hub_mode,
+            point.dess_active,
+            point.battery_life,
+            gx["GridSetpoint"],
+            gx["Mppt1/Instance"],
+            gx["Mppt2/Instance"],
+        )
+        epoch = start, meter
+        if context != self.context:
+            self.context = context
+            self.epoch = self.candidate = self.reference = None
+        if epoch != self.epoch:
+            # Freeze on first sight of this poll. A later GX refresh cannot
+            # turn a previously rejected reference into an eligible one.
+            prev = self.candidate
+            self.reference = None
+            if (
+                prev is not None
+                and prev.seen < min(start, meter)
+                and prev.gx_time < gx_time
+                and 0 < start - prev.pv_start <= MAX_AGE
+                and 0 < meter - prev.meter_time <= MAX_AGE
+            ):
+                self.reference = prev
+            self.candidate = None
+            self.epoch = epoch
+        if max(start, meter, gx_time) - min(start, meter, gx_time) <= MAX_SKEW and (
+            self.candidate is None
+            or abs(gx_time - meter) < abs(self.candidate.gx_time - meter)
+        ):
+            incoming = tuple(gx[f"L{i}/InputPower"] for i in (1, 2, 3))
+            # Use the signed total. The three phase readings can differ
+            # slightly from the meter total due to independent rounding.
+            upstream = (
+                point.measured_grid - sum(incoming) + (point.pv if position == 2 else 0)
+            )
+            self.candidate = GridReference(
+                meter,
+                start,
+                gx_time,
+                point.time,
+                incoming,
+                upstream,
+                point.measured_grid,
+            )
+        return self.reference
+
+
+def reconstruct(now, sample, row, *, history=None):
+    """Record upstream observations separately from accepted load intervals."""
+    p = _read_site(now, sample, row)
+    if p is None:
+        if history is not None:
+            history.reset()
+        return None
+    reference = history.observe(p, sample) if history is not None else None
+    # A signed phase output is valid telemetry for the upstream meter,
+    # but the plant only accepts non-negative downstream loads.
+    if min(p.loads) < -1e-6:
+        return None
+    return replace(p, loads=tuple(max(0, w) for w in p.loads), reference=reference)
 
 
 class Capture:
@@ -128,6 +221,7 @@ class Capture:
         self.observed = Counter()
         self.native = Strategy(None, 90)
         self.pair = None
+        self.history = GridHistory()
 
     def decode(self, r):
         now = r["timestamp"]
@@ -146,6 +240,7 @@ class Capture:
             return None, "bus-unavailable"
         state = r["shadow"]["Victron/State"]
         if state != "grid":
+            self.history.reset()
             return None, state if isinstance(state, str) and state else "unavailable"
         if sample is None:
             return None, "unavailable"
@@ -156,9 +251,17 @@ class Capture:
             return None, "pair-conflict"
         self.pair = pair
         row = self.native.step(now, sample, 0)
-        if row["State"] != "grid":
+        # A valid aligned warm-up poll can inform the next observation.
+        # It never contributes an additional scored second.
+        warming = (
+            row["State"] == "recovering" and row.get("Reason") == "need-two-samples"
+        )
+        if row["State"] != "grid" and not warming:
+            self.history.reset()
             return None, row["State"]
-        p = reconstruct(now, sample, row)
+        p = reconstruct(now, sample, row, history=self.history)
+        if warming:
+            return None, "recovering"
         return (p, "grid") if p else (None, "invalid-site")
 
     def __iter__(self):
@@ -172,6 +275,13 @@ class Capture:
                 gap = self.last is not None and number(now) and now - self.last > 5
                 if gap:
                     self.native.reset()
+                trial_started = (
+                    self.last is not None
+                    and number(now)
+                    and any(self.last < lo <= now for lo, _ in self.windows)
+                )
+                if gap or trial_started:
+                    self.history.reset()
                 point, status = self.decode(data)
             except (
                 ValueError,
@@ -185,15 +295,14 @@ class Capture:
             self.states[status] += 1
             if point is None and status != "recovering":
                 self.native.reset()
+                self.history.reset()
             if self.first is None:
                 self.first = now
             else:
                 excluded = None
                 if gap:
                     excluded = "gap"
-                elif "trial" in (status, reason) or any(
-                    self.last < lo <= now for lo, _ in self.windows
-                ):
+                elif "trial" in (status, reason) or trial_started:
                     excluded = "trial"
                 elif previous is None or point is None:
                     excluded = reason if previous is None else status

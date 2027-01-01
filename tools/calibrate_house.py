@@ -2,7 +2,6 @@
 
 import argparse
 from collections import Counter, defaultdict
-from dataclasses import replace
 import gzip
 import json
 from pathlib import Path
@@ -11,7 +10,7 @@ import sys
 import zlib
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from house_comparison import GridCase  # noqa: E402
+from house_comparison import GridReplay, energy, wh  # noqa: E402
 from house_profile import Capture  # noqa: E402
 from shadow_daily import trial_windows  # noqa: E402
 
@@ -136,78 +135,34 @@ def fit(runs):
     )
 
 
-def energy(grid, battery):
-    return dict(
-        grid_import=max(0, grid),
-        export=max(0, -grid),
-        charge=max(0, battery),
-        discharge=max(0, -battery),
-    )
-
-
-def wh(totals):
-    return {k: round(w / 3600, 5) for k, w in totals.items()}
-
-
-def score(runs, floor, profile, *, guard=False):
-    """Both models see the same recorded PV and no actual meter residual."""
-    totals = Counter()
-    errors = Counter()
-    maximum = 0
+def score(runs, floor, profile, *, guard=False, rolling=False):
+    replay = GridReplay(floor, profile, guard=guard, rolling=rolling)
     for run in runs:
-        first = run[0]
-        case = GridCase(
-            first.position, first.hub_mode, 0.5, floor, None, True, profile=profile
-        )
-        case.start(first)
-        for tick, x in enumerate(run):
-            selected = profile
-            if guard:
-                lo, hi = profile["soc_range"]
-                if not lo <= x.soc <= hi:
-                    selected = None
-            if case.profile is not selected:
-                case.set_response(selected)
-            # Do not simulate a second, hypothetical curtailment of observed PV.
-            site = replace(
-                x,
-                measured_grid=None,
-                measured_battery=None,
-                ac_flow=None,
-                outside=(0, 0, 0),
-            )
-            case.observe(site, tick, x.pv, x.pv)
-            flow = case.flow
-            grid = sum(flow.grid) + (sum(selected["upstream_w"]) if selected else 0)
-            totals.update(energy(grid, flow.battery))
-            if x.measured_grid < 0 <= grid:
-                errors["missed_seconds"] += 1
-                errors["missed_ws"] -= x.measured_grid
-            errors["grid"] += abs(grid - x.measured_grid)
-            errors["battery"] += abs(flow.battery - x.measured_battery)
-            maximum = max(maximum, abs(flow.error))
-    seconds = sum(map(len, runs))
-    return dict(
-        energy_wh=wh(totals),
-        missed_export_wh=round(errors["missed_ws"] / 3600, 5),
-        missed_export_s=errors["missed_seconds"],
-        max_balance_error_w=maximum,
-        grid_mae_w=round(errors["grid"] / seconds, 3),
-        battery_mae_w=round(errors["battery"] / seconds, 3),
-    )
+        for index, x in enumerate(run):
+            replay.step(x, restart=index == 0)
+    return replay.report()
 
 
 def validate(runs, floor, profile):
     observed = Counter()
+    export_by_state = Counter()
+    export_pairs = set()
+    export_seconds = 0
     outside = 0
     lo, hi = profile["soc_range"]
     for run in runs:
         for x in run:
             observed.update(energy(x.measured_grid, x.measured_battery))
+            if x.measured_grid < 0:
+                export_seconds += 1
+                export_pairs.add(x.pair_time)
+                key = str(x.battery_life) if x.battery_life is not None else "unknown"
+                export_by_state[key] -= x.measured_grid
             outside += not lo <= x.soc <= hi
     baseline = score(runs, floor, None)
     calibrated = score(runs, floor, profile)
     guarded = score(runs, floor, profile, guard=True) if outside else calibrated
+    rolling = score(runs, floor, profile, guard=True, rolling=True)
 
     def better(result):
         return all(result[k] < baseline[k] for k in ("grid_mae_w", "battery_mae_w"))
@@ -226,12 +181,16 @@ def validate(runs, floor, profile):
     return dict(
         warnings=warnings,
         observed_wh=actual,
+        export_pairs=len(export_pairs),
+        export_s=export_seconds,
+        export_by_battery_life=wh(export_by_state),
         baseline=baseline,
         calibrated=calibrated,
         outside_training_soc_s=outside,
         improved=better(calibrated),
         guarded=guarded,
         guarded_improved=better(guarded),
+        rolling=rolling,
     )
 
 

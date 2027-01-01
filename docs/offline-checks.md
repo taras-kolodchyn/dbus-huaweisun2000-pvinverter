@@ -16,8 +16,27 @@ Start with `training_s`, `validated_s` and `unmatched_s`. Each group has one PV 
 
 - The fit requires ten distinct GX and ten distinct paired meter observations. The phase medians in `upstream_w` are signed meter residuals after accounting for AC-In PV. Their positive parts are candidate loads. Sampling skew and meter errors also appear here. The margin is the median difference between estimated site exchange at the Quattros and the grid target, excluding the upstream residual.
 - `delay_s` compares 0–6 s lags between net demand steps of at least 200 W and observed converter response. It needs at least five steps, a median relative error below 50% and a lead above ten percentage points over the next candidate. `eta` fits a common AC/DC efficiency on a 0.005 grid from 0.80 to 1.00, using at least ten GX samples with at least 300 W of net converter flow. Boundary optima are unresolved. Both are apparent parameters affected by telemetry cadence and unmeasured DC loads. A null fit retains the original one-tick setpoint rule or 95% efficiency respectively.
-- Each replay starts with recorded SOC per segment and uses recorded load, PV, MPPT and charge constraints. The lag applies to requested converter power only. The baseline uses a 625 W margin and zero upstream residual. The fitted case uses training estimates. The guarded case reverts to baseline outside the training SOC range, clearing delayed requests while preserving battery energy. Neither model receives measured validation grid or battery power as a prediction input.
+- Each replay starts with recorded SOC per segment and uses recorded load, PV, MPPT and charge constraints. The lag applies to requested converter power only. The baseline uses a 625 W margin and zero upstream residual. The fitted case uses training estimates. The guarded case reverts to baseline outside the training SOC range, clearing delayed requests while preserving battery energy. These independent cases never receive measured validation grid or battery power as prediction inputs.
 - Compare grid and battery mean absolute error in watts **and** the four energy totals in Wh. `guarded_improved` covers only the two mean errors. Read `warnings` for worse energy estimates and missed export. `missed_export_wh` counts measured export during seconds modeled as import or zero. Figures describe only the retained intervals. No fitted settings are applied to the driver.
+
+### Check missed exports with the previous meter poll
+
+Compare `validation.guarded` with `validation.rolling` over the same eligible seconds. The former models a policy targeting site import. On AC-In 2 it adds the preceding Huawei output to the VE.Bus input target. With stable PV this largely cancels PV at the modeled grid meter. A fixed positive margin can mask real export when the Quattros draw very little at their own input and upstream loads change.
+
+The rolling calculation replays the **recorded placement** one meter poll at a time. It uses the preceding aligned VE.Bus inputs as held targets and estimates the signed upstream residual from the same prior poll. For AC-In 2 the accounting is
+
+~~~
+prior residual = prior meter − prior VE.Bus input + prior Huawei PV
+modeled meter = modeled VE.Bus input − current Huawei PV + prior residual
+~~~
+
+On AC-Out the VE.Bus output already includes PV, so both explicit PV terms drop out. The three simulated Quattros still enforce current load, MPPT, phase, battery and SOC constraints. If no constraint binds on AC-In 2, the formula simplifies to the previous grid reading adjusted for the change in PV. A sudden unobserved change in upstream load can still be missed. The calculation uses current PV and prior meter history, so it cannot predict a whole day ahead or validate a different connection.
+
+The earlier observation must have been available before the current pair, with both source epochs advancing by at most 12 seconds and a newer GX observation. Only previous readings aligned within three seconds qualify. References stay fixed through repeated rows of the same poll. An aligned warm-up poll may seed the next estimate without adding any scored time. A negative downstream phase still excludes a load interval. A lost source, capture gap, trial, changed topology, ESS mode, BatteryLife state or target clears the reference.
+
+- Check `reference_s`, `reference_pairs` and `fallback_s`. With no reference the calibration report uses the guarded model and the placement report uses the baseline. `persistence` holds the previous meter reading without PV adjustment and shares the same fallback.
+- `export_pairs` counts distinct paired observations. `export_s` includes repeated seconds. `missed_export_s` counts export scored as zero or import. `false_export_s` counts the converse. The corresponding pair counts include any affected tick.
+- `matched_export_wh` integrates the smaller outward power at each tick. `absolute_export_error_wh` integrates absolute differences in outward power before overestimates and underestimates can cancel. The top-level validation warnings still refer to the independent guarded case.
 
 ## Check the 90-second trial
 
