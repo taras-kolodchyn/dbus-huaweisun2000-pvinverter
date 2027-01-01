@@ -356,6 +356,7 @@ def check_meter_language(address):
     )
     from dbus_huaweisun2000_pvinverter.settings import HuaweiSUN2000Settings
     from dbus_huaweisun2000_pvinverter.smart_meter import empty_snapshot
+    from venus_backup import indicators as inspect_panel
 
     gx, panel, client = (dbus.bus.BusConnection(address) for _ in range(3))
     path = "/Settings/Gui/Language"
@@ -383,6 +384,15 @@ def check_meter_language(address):
         indicators = MeterIndicators(display, 101, language=language)
         sample = empty_snapshot("online")
         sample.update(Power=250, Frequency=50, LastUpdateTimestamp=time.time())
+        sample.update(
+            {
+                "L1/Power": 300,
+                "L2/Power": -20,
+                "L3/Power": -30,
+                "Energy/Import": 100.0,
+                "Energy/Export": 70.0,
+            }
+        )
         indicators.publish(sample)
         paths = item("/").GetItems()
         assert not any(key.startswith("/SwitchableOutput") for key in paths)
@@ -400,6 +410,13 @@ def check_meter_language(address):
         assert changed.wait(2) and today.GetValue() == "Сьогодні"
         assert remote.GetValue() == "✳️ Експорт"
         assert item("/GenericInput/1/Value").GetValue() == -250
+        report = inspect_panel(
+            {"Diagnostics/SmartMeter/" + k: v for k, v in sample.items()},
+            {str(k).lstrip("/"): v for k, v in item("/").GetValue().items()},
+        )
+        assert report == dict(
+            connected=1, instance=101, readonly=True, gx=True, vrm=True, matched=True
+        ), report
     finally:
         loop.quit()
         worker.join(timeout=2)

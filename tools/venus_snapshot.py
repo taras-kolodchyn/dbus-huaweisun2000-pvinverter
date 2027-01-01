@@ -5,10 +5,20 @@ import json
 from pathlib import Path
 import re
 import sys
+import time
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 from capture_shadow import SERVICE, extended_samples  # noqa: E402
+from venus_backup import (  # noqa: E402
+    PANEL,
+    SETTINGS,
+    indicators,
+    fingerprint,
+    save,
+    driver_digest,
+    numeric,
+)
 
 PREFIX = "com.victronenergy."
 
@@ -51,7 +61,7 @@ def inventory(raw, devices):
     )
 
 
-def collect(bus, root, *, read_error, system_root=Path("/")):
+def collect(bus, root, *, read_error, system_root=Path("/"), backup_dir=None):
 
     names = set(bus.list_names())
 
@@ -72,6 +82,7 @@ def collect(bus, root, *, read_error, system_root=Path("/")):
                     for k, v in value.items()
                     if str(k).lstrip("/")
                     in ("Ac/PowerLimit", "Diagnostics/PowerReadiness/ControlEnabled")
+                    or str(k).lstrip("/").startswith("SwitchableOutput/")
                     or isinstance(v, (str, float, int))
                 }
             if isinstance(value, (str, int, float)):
@@ -122,6 +133,39 @@ def collect(bus, root, *, read_error, system_root=Path("/")):
     result.update(inventory(raw, devices))
     if raw and "Diagnostics/Shadow/Victron/State" in raw:
         result["shadow"] = next(extended_samples(lambda: raw, 1))
+    if backup_dir is not None:
+        captured_at = time.time()
+        panel = indicators(raw, get(PANEL, "/"))
+        sys.path.insert(0, str(HERE.parent / "src"))
+        from dbus_huaweisun2000_pvinverter.victron_reader import _requests
+
+        requests = _requests(dict(Names=names, vebus=vebus, battery=bms))
+        direct = {}
+        for key, route in requests.items():
+            value = get(*route)
+            if numeric(value):
+                direct[key] = value
+        settings = {
+            key: get(PREFIX + "settings", path) for key, path in SETTINGS.items()
+        }
+        result.update(
+            captured_at=captured_at,
+            direct=direct,
+            device=fingerprint(system_root / "proc/device-tree/serial-number"),
+            boot_id=fingerprint(system_root / "proc/sys/kernel/random/boot_id"),
+            driver=driver_digest(root),
+            indicators=panel,
+            meter_state=(raw or {}).get("Diagnostics/SmartMeter/State"),
+            meter_type=(raw or {}).get("Diagnostics/SmartMeter/Type"),
+            meter_time=(raw or {}).get("Diagnostics/SmartMeter/LastUpdateTimestamp"),
+            pv_instance=(raw or {}).get("DeviceInstance"),
+        )
+        save(
+            backup_dir,
+            result,
+            settings,
+            system_root / "data/dbus-huaweisun2000-meter.json",
+        )
     return result
 
 
@@ -129,6 +173,9 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--local-gx", action="store_true", required=True)
     parser.add_argument("--driver-dir", type=Path, default=HERE.parent)
+    parser.add_argument(
+        "--backup-dir", type=Path, help="Create a new private settings bundle"
+    )
     args = parser.parse_args()
     import dbus
 
@@ -138,6 +185,7 @@ if __name__ == "__main__":
                 dbus.SystemBus(),
                 args.driver_dir.resolve(),
                 read_error=dbus.DBusException,
+                backup_dir=args.backup_dir,
             ),
             allow_nan=False,
         )
