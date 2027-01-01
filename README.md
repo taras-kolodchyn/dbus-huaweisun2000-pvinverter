@@ -1239,6 +1239,40 @@ The optional guard watches the unique owner of `com.victronenergy.hub4`. The pin
 
 An external limit could represent a local export controller, FusionSolar or another Modbus client. A register value cannot identify its author, detect all same-value interventions or prevent a race after the last read. The experiment gives no hardware guarantee. It adds no control path to the installed driver.
 
+#### Find and replay extreme Shadow events
+
+Use a **completed local copy** of extended Shadow JSONL or multi-member gzip. The [scanner](tools/shadow_events.py) needs only Python. The [automatic replay](tests/integration/replay_shadow_events.py) scans the same file, then starts a fresh pinned beta22 controller for each selected window and mode. The example assumes the verified `$lab/root` above and a separate saved trial directory. Keep captures and reports outside the checkout.
+
+```bash
+python3 -IS tools/shadow_events.py "$capture" --trial-dir "$trial" > selection.json
+docker run --rm --pull=never --platform linux/amd64 --network none \
+  --user 65534:65534 --cap-drop ALL --security-opt no-new-privileges --read-only \
+  --tmpfs /tmp --tmpfs /run -v "$PWD:/workspace:ro" -w /workspace \
+  -v "$lab/root:/venus:ro" -v "$capture:/day.jsonl.gz:ro" -v "$trial:/trial:ro" \
+  --entrypoint python3 \
+  victronenergy/venus-docker@sha256:41432b730af7e3cb1268713e1f17bf12561d1b662f1b82520b52a9daafdd2882 \
+  -B tests/integration/replay_shadow_events.py /day.jsonl.gz --trial-dir /trial \
+  --soc-floor 80 > events.json
+```
+
+Use absolute paths and a matching filename suffix inside Docker. Without a trial log omit the trial mount and both `--trial-dir` arguments. The scan then cannot identify takeover intervals. With the log, even an unfinished takeover excludes the affected time. Both commands read the capture through EOF before publishing results. Neither accesses a running recorder.
+
+| Event | Ranking on eligible one-second samples |
+| --- | --- |
+| `load_drop_w` | Largest fall in reconstructed total demand from the preceding tick |
+| `phase_spread_w` | Largest difference between the highest and lowest gross phase loads |
+| `pv_ramp_w_s` | Largest absolute Huawei change divided by elapsed time between distinct paired readings. The report includes signed change and elapsed seconds |
+| `combined_solar_w` | Highest sum of Huawei AC and MPPT DC power with both positive |
+| `extra_discharge_w` | Recorded discharge above a simplified AC-Out reference of `max(0, (load − Huawei) / 0.95 − MPPT)` |
+| `bms_derating_w` | Shortfall of battery voltage × BMS charge current limit below the modeled 14 kW ceiling. Effective VE.Bus headroom is reported separately |
+
+The discharge reference assumes zero grid exchange. It ignores upstream circuits, a planned discharge and phase transfers. A positive score alone cannot establish avoidable loss or identify a cause. BMS statistics count eligible seconds and uninterrupted periods including the longest one. Asynchronous PV and GX observations can distort short steps.
+
+- Default context is 60 seconds before and 40 seconds starting at the event. Set `--before` and `--after` independently from 10 to 300. Repeat `--event` to restrict categories. Check `input.compared_s`, exclusions and `seconds_per_mode` before starting a wall-clock replay.
+- `observed` is the largest magnitude on qualified grid ticks. `selected` needs full context and a supported starting SOC of 20–100%. Ties use the earliest qualifying tick. Missing peaks and incomplete context remain explicit. A `lower-replayable-peak` is a smaller event with sufficient coverage. Time is UTC. Windows never cross gaps, source transfers, segment boundaries, topology or grid target changes. Overlaps share a single run per mode. Do not sum overlapping event energies.
+- Replay defaults to both Total and Per Phase, `anticipate`, 0.5%/s and a 20% SOC floor. Set `--mode 1` or `--mode 2` for one mode, `--policy responsive` for the previous reserve, `--gradient 5` for a faster ramp or `--trace` for all rows. Ownership checks are always enabled. Each window uses synthetic AC-Out hardware, private D-Bus and loopback Modbus only.
+- Compare the same event's before/after metrics across modes. Check `request_before_event`, `pre_event_ownership`, `pre_event_over_limit_w` and rejected requests. A controller may have issued a request while simulated AC power is still approaching the limit. Increase the lead-in for such events. The recorded discharge is separate from modeled discharge. If no window qualifies, `replay` is empty and no controller starts.
+
 ### Venus OS upgrade inventory
 
 [venus_preflight.py](tools/venus_preflight.py) processes saved files only. Compare a before/after pair from the same site or run a partial check on an extended recording.

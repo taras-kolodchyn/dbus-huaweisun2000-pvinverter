@@ -28,6 +28,8 @@ class Point:
     target: int = 50
     measured_grid: float | None = None
     measured_battery: float | None = None
+    pair_time: float | None = None
+    bms_charge_w: float | None = None
 
 
 def synthetic(*, start_soc=87):
@@ -53,7 +55,7 @@ def synthetic(*, start_soc=87):
 
 def reconstruct(now, sample, row):
     """Keep signed upstream residuals outside the modeled converter outputs."""
-    _, pv, pair, _, gx, position = sample
+    pair_time, pv, pair, _, gx, position = sample
     if (
         position not in (1, 2)
         or gx["ActiveInput"] != 1
@@ -98,6 +100,8 @@ def reconstruct(now, sample, row):
         target=int(gx["GridSetpoint"]),
         measured_grid=pair["GridPower"],
         measured_battery=gx["BatteryPower"],
+        pair_time=pair_time,
+        bms_charge_w=gx["Voltage"] * gx["ChargeCurrentLimit"],
     )
 
 

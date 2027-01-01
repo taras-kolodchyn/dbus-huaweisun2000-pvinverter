@@ -1,0 +1,229 @@
+"""Rank observed Shadow events and retain only complete private lab windows."""
+
+import argparse
+from collections import deque
+from dataclasses import dataclass
+from datetime import datetime, timezone
+import gzip
+import json
+from pathlib import Path
+import sys
+import zlib
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from house_profile import Capture, CHARGE_W  # noqa: E402
+from quattro_balance import ETA  # noqa: E402
+from shadow_daily import trial_windows  # noqa: E402
+
+EVENTS = (
+    "load_drop_w",
+    "phase_spread_w",
+    "pv_ramp_w_s",
+    "combined_solar_w",
+    "extra_discharge_w",
+    "bms_derating_w",
+)
+
+
+def utc(time):
+    return datetime.fromtimestamp(time, timezone.utc).isoformat()
+
+
+def scores(p, previous):
+    """All scores are positive magnitudes. Never infer sun beyond measured PV."""
+    result = {"phase_spread_w": max(p.loads) - min(p.loads)}
+    if previous is not None:
+        result["load_drop_w"] = sum(previous.loads) - sum(p.loads)
+        if p.pair_time is not None and previous.pair_time is not None:
+            elapsed = p.pair_time - previous.pair_time
+            if elapsed > 0:
+                result["pv_ramp_w_s"] = abs(p.pv - previous.pv) / elapsed
+    if p.pv > 0 and p.mppt > 0:
+        result["combined_solar_w"] = p.pv + p.mppt
+    if p.measured_battery is not None:
+        # Counterfactual AC-Out with zero grid exchange and full recorded solar.
+        # Do not attribute scheduled dispatch or conversion losses to Huawei.
+        need = max(0, (sum(p.loads) - p.pv) / ETA - p.mppt)
+        result["extra_discharge_w"] = -p.measured_battery - need
+    if p.bms_charge_w is not None:
+        result["bms_derating_w"] = CHARGE_W - p.bms_charge_w
+    return {k: v for k, v in result.items() if v > 1e-6}
+
+
+@dataclass
+class Window:
+    segment: int
+    offset: int
+    points: list
+    ticks: dict
+
+    def report(self):
+        return dict(
+            segment=self.segment,
+            offset=self.offset,
+            seconds=len(self.points),
+            start_utc=utc(self.points[0].time),
+            start_soc=self.points[0].soc,
+            position=self.points[0].position,
+            event_ticks=self.ticks,
+        )
+
+
+def merge(winners):
+    """Overlaps share a controller run only within one continuous segment."""
+    windows = []
+    for w in sorted(winners, key=lambda w: (w.segment, w.offset)):
+        last = windows[-1] if windows else None
+        if (
+            last
+            and last.segment == w.segment
+            and w.offset < last.offset + len(last.points)
+        ):
+            shift = w.offset - last.offset
+            last.ticks.update({name: t + shift for name, t in w.ticks.items()})
+            last.points.extend(w.points[len(last.points) - shift :])
+        else:
+            windows.append(w)
+    return windows
+
+
+def observation(name, score, p, prev):
+    row = dict(
+        score=score,
+        time_utc=utc(p.time),
+        loads_w=p.loads,
+        pv_w=p.pv,
+        mppt_w=p.mppt,
+        battery_w=p.measured_battery,
+        bms_charge_w=p.bms_charge_w,
+        effective_charge_w=p.charge,
+    )
+    if name == "pv_ramp_w_s":
+        row.update(change_w=p.pv - prev.pv, elapsed_s=p.pair_time - prev.pair_time)
+    elif name == "load_drop_w":
+        row["previous_load_w"] = sum(prev.loads)
+    return row
+
+
+def select(points, before=60, after=40, events=EVENTS):
+    """Scan through EOF. Memory is bounded by the horizons, not the day length."""
+    if any(type(x) is not int or not 10 <= x <= 300 for x in (before, after)):
+        raise ValueError("Expected 10 to 300 seconds on each side")
+    if not events or set(events) - set(EVENTS):
+        raise ValueError("Unknown or empty event selection")
+    events = tuple(dict.fromkeys(events))
+    history = deque(maxlen=before + after)
+    observed, selected, winners = {}, {}, {}
+    previous = None
+    segment = offset = eligible = limited = 0
+    duration = periods = longest = 0
+    longest_start = None
+    for p in points:
+        if p.start or not segment:
+            segment += 1
+            offset = 0
+        if (
+            p.start
+            or previous is None
+            or not p.grid
+            or not previous.grid
+            or p.target != previous.target
+            or p.position != previous.position
+            or abs(p.time - previous.time - 1) > 1e-6
+        ):
+            duration = 0
+            history.clear()
+            previous = None
+        if p.grid:
+            values = scores(p, previous)
+            if "bms_derating_w" in values:
+                limited += 1
+                periods += int(duration == 0)
+                duration += 1
+                if duration > longest:
+                    longest = duration
+                    longest_start = p.time - duration + 1
+            else:
+                duration = 0
+            for name in events:
+                if values.get(name, 0) > observed.get(name, {}).get("score", 0):
+                    observed[name] = observation(name, values[name], p, previous)
+            history.append((p, values))
+            if len(history) == history.maxlen and 20 <= history[0][0].soc <= 100:
+                eligible += 1
+                event, ranks = history[before]
+                for name in events:
+                    if ranks.get(name, 0) > selected.get(name, {}).get("score", 0):
+                        selected[name] = observation(
+                            name, ranks[name], event, history[before - 1][0]
+                        )
+                        winners[name] = Window(
+                            segment,
+                            offset + 1 - len(history),
+                            [x for x, _ in history],
+                            {name: before},
+                        )
+        previous = p
+        offset += 1
+    windows = merge(winners.values())
+    categories = {}
+    for name in events:
+        entry = dict(observed=observed.get(name), selected=selected.get(name))
+        if name not in observed:
+            entry["status"] = "not-observed"
+        elif name not in selected:
+            entry["status"] = "insufficient-context"
+        elif observed[name]["score"] > selected[name]["score"]:
+            entry["status"] = "lower-replayable-peak"
+        else:
+            entry["status"] = "peak"
+        categories[name] = entry
+    return (
+        dict(
+            before_s=before,
+            after_s=after,
+            eligible_windows=eligible,
+            bms_limited_s=limited,
+            bms_periods=periods,
+            bms_longest_s=longest,
+            bms_longest_start_utc=(
+                utc(longest_start) if longest_start is not None else None
+            ),
+            events=categories,
+            windows=[w.report() for w in windows],
+            seconds_per_mode=sum(len(w.points) for w in windows),
+        ),
+        windows,
+    )
+
+
+def arguments(parser):
+    parser.add_argument("capture", type=Path)
+    parser.add_argument("--trial-dir", type=Path)
+    parser.add_argument("--before", type=int, default=60)
+    parser.add_argument("--after", type=int, default=40)
+    parser.add_argument("--event", action="append", choices=EVENTS)
+
+
+def scan(args):
+    opener = gzip.open if args.capture.suffix == ".gz" else open
+    with opener(args.capture, "rt", encoding="utf-8") as stream:
+        profile = Capture(stream, trial_windows(args.trial_dir))
+        report, windows = select(profile, args.before, args.after, args.event or EVENTS)
+        report["input"] = profile.report()
+        report["input"]["trial_log_supplied"] = bool(args.trial_dir)
+        return report, windows
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    arguments(parser)
+    try:
+        report, _ = scan(parser.parse_args())
+        print(json.dumps(report, allow_nan=False, indent=2))
+    except (ValueError, OSError, EOFError, zlib.error, ArithmeticError) as exc:
+        parser.error(str(exc))
+
+
+if __name__ == "__main__":
+    main()
