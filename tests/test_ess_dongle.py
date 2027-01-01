@@ -891,3 +891,33 @@ def test_block_audit_does_not_consume_queued_cut_after_drift(session):
     assert lab.request(0)
     lab.advance(11000)
     assert lab.state == "config-changed" and not lab.device.writes
+
+
+def test_budget_never_retries_lost_ack_or_spends_a_rise_after_recovery(session):
+    from write_budget import WriteBudget
+
+    lab = started(session, case="lost-ack", budget=WriteBudget(hourly=1))
+    measured_until(lab, 17000)
+    assert lab.recovery == "matched"
+    assert lab.summary()["budget"]["writes"] == 1
+    assert not lab.request(12000)
+    assert lab.request(0)
+    lab.advance(23000)
+    assert lab.device.writes == [9000, 0]
+    assert lab.summary()["budget"]["over_budget"] == 1
+
+
+def test_quota_refuses_rebound_without_delaying_a_zero_request(session):
+    from write_budget import WriteBudget
+
+    lab = started(session, budget=WriteBudget(hourly=1))
+    for stamp in range(7000, 43000, 5000):
+        lab.advance(stamp)
+        assert lab.request(12000)
+    lab.advance(45000)
+    assert lab.summary()["budget"]["deferred"] >= 1
+    assert lab.device.writes == [9000]
+    assert lab.request(0)
+    lab.advance(48000)
+    assert lab.device.writes == [9000, 0]
+    assert lab.summary()["confirmed"] == 2

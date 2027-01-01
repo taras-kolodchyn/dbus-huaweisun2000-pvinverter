@@ -22,6 +22,7 @@ from . import (
     meter_indicators,
     power_panel,
     power_readiness,
+    pv_diagnostics,
     power_shadow,
     victron_shadow,
 )
@@ -118,6 +119,7 @@ class DbusSun2000Service:
         service_factory: Callable[..., Any] = VeDbusService,
         timeout_add: Callable[[int, Callable[[], bool]], Any] = GLib.timeout_add,
         read_executor: ThreadPoolExecutor | None = None,
+        monitor: pv_diagnostics.Monitor | None = None,
     ) -> None:
         self._dbusservice = service_factory(servicename, register=False)
         self._settings = settings
@@ -138,14 +140,23 @@ class DbusSun2000Service:
         self._add_measurements(paths)
         meter_mode = settings.get("smart_meter")
         self._add_diagnostics(meter_mode)
+        self._monitor = monitor
         language = self._add_panel(meter_mode)
+        if monitor is not None:
+            monitor.language = language
+            data_connector.enable_diagnostics(alarms=monitor.alarms)
+            for key, initial in monitor.update(None, time.time()).items():
+                self._dbusservice.add_path(
+                    pv_diagnostics.ROOT + key, initial, writeable=False
+                )
         self._dbusservice.register()
         if meter_mode == config.SMART_METER_INDICATORS:
             self._start_indicators(service_factory, serialnumber, language)
 
         # Keep the panel and the independent freshness check alive during retries.
         responsive = any(
-            x is not None for x in (self._indicators, self._gx_reader, self._probe)
+            x is not None
+            for x in (self._indicators, self._gx_reader, self._probe, monitor)
         )
         self._read_executor = read_executor if responsive else None
         if self._gx_reader is not None:
@@ -266,7 +277,11 @@ class DbusSun2000Service:
         self._panel_inputs = None
         language = None
         preview = self._shadow is not None or self._probe is not None
-        if preview or meter_mode == config.SMART_METER_INDICATORS:
+        if (
+            self._monitor is not None
+            or preview
+            or meter_mode == config.SMART_METER_INDICATORS
+        ):
             watch = getattr(settings, "watch_gui_language", None)
             if watch is not None:
                 language = watch(self._on_gui_language)
@@ -321,6 +336,8 @@ class DbusSun2000Service:
             LOG.exception("Smart Meter indicators unavailable, keeping diagnostics")
 
     def _on_gui_language(self, language: str | None) -> None:
+        if self._monitor is not None:
+            self._monitor.language = language
         self._refresh_panel(language=language)
         if self._indicators is not None:
             self._indicators.set_language(language)
@@ -427,6 +444,8 @@ class DbusSun2000Service:
                 )
             LOG.debug("Updated %s in %.1fms", self._service_name, latency)
 
+        if self._monitor is not None:
+            self._publish_health(self._monitor, meter_data is not None)
         next_delay_ms = self._poll.delay_ms
         if self._poll.mode != previous.mode:
             LOG.info(
@@ -442,7 +461,9 @@ class DbusSun2000Service:
                 watts=meter_data.get("/Ac/MaxPower") if meter_data else None
             )
         due = None
-        if self._read_executor is None and self._probe is None:
+        if self._probe is None and (
+            self._read_executor is None or self._smart_meter is None
+        ):
             self._schedule_next_update(next_delay_ms)
         else:
             due = time.monotonic() + next_delay_ms / 1000
@@ -456,6 +477,18 @@ class DbusSun2000Service:
             )
         elif self._probe is not None and due is not None:
             self._poll_probe(self._probe, meter_data, due)
+
+    def _publish_health(self, monitor: pv_diagnostics.Monitor, online: bool) -> None:
+        try:
+            sample = self._data_connector.diagnostic_sample if online else None
+            row = monitor.update(sample, time.time())
+            with self._dbusservice as paths:
+                for key, value in row.items():
+                    path = pv_diagnostics.ROOT + key
+                    if paths[path] != value:
+                        paths[path] = value
+        except Exception:
+            LOG.exception("Could not refresh inverter health diagnostics")
 
     def _finish_meter(
         self,
@@ -767,6 +800,7 @@ def _serve(
         phase_type=staticdata.get("PhaseType", "Unknown"),
         data_connector=modbus,
         read_executor=reads,
+        monitor=pv_diagnostics.configured(settings, staticdata["SN"]),
     )
     logging.info(
         "Connected to dbus, and switching over to GLib.MainLoop() " "(= event based)"

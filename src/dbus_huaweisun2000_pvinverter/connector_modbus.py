@@ -4,11 +4,13 @@ from __future__ import annotations
 
 import logging
 import math
+import struct
 import time
 from collections.abc import Callable, Iterator, Mapping
 from typing import Any, NotRequired, TypedDict
 
 from . import config
+from .pv_diagnostics import Alerts, Sample
 from .metrics import DIRECT_REGISTER_METRICS
 from .pv_metrics import Measurement, ac_summary, energy_summary, pv_summary
 from .sun2000_modbus import datatypes, inverter, registers
@@ -87,6 +89,9 @@ _MAIN_DATA_RANGE: ReadGroup = {
     "registers": {
         **_LEGACY_MAIN_DATA_RANGE["registers"],
         "_device_status": _DEVICE_STATUS,
+        "_efficiency": Register.Efficiency,
+        "_temperature": Register.InternalTemperature,
+        "_resistance": Register.InsulationResistance,
     },
 }
 _PV_INPUT_DATA_RANGE: ReadGroup = {
@@ -302,6 +307,48 @@ class ModbusDataCollector2000Delux:
         self._auxiliary_group_cache: dict[tuple[int, int], Batch] = {}
         self._auxiliary_group_updated_at: dict[tuple[int, int], float] = {}
         self._time_fn = time_fn
+        self._diagnostics = self._alarms = False
+        self.diagnostic_sample: Sample | None = None
+        self._alerts: Alerts | None = None
+        self._alarm_due = 0.0
+        self._pv_refresh_failed = False
+
+    def enable_diagnostics(self, *, alarms: bool) -> None:
+        self._diagnostics = True
+        self._alarms = alarms
+
+    def _alarm_words(self, address: int, count: int) -> tuple[int, ...] | None:
+        if str(address) in self._disabled_optional_keys:
+            return None
+        try:
+            data = self.invSun2000.read_range(
+                address, quantity=count, retries=1, retry_delay=0
+            )
+            return struct.unpack(f">{count}H", data)
+        except inverter.InvalidResponseError:
+            raise
+        except inverter.UnsupportedRegisterError:
+            self._disabled_optional_keys.add(str(address))
+        except Exception as exc:
+            LOG.debug("Alarm read unavailable at %s: %s", address, exc)
+        return None
+
+    def _read_alerts(self) -> Alerts | None:
+        if not self._alarms:
+            return None
+        now = self._time_fn()
+        if now >= self._alarm_due:
+            self._alerts = None
+            started = time.time()
+            flags = self._alarm_words(32008, 3)
+            fault = self._alarm_words(32090, 1)
+            self._alerts = Alerts(
+                (flags[0], flags[1], flags[2]) if flags else None,
+                fault[0] if fault and fault[0] != 65535 else None,
+                started,
+            )
+            self._alarm_due = now + 60
+        return self._alerts
 
     def set_phase_type(self, phase_type: str | None) -> None:
         """Adjust per-phase calculations based on inverter topology."""
@@ -353,6 +400,8 @@ class ModbusDataCollector2000Delux:
                 err,
             )
             if cached_values is not None:
+                if group is _PV_INPUT_DATA_RANGE:
+                    self._pv_refresh_failed = True
                 LOG.debug(
                     "Using cached values for range %s-%s after read failure",
                     group["start"],
@@ -579,7 +628,7 @@ class ModbusDataCollector2000Delux:
             batch_values.update(self._read_range_group(group))
         return batch_values
 
-    def _add_summaries(self, data: Batch, batch: Batch) -> None:
+    def _add_summaries(self, data: Batch, batch: Batch) -> list[Measurement]:
         lifetime = self._read_register_value(
             "_energy_forward", Register.AccumulatedEnergyYield, batch
         )
@@ -603,12 +652,44 @@ class ModbusDataCollector2000Delux:
                 self.power_correction_factor,
             )
         )
-        data.update(
-            pv_summary(self._iter_pv_string_measurements(batch), data["/Dc/Power"])
+        strings = list(self._iter_pv_string_measurements(batch))
+        data.update(pv_summary(strings, data["/Dc/Power"]))
+        return strings
+
+    def _diagnostic_readings(
+        self,
+        batch: Batch,
+        status: int | None,
+        strings: list[Measurement],
+        compare_allowed: bool,
+    ) -> Sample:
+        # Reuse the exact block used for PV summaries. A cached block does
+        # not provide a second observation, even after a failed refresh.
+        key = self._group_cache_key(_PV_INPUT_DATA_RANGE)
+        now = self._time_fn()
+        stamp = self._auxiliary_group_updated_at.get(key, now)
+        if self._pv_refresh_failed or not 0 <= now - stamp <= 12:
+            strings = []
+
+        def bounded(key: str, low: float, high: float) -> float | None:
+            value = safe_float(batch.get(key), None)
+            return value if value is not None and low <= value < high else None
+
+        return Sample(
+            stamp if strings else None,
+            status,
+            strings,
+            bounded("_efficiency", 0, 100.01),
+            bounded("_temperature", -100, 200),
+            bounded("_resistance", 0, 65.535),
+            self._read_alerts(),
+            compare_allowed,
         )
 
     def getData(self) -> Batch | None:
         self.power_sample_valid = False
+        self.diagnostic_sample = None
+        self._pv_refresh_failed = False
         # The connect() method internally checks whether there's already a connection
         if not self.invSun2000.connect():
             LOG.error("Connection error Modbus TCP")
@@ -626,7 +707,7 @@ class ModbusDataCollector2000Delux:
                 measured_power = False
             data[path] = spec["initial"] if value is None else value
 
-        self._add_summaries(data, batch_values)
+        strings = self._add_summaries(data, batch_values)
         status = self._read_device_status(batch_values)
         data["/Diagnostics/DeviceStatus"] = status
         data["/StatusCode"] = _victron_status_code(status)
@@ -637,6 +718,13 @@ class ModbusDataCollector2000Delux:
                 status, f"Unknown status 0x{status:04X}"
             )
         )
+        if self._diagnostics:
+            self.diagnostic_sample = self._diagnostic_readings(
+                batch_values,
+                status,
+                strings,
+                measured_power and 0 < data["/Ac/Power"] < 0.98 * data["/Ac/MaxPower"],
+            )
         # No partial sample can arm the read-only probe or Shadow Mode.
         self.power_sample_valid = measured_power
         return data

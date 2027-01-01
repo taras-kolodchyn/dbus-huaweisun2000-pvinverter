@@ -1563,3 +1563,79 @@ def test_failed_victron_publication_invalidates_panel_limit_before_recovery():
     svc._dbusservice.broken = False
     svc._refresh_victron()
     assert svc._refresh_panel.call_args.kwargs["gx"]["Limit"] == 2500
+
+
+def test_health_paths_are_read_only_and_invalidated_when_modbus_disconnects(tmp_path):
+    from dbus_huaweisun2000_pvinverter.pv_diagnostics import Alerts, Monitor, Sample
+
+    timer = SpyTimeout()
+    c = FakeConnectorForService()
+    c.enable_diagnostics = Mock()
+    c.diagnostic_sample = Sample(
+        1, 512, [(500, 4)], 95, 45, 2, Alerts((0, 4, 0), 2062, 100)
+    )
+    monitor = Monitor({"alarms": True}, source="lab", path=tmp_path / "history.json")
+    settings = FakeSettingsForService()
+    settings.watch_gui_language = lambda callback: "uk"
+    svc = m.DbusSun2000Service(
+        "test.health",
+        settings,
+        m._build_dbus_paths(),
+        c,
+        service_factory=FakeService,
+        timeout_add=timer.add,
+        monitor=monitor,
+    )
+    assert timer.func() is False
+    p = svc._dbusservice.paths
+    assert p["/Diagnostics/Strings/1/Power"] == 2000
+    assert "ізоляц" in p["/Diagnostics/Health/Message"].lower()
+    assert not any(
+        svc._dbusservice.meta[k]["writeable"]
+        for k in p
+        if k.startswith(("/Diagnostics/Strings/", "/Diagnostics/Health/"))
+    )
+    assert "/Ac/PowerLimit" not in p
+    svc._on_gui_language("en")
+    svc._update()
+    assert "insulation" in p["/Diagnostics/Health/Message"].lower()
+    c.getData = lambda: None
+    svc._update()
+    assert p["/Diagnostics/Strings/1/Power"] is None
+    assert p["/Diagnostics/Health/Temperature"] is None
+    assert p["/Diagnostics/Health/ActiveCodes"] is None
+    assert p["/Diagnostics/Health/TemperatureMaxToday"] == 45
+    assert timer.called == 4
+
+
+def test_health_failure_keeps_the_pv_worker_running_without_meter_or_probe(monkeypatch):
+    from concurrent.futures import Future
+    from dbus_huaweisun2000_pvinverter.pv_diagnostics import Monitor
+
+    class Immediate:
+        def submit(self, fn):
+            result = Future()
+            result.set_result(fn())
+            return result
+
+    monkeypatch.setattr(m.GLib, "idle_add", lambda fn, *args: fn(*args), raising=False)
+    c = FakeConnectorForService()
+    c.enable_diagnostics = Mock()
+    c.diagnostic_sample = None
+    monitor = Monitor({}, source="test")
+    timer = SpyTimeout()
+    svc = m.DbusSun2000Service(
+        "test.health",
+        FakeSettingsForService(),
+        m._build_dbus_paths(),
+        c,
+        service_factory=FakeService,
+        timeout_add=timer.add,
+        monitor=monitor,
+        read_executor=Immediate(),
+    )
+    monitor.update = Mock(side_effect=ValueError("broken history"))
+    for i in range(1, 4):
+        timer.func()
+        assert svc._dbusservice.paths["/UpdateIndex"] == i
+        assert timer.called == i + 1

@@ -100,6 +100,7 @@ class TimedDongle:
         ramp_mode="restart",
         group_ms=GROUP_MS,
         block_overhead_ms=0,
+        budget=None,
     ):
         if (
             policy not in POLICIES
@@ -113,6 +114,7 @@ class TimedDongle:
             or not 0 <= block_overhead_ms <= READ_TIMEOUT
         ):
             raise ValueError("Invalid offline timing experiment")
+        self.budget = budget
         self.policy, self.case, self.seed = policy, case, seed
         self.adaptive = policy in ("adaptive", "adaptive-blocks")
         self.blocks = policy == "adaptive-blocks"
@@ -341,6 +343,14 @@ class TimedDongle:
         if watts is None or self.observed is None or watts == self.expected:
             return
         if self.recovery == "matched" and watts >= self.expected:
+            return
+        # Count the attempted exchange before the wire can lose its ACK.
+        # Discard denied increases. A new ESS request must reauthorize them.
+        if self.budget is not None and not self.budget.admit(
+            self.now, self.expected, watts
+        ):
+            self._log("budget-hold", watts=watts)
+            self._next()
             return
         self.pending = Intent(self.now, self.expected, watts, self.power)
         self.evidence = Reconciliation(
@@ -596,7 +606,7 @@ class TimedDongle:
     def summary(self):
         limits = [RATING] + [w for _, w in self.commands]
         changes = [b - a for a, b in zip(limits, limits[1:]) if a != b]
-        return dict(
+        result = dict(
             state=self.state,
             recovery=self.recovery,
             evidence_issue=self.check.issue if self.check else None,
@@ -616,3 +626,7 @@ class TimedDongle:
             late_replies=self.late,
             commands=self.commands,
         )
+        if self.budget is not None:
+            self.budget.advance(self.now)
+            result["budget"] = self.budget.status()
+        return result

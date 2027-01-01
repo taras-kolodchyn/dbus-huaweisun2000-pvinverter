@@ -1808,3 +1808,175 @@ def test_invalid_response_cannot_be_hidden_by_previously_cached_energy():
     client.value = 200
     assert collector.getData()["/Ac/Energy/Forward"] == 2
     assert collector.power_sample_valid
+
+
+class DiagnosticDongle(FakeSun2000):
+    failed = False
+    invalid = False
+    errors = (128, 4, 64)
+    fault = 2062
+
+    def read_range(self, start, quantity=0, end_address=0, **kwargs):
+        import struct
+
+        end = end_address or start + quantity - 1
+        self.read_range_calls.append((start, end))
+        if start in (32008, 32090):
+            if self.invalid:
+                raise cm.inverter.InvalidResponseError("bad unit")
+            if self.failed:
+                raise TimeoutError("busy")
+            return (
+                struct.pack(">HHH", *self.errors)
+                if start == 32008
+                else struct.pack(">H", self.fault)
+            )
+        if start in (32016, 32064):
+            block = bytearray(2 * (end - start + 1))
+            for reg, raw in {
+                32016: 4200,
+                32017: 500,
+                32080: 0,
+                32081: 1800,
+                32086: 9625,
+                32087: 432,
+                32088: 2500,
+                32089: 512,
+            }.items():
+                if start <= reg <= end:
+                    struct.pack_into(">H", block, (reg - start) * 2, raw)
+            return bytes(block)
+        return bytes((end - start + 1) * 2)
+
+
+def test_diagnostics_reuse_existing_string_and_health_blocks_without_extra_queries():
+    client = DiagnosticDongle(values=build_values())
+    now = 42
+    c = cm.ModbusDataCollector2000Delux(
+        inverter_factory=lambda **kw: client, time_fn=lambda: now
+    )
+    c.enable_diagnostics(alarms=False)
+    sample = c.getData()
+    first = c.diagnostic_sample
+    assert first.strings[0] == (420, 5)
+    assert (first.temperature, first.efficiency, first.resistance) == (43.2, 96.25, 2.5)
+    assert first.alerts is None
+    now += 1
+    c.getData()
+    assert c.diagnostic_sample.stamp == first.stamp
+    ref = DiagnosticDongle(values=build_values())
+    ordinary = cm.ModbusDataCollector2000Delux(
+        inverter_factory=lambda **kw: ref, time_fn=lambda: now
+    )
+    assert ordinary.getData() == sample
+    ordinary.getData()
+    assert ref.read_range_calls == client.read_range_calls
+    assert ref.read_calls == client.read_calls
+
+
+def test_opt_in_alarms_are_throttled_and_never_hide_protocol_errors():
+    client = DiagnosticDongle(values=build_values())
+    now = 1
+    c = cm.ModbusDataCollector2000Delux(
+        inverter_factory=lambda **kw: client, time_fn=lambda: now
+    )
+    c.enable_diagnostics(alarms=True)
+    c.getData()
+    assert c.diagnostic_sample.alerts.words == (128, 4, 64)
+    assert c.diagnostic_sample.alerts.fault == 2062
+    now = 60
+    c.getData()
+    assert client.read_range_calls.count((32008, 32010)) == 1
+    assert client.read_range_calls.count((32090, 32090)) == 1
+    client.failed = True
+    now = 61
+    assert c.getData()["/StatusCode"] == 7
+    assert c.diagnostic_sample.alerts.words is None
+    assert c.diagnostic_sample.alerts.fault is None
+    client.failed = False
+    client.invalid = True
+    now = 121
+    with pytest.raises(cm.inverter.InvalidResponseError):
+        c.getData()
+    assert c.diagnostic_sample is None
+    assert not c.power_sample_valid
+
+
+def test_expired_string_cache_does_not_appear_live_in_diagnostics():
+    class Failure(DiagnosticDongle):
+        def read_range(self, start, *args, **kwargs):
+            if start == 32016 and self.failed:
+                raise TimeoutError("cached PV readings only")
+            return super().read_range(start, *args, **kwargs)
+
+    client = Failure(values=build_values())
+    now = 0
+    c = cm.ModbusDataCollector2000Delux(
+        inverter_factory=lambda **kw: client, time_fn=lambda: now
+    )
+    c.enable_diagnostics(alarms=False)
+    c.getData()
+    client.failed = True
+    now = 3
+    c.getData()
+    assert c.diagnostic_sample.strings == []
+    assert c.diagnostic_sample.temperature == 43.2
+    client.failed = False
+    now = 6
+    c.getData()
+    assert c.diagnostic_sample.strings[0] == (420, 5)
+
+
+def test_rejected_alarm_word_never_disables_fault_code_or_repeats_after_reject():
+    class NoFlags(DiagnosticDongle):
+        attempts = 0
+
+        def read_range(self, start, *args, **kwargs):
+            if start == 32008:
+                self.attempts += 1
+                raise cm.inverter.UnsupportedRegisterError(32008, 3, "IllegalAddress")
+            return super().read_range(start, *args, **kwargs)
+
+    client = NoFlags(values=build_values())
+    c = cm.ModbusDataCollector2000Delux(
+        inverter_factory=lambda **kw: client, time_fn=lambda: now
+    )
+    c.enable_diagnostics(alarms=True)
+    for now in (1, 61, 121):
+        c.getData()
+        assert c.diagnostic_sample.alerts.words is None
+        assert c.diagnostic_sample.alerts.fault == 2062
+    assert client.attempts == 1
+
+
+@pytest.mark.parametrize("rating,eligible", [(0, False), (1800, False), (30000, True)])
+def test_zero_rating_or_clipping_never_confirms_a_weak_string(rating, eligible):
+    class Rated(DiagnosticDongle):
+        def read_range(self, start, *args, **kwargs):
+            if start == 30075:
+                return rating.to_bytes(4, "big")
+            return super().read_range(start, *args, **kwargs)
+
+    client = Rated(values=build_values())
+    c = cm.ModbusDataCollector2000Delux(inverter_factory=lambda **kw: client)
+    c.enable_diagnostics(alarms=False)
+    assert c.getData()["/Ac/Power"] == 1800
+    assert c.diagnostic_sample.compare_allowed is eligible
+
+
+def test_health_sentinels_never_appear_as_measurements():
+    class Sentinel(DiagnosticDongle):
+        def read_range(self, start, *args, **kwargs):
+            block = bytearray(super().read_range(start, *args, **kwargs))
+            if start == 32016:
+                i = 2 * (32086 - start)
+                block[i : i + 6] = bytes.fromhex("ffff 8000 ffff")
+            return bytes(block)
+
+    c = cm.ModbusDataCollector2000Delux(
+        inverter_factory=lambda **kw: Sentinel(values=build_values())
+    )
+    c.enable_diagnostics(alarms=False)
+    c.getData()
+    sample = c.diagnostic_sample
+    assert sample.temperature is sample.efficiency is sample.resistance is None

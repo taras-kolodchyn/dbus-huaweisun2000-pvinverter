@@ -32,6 +32,7 @@ The driver reads inverter data over Modbus TCP, publishes it on D-Bus as a `pvin
 - Install, restart, configure, and uninstall scripts
 - Auto reconnect, range batching, and adaptive polling
 - Live inverter status from Huawei register `32089`
+- Optional [PV string and inverter health diagnostics](docs/pv-diagnostics.md) with local history and bilingual alarm descriptions
 - Optional [Huawei Smart Meter indicators](#huawei-smart-meter-monitoring) on the GX and VRM Switches panes
 - Optional [Shadow Mode](#shadow-mode) to compare two meter-based limits and simulate grid, island and generator operation with GX data
 - Optional [power control diagnostics](#power-control-diagnostics) to check register availability using FC03 reads
@@ -480,6 +481,10 @@ The client checks the transaction, protocol, unit ID, function and decoded paylo
 ---
 
 ## Development
+
+The [offline write budget experiment](docs/write-budget.md) compares the same
+load and PV inputs with and without rolling limits on simulated commands.
+It can also replay a pinned, separately supplied kcbam limiter.
 
 ### Simulate ESS power limits offline
 
