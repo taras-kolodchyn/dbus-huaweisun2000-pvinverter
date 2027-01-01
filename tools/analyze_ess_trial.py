@@ -1,6 +1,7 @@
 """Read a local 30 kW A/B or single timer trial and emit a JSON report."""
 
 import argparse
+from dataclasses import dataclass
 import json
 import math
 from pathlib import Path
@@ -11,6 +12,18 @@ from ess_watchdog import TIMER_MODES  # noqa: E402
 
 REGISTERS = {"40125": 1000, "40126": 30000, "42014": 0, "42017": 500, "42019": 0}
 GRADIENT = {"A": 500, "B": 5000}
+
+
+@dataclass(repr=False)
+class Trial:
+    """Keep private inputs separate from the publishable analysis."""
+
+    report: dict
+    events: list
+    plans: dict
+    results: dict
+    markers: dict
+    summary: dict
 
 
 def number(value):
@@ -422,7 +435,7 @@ def timer_outcome(limits, events, result, marker, stats):
     return "returned before rollback", alignment
 
 
-def analyze_timer(directory, events, issues):
+def _read_timer(directory, events, issues):
     if not all(number(e.get("utc")) for e in events) or any(
         a["utc"] > b["utc"] for a, b in zip(events, events[1:])
     ):
@@ -430,12 +443,13 @@ def analyze_timer(directory, events, issues):
         events = []
     if not any(directory.glob("T.*")) and not any("written" in row for row in events):
         issues.append("No recorded T trial yet or no qualifying generation")
-        return dict(
+        report = dict(
             observation="inconclusive",
             issues=issues,
             legs={"T": dict(timer_alignment="inconclusive", registers_restored=None)},
             profiles={},
         )
+        return Trial(report, events, {}, {}, {}, {})
     summary = read_object(directory / "summary.json", issues)
     plan = read_object(directory / "T.plan", issues)
     marker = read_object(directory / "T.restored", issues)
@@ -483,7 +497,10 @@ def analyze_timer(directory, events, issues):
         issues.append(str(exc))
     except (KeyError, TypeError, ValueError, OverflowError):
         issues.append("Incomplete or inconsistent timer measurement")
-    return dict(observation=observation, issues=issues, legs={"T": stats}, profiles={})
+    report = dict(
+        observation=observation, issues=issues, legs={"T": stats}, profiles={}
+    )
+    return Trial(report, events, {"T": plan}, {"T": result}, {"T": marker}, summary)
 
 
 def timer_hypotheses(report):
@@ -525,7 +542,8 @@ def timer_hypotheses(report):
     )
 
 
-def analyze(directory):
+def read_trial(directory):
+    """Validate and retain the same samples for offline model fitting."""
     issues, plans, results, legs = [], {}, {}, {}
     events = read_events(directory / "controller.log", issues)
     if (
@@ -535,10 +553,11 @@ def analyze(directory):
     ):
         if any((directory / f"{leg}.plan").exists() for leg in ("A", "B")):
             issues.append("Mixed timer and A/B trials")
-        report = analyze_timer(directory, events, issues)
-        report["hypotheses"] = timer_hypotheses(report)
-        return report
+        trial = _read_timer(directory, events, issues)
+        trial.report["hypotheses"] = timer_hypotheses(trial.report)
+        return trial
     summary = read_object(directory / "summary.json", issues)
+    markers = {}
     limits = {"A": [], "B": []}
     for event in events:
         leg = event.get("leg")
@@ -547,7 +566,7 @@ def analyze(directory):
     for leg in ("A", "B"):
         plan = plans[leg] = read_object(directory / f"{leg}.plan", issues)
         result = results[leg] = read_object(directory / f"{leg}.result", issues)
-        marker = read_object(directory / f"{leg}.restored", issues)
+        marker = markers[leg] = read_object(directory / f"{leg}.restored", issues)
         stats = legs[leg] = restoration(plan, marker, result)
         if not stats["registers_restored"]:
             issues.append(f"{leg} register restoration unverified")
@@ -611,7 +630,12 @@ def analyze(directory):
                 )
             else:
                 stats["profile_status"] = "poor fit"
-    return dict(observation=observation, issues=issues, legs=legs, profiles=profiles)
+    report = dict(observation=observation, issues=issues, legs=legs, profiles=profiles)
+    return Trial(report, events, plans, results, markers, summary)
+
+
+def analyze(directory):
+    return read_trial(directory).report
 
 
 def main():

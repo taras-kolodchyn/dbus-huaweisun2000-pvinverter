@@ -1,4 +1,4 @@
-"""Offline Venus OS 3.90 ESS scenarios. All inputs and feedback are synthetic."""
+"""Offline Venus OS 3.90 ESS scenarios with optional local plant calibration."""
 
 import argparse
 import csv
@@ -395,11 +395,17 @@ class SimulatedInverter:
         retained_limit=False,
         readback_delay=1,
         response_delay=0,
+        recovery_gradient=None,
     ):
         if not 0 <= available <= rating or not 0 < gradient <= 100:
             raise ValueError("Invalid available power or gradient")
+        if recovery_gradient is not None and not 0 < recovery_gradient <= 100:
+            raise ValueError("Invalid recovery gradient")
         self.available = available
         self.ramp = rating * gradient / 100
+        self.recovery_ramp = (
+            None if recovery_gradient is None else rating * recovery_gradient / 100
+        )
         self.power = min(available, ceiling)
         self.limit = self.visible = self.ceiling = ceiling
         self.visible_at = self.ramp_start = 0
@@ -424,13 +430,18 @@ class SimulatedInverter:
             if self.limit != command:
                 self.limit = command
                 self.visible_at = second + self.readback_delay
-                self.ramp_start = second + self.response_delay
+                # Calibrated dispatch delay only describes a reduction.
+                rising = self.recovery_ramp is not None and command > self.power
+                self.ramp_start = second if rising else second + self.response_delay
             self.expires = second + self.device_ttl if self.device_ttl else None
 
     def advance(self, second, command):
         self.dispatch(second, command)
         target = min(self.available, self.limit)
-        step = self.ramp * max(0, min(1, second + 1 - self.ramp_start))
+        rate = self.ramp
+        if self.recovery_ramp is not None and target > self.power:
+            rate = self.recovery_ramp
+        step = rate * max(0, min(1, second + 1 - self.ramp_start))
         self.power += max(-step, min(step, target - self.power))
 
 
@@ -464,6 +475,7 @@ def simulate(
     ack_delay=0,
     readback_delay=1,
     response_delay=0,
+    recovery_gradient=None,
     confirmation_seconds=3,
     retained_limit=False,
     device_ttl=10,
@@ -495,6 +507,7 @@ def simulate(
         retained_limit=retained_limit,
         readback_delay=readback_delay,
         response_delay=response_delay,
+        recovery_gradient=recovery_gradient,
     )
     if scenario not in SCENARIOS:
         raise ValueError("Unknown scenario")
@@ -587,17 +600,48 @@ def main():
     parser.add_argument("--available-watts", type=int, default=12000)
     parser.add_argument("--gradient", type=float, help="Rated %% per second")
     add_control_options(parser)
+    # Distinguish an explicit expiry scenario from the synthetic default.
+    parser.set_defaults(device_ttl=None)
     parser.add_argument("--scenario", choices=SCENARIOS, default="silence")
     parser.add_argument("--readback-delay", type=int, help="Seconds")
     parser.add_argument("--ack-delay", type=float, help="Seconds")
     parser.add_argument("--response-delay", type=float, help="Seconds")
-    parser.add_argument("--trial", type=Path, help="Copied A/B trial directory")
-    parser.add_argument("--leg", choices=("A", "B"))
+    source = parser.add_mutually_exclusive_group()
+    source.add_argument("--trial", type=Path, help="Copied A/B trial, fixed slope")
+    source.add_argument("--calibrate", type=Path, help="Fit a copied A/B or T trial")
+    parser.add_argument("--leg", choices=("A", "B", "T"))
+    parser.add_argument(
+        "--nominal-bound",
+        choices=("early", "late"),
+        help="Explicit delay scenario for an unresolved slope",
+    )
+    parser.add_argument(
+        "--recovery-gradient",
+        type=float,
+        help="Assumed recovery in rated %%/s when no rise was captured",
+    )
     args = vars(parser.parse_args())
     trial, leg = args.pop("trial"), args.pop("leg")
-    if (trial is None) != (leg is None):
-        parser.error("Use --trial and --leg together")
+    calibration = args.pop("calibrate")
+    bound, recovery = args.pop("nominal_bound"), args.pop("recovery_gradient")
+    if (trial is None and calibration is None) != (leg is None):
+        parser.error("Select one trial source and its --leg together")
+    if calibration is None and (bound is not None or recovery is not None):
+        parser.error("Use --calibrate for nominal bounds or recovery rates")
     options = {k: v for k, v in args.items() if v is not None}
+    profile = None
+    note = None
+    if calibration is not None:
+        from calibrate_huawei import simulation_options
+
+        try:
+            profile, note, timer = simulation_options(calibration, leg, bound, recovery)
+        except ValueError as exc:
+            parser.error(str(exc))
+        if "device_ttl" not in options:
+            options.update(device_ttl=timer, retained_limit=True)
+        clock = "retained" if options["retained_limit"] else "assumed expiry"
+        note += f" Timer scenario {options['device_ttl']}s, {clock}."
     if trial is not None:
         from analyze_ess_trial import analyze
 
@@ -606,9 +650,12 @@ def main():
             parser.error(
                 "No usable profile. Inspect the trial with analyze_ess_trial.py"
             )
+    if profile:
         if options["max_watts"] != 30000 or options.keys() & profile.keys():
             parser.error("Use the trial rating, gradient and delays without overrides")
         options.update(profile)
+        if note:
+            print(note, file=sys.stderr)
     writer = csv.writer(sys.stdout, lineterminator="\n")
     try:
         samples = simulate(**options)

@@ -602,6 +602,40 @@ The analyzer expects the 30 kW trial with a 10% reduction, gradients of 0.5 and 
 
 Check `issues` and `profiles` before using the results. Incomplete or inconsistent evidence prevents calibration. For each usable leg, the analyzer fits a delay at the configured slope using sample completion times. It skips profiles without an intermediate power measurement or with a root mean square error above the target tolerance. The simulator uses the measured acknowledgement, first limit read rounded up to whole seconds and fitted delay. These estimates include polling latency. The simulator keeps the synthetic loads, independent ceiling and confirmation window.
 
+#### Calibrate the offline Huawei model
+
+Use [calibrate_huawei.py](tools/calibrate_huawei.py) to estimate the delay and rate **independently** from one completed 30 kW daylight trial. Run it once per archived directory. It reads the same A/B or T files described above and prints a JSON report without device identifiers. The CSV simulator rechecks the original copy on each run. Neither command contacts the installation or changes the driver.
+
+```bash
+python3 -I -S tools/calibrate_huawei.py /path/to/copy
+# A fitted reduction with an explicit assumption for an unmeasured recovery
+python3 -I -S tools/simulate_venus_ess.py --calibrate /path/to/copy --leg A --recovery-gradient 0.5
+# A timer trial with enough measurements in both directions
+python3 -I -S tools/simulate_venus_ess.py --calibrate /path/to/timer-copy --leg T
+```
+
+Read `issues` first. A/B calibration additionally requires the full controller log with seven baseline readings per leg, matching setup, acknowledgement, timestamps, power samples, rollback and recovery. Failure in either leg blocks the pair. A timer trial without qualifying generation produces no model. An unsuccessful return to baseline prevents a power fit even if the timer outcome is clear.
+
+| Evidence | Meaning |
+| --- | --- |
+| `acceptance_window_s`, `ack_s`, `first_limit_read_s` | Dispatch is time zero. An acknowledged request could have been accepted at any point up to the reply. The first matching register read includes polling latency. |
+| `down.motion_window_s`, `down.arrival_window_s` | Read windows bracketing movement outside the initial tolerance and arrival within the target tolerance. A single jump can put both events in the same window. |
+| `down.fit`, `up.fit` | Apparent delay, W/s and percent of rated power per second, or `null`. Three untimed post-rollback readings only confirm recovery. A T trial can supply a rising trace after confirmed release and before rollback. Its time origin is the earliest possible release, reported in `up.origin_s`. |
+| `timer` | The T analyzer's compatible clock hypotheses and observed return interval. A/B alone cannot identify the timer. |
+
+The [fit](tools/huawei_ramp.py) allows each sample to occur anywhere between request and reply, with a tolerance of 1% of baseline power. It checks a flat baseline, linear transition and stable target against **all** those intervals. The reported bounds depend on this model and a stable solar input. An open upper speed bound is `null`. A point estimate requires at least three distinct intermediate levels spanning more than twice the tolerance, two final in-band readings and a feasible speed range within a factor of two and at most 100%/s. Midpoint regression selects a feasible rate and delay. Changes in irradiance and device caching can still affect the apparent response.
+
+For sparse readings, use the following sensitivity check **only if** `down.nominal_delay_s` contains two bounds. Each run assumes the configured 42017 rate and one endpoint of the compatible delay interval. The example assumes 0.5%/s on recovery.
+
+```bash
+for bound in early late; do
+    python3 -I -S tools/simulate_venus_ess.py --calibrate /path/to/copy --leg B \
+        --nominal-bound "$bound" --recovery-gradient 0.5 > "B-$bound.csv"
+done
+```
+
+The simulator logs assumptions to stderr. It rounds the first matching read up to a whole tick and applies the reduction delay once from dispatch. A missing recovery rate requires an explicit assumption. Recovery starts immediately in the simulation. Calibrated runs use the recorded timer duration for planning and assume the limit persists. Pass `--device-ttl` explicitly to explore assumed expiry. The existing `--trial` workflow is unchanged. These scenarios cannot establish physical protection or predict a different power range without further measurements.
+
 #### Test `/Ac/PowerLimit` on a private D-Bus
 
 The [test tool](tools/simulate_dbus_power_limit.py) runs the driver's PV service with an in-memory inverter and a second D-Bus connection acting as ESS. Each run creates and stops its own private daemon. Only this simulation exports a writable `/Ac/PowerLimit`. The installed driver, including Shadow Mode, keeps the path absent as required by the [Victron PV inverter interface](https://github.com/victronenergy/venus/wiki/dbus#pv-inverters) for devices without active control. There is no switch to enable it on a GX.
