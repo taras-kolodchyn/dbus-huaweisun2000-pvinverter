@@ -21,7 +21,7 @@ from simulate_venus_ess import (  # noqa: E402
     add_control_options,
 )
 from simulate_smart_dongle import LAB_SERIAL, private_dongle  # noqa: E402
-from ess_telemetry import AGREEMENT_W, Evidence, valid  # noqa: E402
+from ess_telemetry import AGREEMENT_W, Balance, Evidence, valid  # noqa: E402
 from ess_ownership import Ownership  # noqa: E402
 from ess_watchdog import Plan  # noqa: E402
 from ess_source_recovery import SourceRecovery  # noqa: E402
@@ -47,6 +47,7 @@ class Supply:
     grid_w: int | None = None
     evidence: Evidence | None = None
     feedback: Feedback | None = None
+    balance: Balance | None = None
 
     def feedback_issue(self, now):
         """On AC-Out the grid meter and VE.Bus see the same three inputs."""
@@ -120,6 +121,7 @@ class PowerLimitModel:
         source_policy=False,
         dongle_guard=False,
         check_inputs=False,
+        check_balance=False,
         forecast=False,
         adaptive=False,
         continuous_feedback=False,
@@ -132,6 +134,9 @@ class PowerLimitModel:
         self.ownership = (
             Ownership(ceiling, confirmation_seconds) if guard_owner else None
         )
+        if type(check_balance) is not bool or (check_balance and not check_inputs):
+            raise ValueError("Balance checks require checked source recovery")
+        self.check_balance = check_balance
         if check_inputs and not dongle_guard:
             raise ValueError("Input checks require guarded source recovery")
         if type(forecast) is not bool or (forecast and not check_inputs):
@@ -405,6 +410,17 @@ class PowerLimitModel:
                 )
                 if not issue and self.supply == "grid":
                     issue = snapshot.feedback_issue(self.second)
+                if not issue and self.supply == "grid" and self.check_balance:
+                    cross = snapshot.balance
+                    if not isinstance(cross, Balance):
+                        issue = "missing-balance"
+                    elif (
+                        isinstance(snapshot.feedback, Feedback)
+                        and snapshot.feedback.position != cross.position
+                    ):
+                        issue = "position-disagreement"
+                    else:
+                        issue = cross.issue(self.second, power, evidence)
             self.paths[DIAG + "Evidence"] = issue or "valid"
             if issue:
                 self.supply, request = "unknown", None

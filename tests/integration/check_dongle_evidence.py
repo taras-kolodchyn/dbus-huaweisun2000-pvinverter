@@ -7,7 +7,7 @@ import unittest
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "tools"))
 
 from simulate_dongle_timers import CUT, compare  # noqa: E402
-from simulate_telemetry_faults import CASES, run  # noqa: E402
+from simulate_telemetry_faults import CASES, run, balance_matrix  # noqa: E402
 from simulate_smart_dongle import LAB_SERIAL, private_dongle  # noqa: E402
 from simulate_dbus_power_limit import PowerLimitModel, Supply, DIAG, LIMIT  # noqa: E402
 
@@ -80,6 +80,37 @@ class EvidenceTests(unittest.TestCase):
             self.assertIsNone(m.paths[LIMIT])
             self.assertFalse(m.request(0))
             self.assertEqual(d.snapshot()["accepted"], 0)
+
+    def test_balance_matrix(self):
+        matrix = balance_matrix()
+        self.assertEqual(len(matrix), 48)
+        for r in matrix:
+            with self.subTest(
+                case=r["scenario"],
+                gradient=r["gradient"],
+                mode=r["mode"],
+                position=r["position"],
+            ):
+                rows = r["rows"]
+                # 7 kW remaining load plus 4 kW CCL minus 2.4 kW DC solar.
+                cap = 7000 + 4000 - 2400
+                expected = [(1, 9000)]
+                if r["scenario"] == "healthy":
+                    self.assertTrue(all(x["evidence"] == "valid" for x in rows))
+                    expected.append((11, cap))
+                else:
+                    self.assertNotEqual(rows[8]["evidence"], "valid")
+                    self.assertEqual(rows[26]["state"], "grid-handoff")
+                    expected.extend([(8, 0), (26, cap)])
+                self.assertEqual(
+                    [
+                        (x["t"], x["command_w"])
+                        for x in rows
+                        if x["command_w"] is not None
+                    ],
+                    expected,
+                )
+                self.assertEqual(r["accepted"], len(expected))
 
     def test_telemetry_matrix(self):
         for name in CASES:

@@ -6,6 +6,7 @@ from pathlib import Path
 import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+from analyze_ess_trial import analyze  # noqa: E402
 from simulate_smart_dongle import (  # noqa: E402
     TIMER_MODES,
     DEVICE_TIMERS,
@@ -24,7 +25,9 @@ CASES = (
 )
 
 
-def measure(mode, case, ttl=90):
+def measure(mode, case, ttl=90, target=9000):
+    if type(target) is not int or not 0 <= target < RATING:
+        raise ValueError("Invalid synthetic watt limit")
     if case not in CASES or type(ttl) is not int or ttl not in DEVICE_TIMERS:
         raise ValueError("Unsupported scenario or timer")
     end = CUT + ttl + 5
@@ -38,7 +41,7 @@ def measure(mode, case, ttl=90):
     first_reconnected = None
     failures = 0
     with private_dongle(timer_mode=mode, device_ttl=ttl) as d:
-        d.write(40126, 9000)
+        d.write(40126, target)
         d.advance()
         for t in range(1, end + 1):
             if t == CUT and down:
@@ -84,8 +87,43 @@ def compare(timers=DEVICE_TIMERS):
     ]
 
 
+def replay_trial(directory):
+    report = analyze(directory)
+    if "hypotheses" not in report:
+        raise ValueError("Expected a local T trial copy")
+    h = report["hypotheses"]
+    stats = report["legs"]["T"]
+    rows = []
+    if not report["issues"]:
+        rows = [
+            measure(mode, case, stats["timer_s"], stats["target_W"])
+            for mode in h["replay"]
+            for case in CASES
+        ]
+    return dict(
+        hypotheses=h,
+        issues=report["issues"],
+        observation=report["observation"],
+        timer_s=stats.get("timer_s"),
+        target_w=stats.get("target_W"),
+        registers_restored=stats["registers_restored"],
+        cases=rows,
+    )
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--device-ttl", type=int, choices=DEVICE_TIMERS)
-    ttl = parser.parse_args().device_ttl
-    print(json.dumps(compare((ttl,) if ttl else DEVICE_TIMERS), indent=2))
+    selection = parser.add_mutually_exclusive_group()
+    selection.add_argument("--device-ttl", type=int, choices=DEVICE_TIMERS)
+    selection.add_argument(
+        "--trial", type=Path, help="Local copy of a continuous polling trial"
+    )
+    args = parser.parse_args()
+    if args.trial:
+        try:
+            output = replay_trial(args.trial)
+        except (ValueError, OSError) as exc:
+            parser.error(str(exc))
+    else:
+        output = compare((args.device_ttl,) if args.device_ttl else DEVICE_TIMERS)
+    print(json.dumps(output, indent=2, allow_nan=False))

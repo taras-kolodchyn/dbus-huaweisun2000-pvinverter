@@ -10,6 +10,7 @@ import socketserver
 import struct
 import threading
 
+from ess_watchdog import TIMER_MODES
 from simulate_venus_ess import DEVICE_TIMERS, SimulatedInverter
 
 RATING = 30000
@@ -24,7 +25,6 @@ WORDS = {
     42019: 2,
 }
 LAB_SERIAL = int.from_bytes(b"LAB-SUN2000-00000001", "big")
-TIMER_MODES = ("write", "read", "disconnect", "retain")
 MBAP = struct.Struct(">HHHB")
 UNIT = 1
 

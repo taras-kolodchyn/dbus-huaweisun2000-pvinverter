@@ -4,6 +4,10 @@ import argparse
 import json
 import math
 from pathlib import Path
+import sys
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from ess_watchdog import TIMER_MODES  # noqa: E402
 
 REGISTERS = {"40125": 1000, "40126": 30000, "42014": 0, "42017": 500, "42019": 0}
 GRADIENT = {"A": 500, "B": 5000}
@@ -324,7 +328,14 @@ def timer_series(result, events, dispatch, stats):
         is all(abs(w - baseline) <= 0.03 * baseline for w in post),
         "Invalid post-rollback power observations",
     )
+    # Use start-to-next-completion bounds. Completion gaps alone could hide
+    # an entire timer interval inside a slow successful read.
+    polls = sorted([r[:2] for r in samples + limits])
+    worst = max(
+        end - start for start, (_, end) in zip([0] + [r[0] for r in polls], polls)
+    )
     stats.update(
+        poll_bound_s=worst,
         timer_s=timer,
         baseline_W=result["baseline"],
         target_W=target,
@@ -395,6 +406,7 @@ def timer_outcome(limits, events, result, marker, stats):
         len(checks) == 3 and previous <= checks[0]["utc"],
         "Missing final register checks after rollback",
     )
+    stats["last_reduced_begin_s"] = limits[hits[-1]][0]
     stats["cerbo_release"] = not normal
     if not normal:
         stats["first_normal_interval_s"] = None
@@ -474,6 +486,45 @@ def analyze_timer(directory, events, issues):
     return dict(observation=observation, issues=issues, legs={"T": stats}, profiles={})
 
 
+def timer_hypotheses(report):
+    """Filter idealized clocks assuming uninterrupted FC03 and no other writer."""
+    stats = report["legs"]["T"]
+    alignment = stats["timer_alignment"]
+    modes = list(TIMER_MODES)
+    compatible = modes
+    status = "inconclusive"
+    reason = "incomplete-evidence"
+    if not report["issues"] and stats.get("registers_restored") is True:
+        ttl = stats["timer_s"]
+        if stats["poll_bound_s"] >= ttl:
+            reason = "polling-not-bounded"
+        elif alignment == "consistent" and not stats["cerbo_release"]:
+            compatible = ["write"]
+            status = "compatible"
+            reason = "return-overlaps-dispatch-expiry"
+        elif (
+            alignment == "retained"
+            and stats["last_reduced_begin_s"] > ttl + stats["ack_s"]
+        ):
+            compatible = ["read", "disconnect", "retain"]
+            status = "ambiguous"
+            reason = "held-past-latest-dispatch-expiry"
+        elif alignment in ("early", "late"):
+            compatible = []
+            status = "unexplained"
+            reason = "return-outside-modeled-window"
+        else:
+            reason = "expiry-not-bracketed"
+    return dict(
+        status=status,
+        reason=reason,
+        compatible=compatible,
+        excluded=[m for m in modes if m not in compatible],
+        replay=compatible or modes,
+        hardware_verified=False,
+    )
+
+
 def analyze(directory):
     issues, plans, results, legs = [], {}, {}, {}
     events = read_events(directory / "controller.log", issues)
@@ -484,7 +535,9 @@ def analyze(directory):
     ):
         if any((directory / f"{leg}.plan").exists() for leg in ("A", "B")):
             issues.append("Mixed timer and A/B trials")
-        return analyze_timer(directory, events, issues)
+        report = analyze_timer(directory, events, issues)
+        report["hypotheses"] = timer_hypotheses(report)
+        return report
     summary = read_object(directory / "summary.json", issues)
     limits = {"A": [], "B": []}
     for event in events:

@@ -555,6 +555,17 @@ For a single timer trial include `controller.log`, `summary.json`, `T.plan`, `T.
 - `cerbo_release` identifies an explicit watt-limit rollback. The before and after power medians provide context because available generation can change independently of the cap.
 - `registers_restored` requires matching initial and final values, three logged checks and a completed recovery record. Check `issues` for inconsistent evidence. Missing readings, gaps longer than 6 s for power, 8 s for limits or 25 s for configuration, or a pending restoration prevent a positive timer verdict. Timer trials produce no calibration profile.
 
+The `hypotheses` field compares four idealized 42019 clocks using only validated T observations. It assumes continuous polling, immediate register visibility at expiry and no competing writer. The observation window starts at dispatch. An accepted write can occur anywhere up to the acknowledgement. The analyzer bounds the longest possible gap from one read's start to the next read's completion and checks restoration independently.
+
+| Evidence before rollback | Compatible models | Replay for a complete copy |
+| --- | --- | --- |
+| Return interval overlaps the expected expiry window | `write` | 6 cases |
+| Reduced limit still observed past the latest expiry | `read`, `disconnect`, `retain` | 18 cases |
+| Earlier or later return outside the window | None under these assumptions | All 24 for investigation |
+| Incomplete log, pending restoration or excessive polling gap | No exclusion | No replay on analyzer errors |
+
+Use `run_venus_test tools/simulate_dongle_timers.py --trial /copy` with a **synthetic or private offline copy** mounted read-only at `/copy` in the isolated container below. Add `-v "$trial_copy:/copy:ro"` to the Docker invocation. The emulator uses the trial's timer and target in each of the six standard scenarios per selected model. It never replays device identifiers or real traffic. A model matching a trial cannot establish a hardware guarantee. An unchanged limit under polling leaves three different explanations.
+
 **A/B gradient trials**
 
 Use a copied directory containing `controller.log`, `summary.json` and the `.plan`, `.result` and `.restored` files for both A and B. The tools only read these files. Keep site data outside the repository.
@@ -841,6 +852,18 @@ Each 210 s run starts at 12 kW available on a 30 kW model. ESS proposes 9 kW eve
 
 Blocking stops new commands for the run. It cannot hold a cap after device expiry or guarantee that AC power falls. In `timer-offline` the 90 s cap expires at second 91 while feedback is unavailable. The model sees the ceiling at second 94 and reapplies the cap at second 95. With shorter timers the recovery record is too old and the model stays blocked.
 
+#### Rehearse a cold restart with a disk journal
+
+```bash
+python3 -IS tools/simulate_ess_restart.py
+# Keep synthetic transactions in a new directory for inspection.
+python3 -IS tools/simulate_ess_restart.py --directory "$(mktemp -d)/journal"
+```
+
+The [restart experiment](tools/simulate_ess_restart.py) uses a simulated 30 kW inverter. Each transaction has a new private file. It flushes the planned limit and directory before dispatch, then appends the acknowledgement and matching register readback as separate durable records. Chained checksums detect corruption and ordering errors. They cannot authenticate a writer or detect replacement with an intact older file.
+
+A separate process reads the files after the writer exits. The model compares device identity, boot ID, synchronized UTC, uptime and the original ESS and timer deadlines. It requires two consecutive agreeing readings and grid evidence. A pending dispatch stays ambiguous even when the readback matches. A changed cap can belong to another controller. A confirmed match only permits fresh evaluation (`requalify`). No branch restores 100%, renews an old command or authorizes control. An identical external command cannot be distinguished from the original. This exercises process loss with modeled reboot clocks. It cannot establish filesystem durability during physical power loss.
+
 ### Power loss and site faults
 
 ```bash
@@ -1035,6 +1058,7 @@ Use the earlier `run_venus_test` helper with the cached image and loopback only.
 
 ```bash
 run_venus_test tools/simulate_telemetry_faults.py
+run_venus_test tools/simulate_telemetry_faults.py --balance
 run_venus_test tools/simulate_dongle_timers.py --device-ttl 90
 run_venus_test tools/simulate_dongle_timers.py
 run_venus_test tests/integration/check_dongle_evidence.py
@@ -1042,7 +1066,11 @@ run_venus_test tests/integration/check_dongle_evidence.py
 
 The [telemetry matrix](tools/simulate_telemetry_faults.py) covers 11 cases at both ramp rates. The opt-in lab requires matching one-second timestamps for the BMS and, on grid, the meter and each phase. It compares phase sums against total power and a synthetic Victron PV estimate against FC03, with 50 W tolerance. An unchanged value with a fresh timestamp is allowed. Data frozen behind a falsely updated timestamp can escape detection. Invalid site data requests zero only when the device is identified and the recovery policy permits a command. Three new grid calls are required before raising the cap. A 3 kW charge budget falling to zero cuts the 9 kW request to the 6 kW load, preserving stricter requests. Two consecutive rises over 10 W above a confirmed cap block the run, as does a serial mismatch. These thresholds and synthetic measurements are for testing only.
 
-The [timer matrix](tools/simulate_dongle_timers.py) uses a single accepted 9 kW command at second 0. It compares five timer settings under continuous polling, an open but silent connection, Cerbo loss, Ethernet loss, a dongle restart and a two-second outage. Interruptions start at 7 s after the last read at 6 s. A restart here interrupts communication, leaving the inverter running. Each scenario ends at the configured timer plus 12 s.
+The optional `--balance` matrix adds 48 loopback cases across Total and Per Phase, AC-Out and AC-In 2, and both ramp rates. With `check_balance=True`, the [guard](tools/ess_telemetry.py) checks individual meter phases and net power against VE.Bus inputs. For AC-In 2 it subtracts one third of Huawei generation from each input. It estimates battery charging from both MPPTs and the three input/output differences, applying 95% efficiency separately in each direction. The fixture assumes balanced Huawei generation, no other upstream loads, no other DC consumers and synchronized one-second observations. Its 50 W tolerance is a simulation parameter.
+
+Five faults cover a frozen meter with fresh timestamps, swapped phases, one stale MPPT, battery drift and a shared VE.Bus/meter bias. On disagreement the model drops queued increases and invokes the existing unknown-source policy. Raising a confirmed protected limit requires three new grid proposals. In this fixture the 7 kW load plus 4 kW charge budget minus 2.4 kW of DC solar permits 8.6 kW. Constant, consistent readings remain valid. Correlated faults that preserve all balances can escape detection. The installed driver is unchanged.
+
+The [timer matrix](tools/simulate_dongle_timers.py) uses a single accepted 9 kW command at second 0 by default. It compares five timer settings under continuous polling, an open but silent connection, Cerbo loss, Ethernet loss, a dongle restart and a two-second outage. Interruptions start at 7 s after the last read at 6 s. A restart here interrupts communication, leaving the inverter running. Each scenario ends at the configured timer plus 12 s.
 
 | Assumed 42019 behavior at 90 s | Continuous reads | Open, silent | Sustained link loss |
 | --- | ---: | ---: | ---: |

@@ -62,3 +62,68 @@ class Evidence:
             if abs(sum(self.phases) - self.meter_w) > AGREEMENT_W:
                 return "meter-disagreement"
         return None
+
+
+@dataclass(frozen=True)
+class Balance:
+    """Independent one-second VE.Bus, battery and dual DC solar observations."""
+
+    position: int
+    ve_tick: int
+    battery_tick: int
+    mppt_ticks: tuple
+    active_in: tuple
+    output: tuple
+    battery_w: float
+    mppt_w: tuple
+
+    def issue(self, now, pv, evidence):
+        # Match the isolated Quattro model. No upstream loads or other DC
+        # consumers. In position 2 the PV feeds the three inputs equally.
+        from quattro_balance import ETA
+
+        if not (
+            type(self.mppt_ticks) is tuple
+            and len(self.mppt_ticks) == 2
+            and all(
+                type(t) is int and t == now
+                for t in (self.ve_tick, self.battery_tick, *self.mppt_ticks)
+            )
+        ):
+            return "stale-balance"
+        if not (
+            type(self.position) is int
+            and self.position in (1, 2)
+            and valid(self.battery_w)
+            and valid(pv)
+            and pv >= 0
+            and all(
+                type(row) is tuple and len(row) == size and all(valid(w) for w in row)
+                for row, size in (
+                    (self.active_in, 3),
+                    (self.output, 3),
+                    (self.mppt_w, 2),
+                )
+            )
+            and min(self.mppt_w) >= 0
+        ):
+            return "invalid-balance"
+        expected = tuple(
+            w - (pv / 3 if self.position == 2 else 0) for w in self.active_in
+        )
+        if any(abs(a - b) > AGREEMENT_W for a, b in zip(expected, evidence.phases)):
+            return "phase-disagreement"
+        if abs(sum(expected) - evidence.meter_w) > AGREEMENT_W:
+            return "grid-disagreement"
+        solar = sum(self.mppt_w)
+        if abs(solar - evidence.mppt_used) > AGREEMENT_W:
+            return "mppt-disagreement"
+        # Rectifying and inverting phases incur different losses. Never net
+        # their AC values before converting them to the DC side.
+        expected_battery = solar
+        for incoming, outgoing in zip(self.active_in, self.output):
+            ac = incoming - outgoing
+            expected_battery += ac * ETA if ac >= 0 else ac / ETA
+        if abs(expected_battery - self.battery_w) > AGREEMENT_W:
+            return "battery-disagreement"
+        return None

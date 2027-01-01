@@ -4,6 +4,7 @@ import json
 from typing import NamedTuple
 
 ESS_TIMEOUT = 60
+TIMER_MODES = ("write", "read", "disconnect", "retain")
 DEVICE_TIMERS = (10, 30, 60, 90, 120)
 RESTORE_ORDER = ("40126", "42019", "42014")
 TRIAL_ORIGINAL = {"40125": 1000, "40126": 30000, "42014": 0, "42017": 500, "42019": 0}

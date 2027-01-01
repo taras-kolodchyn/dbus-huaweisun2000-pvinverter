@@ -255,3 +255,65 @@ def test_foreign_or_premature_rollback_cannot_appear_autonomous(tmp_path, extra)
     file.write_text("\n".join(map(json.dumps, events)))
     report = analyze(tmp_path)
     assert report["issues"] and report["observation"] == "inconclusive"
+
+
+@pytest.mark.parametrize(
+    "release,status,remaining",
+    [
+        (90, "compatible", ["write"]),
+        (None, "ambiguous", ["read", "disconnect", "retain"]),
+        (70, "unexplained", []),
+        (100, "unexplained", []),
+    ],
+)
+def test_polling_hypothesis_selection(tmp_path, release, status, remaining):
+    h = analyze(trial(tmp_path, release))["hypotheses"]
+    assert h["status"] == status and h["compatible"] == remaining
+    assert set(h["replay"]) == set(
+        remaining or ["write", "read", "disconnect", "retain"]
+    )
+    assert h["hardware_verified"] is False
+
+
+@pytest.mark.parametrize("bad", ["gap", "missing", "pending", "no-return-proof"])
+def test_invalid_trial_never_excludes_models(tmp_path, bad):
+    trial(
+        tmp_path,
+        120 if bad == "no-return-proof" else 90,
+        gap=range(80, 94) if bad == "gap" else None,
+    )
+    if bad == "missing":
+        (tmp_path / "T.restored").unlink()
+    if bad == "pending":
+        write(tmp_path / "summary.json", dict(state="waiting"))
+    h = analyze(tmp_path)["hypotheses"]
+    assert h["status"] == "inconclusive" and not h["excluded"]
+    assert len(h["replay"]) == 4
+
+
+@pytest.mark.parametrize("release,n", [(90, 6), (None, 18), (100, 24)])
+def test_replay_uses_only_evidence_backed_modes(tmp_path, monkeypatch, release, n):
+    monkeypatch.syspath_prepend(str(TOOL.parent))
+    import simulate_dongle_timers as timers
+
+    calls = []
+
+    def capture(mode, case, ttl, target):
+        calls.append((mode, case, ttl, target))
+        return {"case": case}
+
+    monkeypatch.setattr(timers, "measure", capture)
+    out = timers.replay_trial(trial(tmp_path, release))
+    assert len(out["cases"]) == len(set(calls)) == n
+    assert {r[0] for r in calls} == set(out["hypotheses"]["replay"])
+    assert {r[2:] for r in calls} == {(90, 5400)}
+
+
+def test_pending_replay_has_no_assumed_timer(tmp_path, monkeypatch):
+    monkeypatch.syspath_prepend(str(TOOL.parent))
+    import simulate_dongle_timers as timers
+
+    write(tmp_path / "armed", dict(timer=90))
+    out = timers.replay_trial(tmp_path)
+    assert out["cases"] == [] and out["issues"]
+    assert out["hypotheses"]["status"] == "inconclusive"
