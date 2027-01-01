@@ -51,6 +51,9 @@ READ = {
     "identity": 30015,
     "recheck": 40126,
     "verify": 40126,
+    "percent": 40125,
+    "scheduling": 42014,
+    "timer": 42019,
 }
 WRITE = {"urgent": 0, "normal": 9000}
 
@@ -82,10 +85,14 @@ class Exchange:
     tx: int
     sent: int
     rtt: int
+    watts: int | None = None
 
     def request(self):
         if self.kind in WRITE:
-            return struct.pack(">BHHBI", 16, 40126, 2, 4, WRITE[self.kind])
+            value = WRITE[self.kind] if self.watts is None else self.watts
+            if type(value) is not int or not 0 <= value <= RATING:
+                raise ValueError("Invalid simulated watt limit")
+            return struct.pack(">BHHBI", 16, 40126, 2, 4, value)
         addr = READ[self.kind]
         return struct.pack(">BHH", 3, addr, WORDS[addr])
 
@@ -133,11 +140,16 @@ class Device:
             tail = max(0, now - start - ramp_ms)
             self.energy_ws += plant.power * (now - self.now) / 1000
             self.energy_ws -= plant.ramp * moving * (moving / 2 + tail) / 1e6
+        self.move(now)
+
+    def move(self, now):
+        """Advance AC output in either direction without the single-trip metrics."""
+        plant = self.registers.plant
+        start = max(self.now, round(plant.ramp_start * 1000))
         if now > start:
-            plant.power = max(
-                min(plant.power, plant.limit),
-                plant.power - plant.ramp * (now - start) / 1000,
-            )
+            step = plant.ramp * (now - start) / 1000
+            delta = min(self.registers.available, plant.limit) - plant.power
+            plant.power += max(-step, min(step, delta))
         self.now = now
         self.registers.second = now / 1000
         plant.observe(now / 1000)

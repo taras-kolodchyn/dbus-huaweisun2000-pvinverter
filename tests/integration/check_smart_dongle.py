@@ -14,6 +14,22 @@ from simulate_dongle_faults import simulate  # noqa: E402
 
 
 class DongleTest(unittest.TestCase):
+    def test_timed_ess_reconciliation_matches_memory_over_private_tcp(self):
+        from contextlib import closing
+        from ess_dongle import CASES, TimedDongle
+
+        def run(case, loopback):
+            with closing(TimedDongle(case=case, loopback=loopback, trace=True)) as lab:
+                for second in (2, 6, 19):
+                    lab.advance(second * 1000)
+                    lab.request(9000 if second < 19 else 0)
+                lab.advance(110000)
+                return lab.summary(), lab.trace, lab.device.writes
+
+        for case in CASES:
+            with self.subTest(case=case):
+                self.assertEqual(run(case, True), run(case, False))
+
     def test_latency_clock_matches_private_tcp_across_reconnections(self):
         from simulate_dongle_latency import CASES, simulate as timed
 

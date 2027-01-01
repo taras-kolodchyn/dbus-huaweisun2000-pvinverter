@@ -8,7 +8,7 @@ from pathlib import Path
 import time
 import zlib
 
-from check_venus_controller import BUILD, HUB, Site, controller
+from check_venus_controller import BUILD, HUB, VerifiedSite, controller
 from house_profile import Capture, as_site_input, replay_window, synthetic
 from house_twin import house_supply
 from quattro_balance import CAPACITY_WS, DC_V, PHASES
@@ -17,7 +17,7 @@ from simulate_dbus_power_limit import DIAG, power_limit_lab
 from simulate_grid_return import metrics
 
 
-class HouseSite(Site):
+class HouseSite(VerifiedSite):
     def __init__(self, points, mode, floor):
         first = points[0]
         super().__init__(mode, 1, first.loads, quattro=True, soc=first.soc)
@@ -73,33 +73,6 @@ class HouseSite(Site):
                 reserve=p.get(DIAG + "ReserveWatts"),
             )
         )
-
-    def controller_sender(self, owner, sender):
-        import dbus
-
-        if not self.process or self.process.poll() is not None:
-            return False
-        try:
-            return all(
-                self.client.call_blocking(
-                    "org.freedesktop.DBus",
-                    "/org/freedesktop/DBus",
-                    "org.freedesktop.DBus",
-                    "GetConnectionUnixProcessID",
-                    "s",
-                    (name,),
-                    timeout=2,
-                )
-                == self.process.pid
-                for name in (owner, sender)
-            )
-        except dbus.DBusException:
-            return False
-
-    def verify_sender(self):
-        owner = self.client.get_name_owner(HUB)
-        for name in {s for s, _ in self.calls} | self.phase_senders | {owner}:
-            assert self.controller_sender(owner, name)
 
 
 def check(points, mode, policy, gradient, floor, guard_owner=False):

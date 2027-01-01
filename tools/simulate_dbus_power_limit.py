@@ -654,7 +654,7 @@ def private_bus():
 
 @contextmanager
 def power_limit_lab(
-    *, modbus=False, position=1, expose_limit=True, site=None, **options
+    *, modbus=False, position=1, expose_limit=True, site=None, timing=None, **options
 ):
     """Run the driver's PV service and an independent client on a private bus."""
     import dbus
@@ -665,7 +665,14 @@ def power_limit_lab(
 
     if options.get("source_policy") and (position != 1 or not expose_limit):
         raise ValueError("Source recovery lab requires the AC-Out limit path")
-    model = PowerLimitModel(**options)
+    if timing is None:
+        model = PowerLimitModel(**options)
+    else:
+        from ess_timed_site import TimedModel
+
+        if modbus or options or not expose_limit or site is None:
+            raise ValueError("Timed ESS uses its own private transport and site")
+        model = TimedModel(timing)
 
     hub = "com.victronenergy.hub4"
     writer = None
@@ -749,7 +756,8 @@ def power_limit_lab(
                 model.step(
                     sample_site=site.sample if site is not None else None, **kwargs
                 )
-                driver._update()
+                if timing is None or model.new_sample:
+                    driver._update()
                 with driver._dbusservice as service:
                     if expose_limit:
                         for path, value in model.paths.items():
@@ -757,7 +765,7 @@ def power_limit_lab(
                     if model.pv is None:
                         for path in ("/Ac/Power", *PHASE_POWERS):
                             service[path] = None
-                if site is not None and model.pv is not None:
+                if site is not None and (timing is not None or model.pv is not None):
                     site.publish(model)
                 done.set_result(model._dongle.snapshot() if modbus else None)
             except Exception as exc:

@@ -846,6 +846,8 @@ Compare `set_value_result` (D-Bus return code), `result` (simulated transport ou
 
 #### Smart Dongle latency and emergency priority
 
+For repeated ESS requests, see the [timed controller experiment](docs/timed-ess.md). It couples the pinned Venus OS 3.90 controller to the private Smart Dongle and three Quattros. The experiment compares fixed and adaptive polling, then checks what happens when a write acknowledgement is lost. The installed driver and the scheduled timer trial are independent of this lab.
+
 [simulate_dongle_latency.py](tools/simulate_dongle_latency.py) uses a virtual millisecond clock and synthetic Modbus frames. The default path stays in memory. An optional `--loopback` run creates a new private TCP pair on each reconnect and keeps the same simulated register bank. The delays and late callbacks are scheduled in the simulator. No address, GX settings, hardware or trial logs are used.
 
 ```bash

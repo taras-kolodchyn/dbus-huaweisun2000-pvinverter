@@ -270,7 +270,7 @@ class Site:
             ),
         )
 
-    def publish(self, model):
+    def publish_flows(self):
         flow = self.frames[-1]
         grid, ve = measurements(flow)
         updates = [(self.grid, grid), (self.ve, ve)]
@@ -314,8 +314,11 @@ class Site:
                 for path, value in items.items():
                     service[path] = value
 
+    def publish(self, model):
+        self.publish_flows()
         if not self.bank:
             return
+        flow = self.frames[-1]
         planner = model.supervisor.planner
         status = {}
         if planner and planner.limiter:
@@ -432,6 +435,39 @@ class Site:
                 "Alarms/NoGridMeter",
             )
         }
+
+
+class VerifiedSite(Site):
+    """Accept only senders from the pinned lab process."""
+
+    process = None
+
+    def controller_sender(self, owner, sender):
+        import dbus
+
+        if not self.process or self.process.poll() is not None:
+            return False
+        try:
+            return all(
+                self.client.call_blocking(
+                    "org.freedesktop.DBus",
+                    "/org/freedesktop/DBus",
+                    "org.freedesktop.DBus",
+                    "GetConnectionUnixProcessID",
+                    "s",
+                    (name,),
+                    timeout=2,
+                )
+                == self.process.pid
+                for name in (owner, sender)
+            )
+        except dbus.DBusException:
+            return False
+
+    def verify_sender(self):
+        owner = self.client.get_name_owner(HUB)
+        for name in {s for s, _ in self.calls} | self.phase_senders | {owner}:
+            assert self.controller_sender(owner, name)
 
 
 @contextmanager
