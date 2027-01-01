@@ -1,7 +1,7 @@
 """Paired grid-only sensitivity study from one local Shadow recording."""
 
 import argparse
-from collections import Counter
+from collections import Counter, deque
 from dataclasses import replace
 import gzip
 from itertools import product
@@ -15,7 +15,7 @@ from house_twin import HOUSE  # noqa: E402
 from house_profile import Capture, CHARGE_W, DISCHARGE_W, PV_RATING_W  # noqa: E402
 from house_dispatch import Schedule, dispatch  # noqa: E402
 from ess_feedback import Feedback, VEBus, grid_import  # noqa: E402
-from quattro_balance import DC_V, CAPACITY_WS, QuattroBank, PHASES  # noqa: E402
+from quattro_balance import DC_V, CAPACITY_WS, ETA, QuattroBank, PHASES  # noqa: E402
 from shadow_daily import trial_windows  # noqa: E402
 from simulate_dbus_power_limit import DIAG, PowerLimitModel  # noqa: E402
 
@@ -30,17 +30,29 @@ def input_targets(grid_targets, pv, position):
 class GridCase:
     """One bank and one command history, reset only at capture boundaries."""
 
-    def __init__(self, position, mode, gradient, floor, schedule, mppt):
+    def __init__(
+        self, position, mode, gradient, floor, schedule, mppt, *, profile=None
+    ):
         self.position, self.mode, self.gradient = position, mode, gradient
         self.floor, self.schedule, self.mppt = floor, schedule, mppt
+        self.set_response(profile)
         self.energy = Counter()
         self.seconds = self.segments = self.commands = 0
         self.error = self.peak = 0
         self.low, self.high = 100, 0
 
+    def set_response(self, profile):
+        """Discard old demand on a policy change, retaining the bank's energy."""
+        if profile is not None and self.schedule is not None:
+            raise ValueError("Cannot apply a fitted margin to a schedule")
+        self.profile = profile
+        self.pending = None
+        delay = profile["delay_s"] if profile else None
+        self.history = deque(maxlen=1 + delay) if delay is not None else None
+
     def start(self, x):
         self.segments += 1
-        self.pending = None
+        self.set_response(self.profile)
         self.bank = QuattroBank(x.soc)
         self.low = min(self.low, x.soc)
         self.high = max(self.high, x.soc)
@@ -59,17 +71,25 @@ class GridCase:
         discharge = min(
             DISCHARGE_W, max(0, bank.energy_ws - CAPACITY_WS * self.floor / 100)
         )
-        targets = ((x.target + HOUSE["input_margin_w"]) / 3,) * 3
+        margin = self.profile["margin_w"] if self.profile else HOUSE["input_margin_w"]
+        targets = ((x.target + margin) / 3,) * 3
         if self.schedule:
             slot, remaining = self.schedule.at(x.time)
             _, targets, discharge = dispatch(
                 x, bank.energy_ws, slot, remaining, pv, charge, discharge
             )
-        # Initialize each window in equilibrium. Only the preceding tick's
-        # AC targets are available subsequently. BMS limits apply immediately.
+        # Initialize each window in equilibrium. The unfitted model holds
+        # targets for one tick. BMS limits always apply immediately.
         demand = input_targets(targets, pv, self.position)
-        targets = self.pending or demand
-        self.pending = demand
+        if self.history is not None:
+            # Delay converter demand only. Actual loads and BMS constraints
+            # still reach the plant at the current tick, including at SOC limits.
+            output = tuple(w - (pv / 3 if self.position == 1 else 0) for w in x.loads)
+            self.history.append(tuple(w - v for w, v in zip(output, demand)))
+            targets = tuple(w - v for w, v in zip(output, self.history[0]))
+        else:
+            targets = self.pending or demand
+            self.pending = demand
         for path, w in zip(PHASES, targets):
             bank.receive(t, path, w)
         soc = bank.soc
@@ -82,6 +102,7 @@ class GridCase:
             ccl=charge / DC_V,
             dcl=discharge / DC_V,
             mppt=x.mppt,
+            eta=(self.profile["eta"] or ETA) if self.profile else ETA,
         )
         ve = VEBus(
             t,
@@ -126,14 +147,15 @@ class GridCase:
         model.step(available=x.pv, sample_site=lambda *args: self.observe(x, *args))
         pv = model.pv["/Ac/Power"]
         flow = self.flow
-        grid = tuple(a + b for a, b in zip(flow.grid, x.outside))
+        outside = self.profile["upstream_w"] if self.profile else x.outside
+        grid = tuple(a + b for a, b in zip(flow.grid, outside))
         net = sum(grid)
         error = (
             net
             + pv
             + flow.mppt
             - sum(x.loads)
-            - sum(x.outside)
+            - sum(outside)
             - flow.loss
             - flow.battery
         )

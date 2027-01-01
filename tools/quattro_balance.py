@@ -36,8 +36,11 @@ def balance(
     charge=0,
     mppt=0,
     priority="mppt",
+    eta=ETA,
 ):
     """AC input targets are positive for import. DC limits are in watts."""
+    if type(eta) not in (float, int) or not 0.8 <= eta <= 1:
+        raise ValueError("Expected model efficiency between 0.8 and 1")
     if mode not in (1, 2) or position not in (1, 2):
         raise ValueError("Expected Total or Per Phase and AC-Out or AC-In 2")
     if len(loads) != 3 or any(
@@ -54,12 +57,12 @@ def balance(
         if mode == 1:
             requested = (sum(requested) / 3,) * 3
     ac, battery, loss, used = converters(
-        requested, ETA, charge, discharge, mppt, CHARGER_A * DC_V, priority=priority
+        requested, eta, charge, discharge, mppt, CHARGER_A * DC_V, priority=priority
     )
     active = tuple(w - supplied for w, supplied in zip(output, ac))
     grid = tuple(w - (pv / 3 if position == 2 else 0) for w in active)
-    rectified = sum(max(-w, 0) for w in ac) * ETA
-    transfer = min(rectified, sum(max(w, 0) for w in ac) / ETA)
+    rectified = sum(max(-w, 0) for w in ac) * eta
+    transfer = min(rectified, sum(max(w, 0) for w in ac) / eta)
     error = sum(grid) + pv + used - sum(loads) - battery - loss
     if abs(error) > 1e-6 or not -discharge - 1e-6 <= battery <= charge + 1e-6:
         raise ArithmeticError("AC/DC imbalance or battery limit violation")
@@ -111,6 +114,7 @@ class QuattroBank:
         dcl=DISCHARGE_A,
         mppt=0,
         connected=True,
+        eta=ETA,
     ):
         if type(connected) is not bool or any(
             type(w) not in (int, float) or not math.isfinite(w) or w < 0
@@ -145,6 +149,7 @@ class QuattroBank:
             charge=self.charge_limit,
             mppt=mppt,
             priority=self.priority,
+            eta=eta,
         )
         self.energy_ws += flow.battery
         return flow

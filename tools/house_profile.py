@@ -31,6 +31,10 @@ class Point:
     measured_battery: float | None = None
     pair_time: float | None = None
     bms_charge_w: float | None = None
+    gx_time: float | None = None
+    ac_flow: tuple | None = None
+    dess_active: int | None = None
+    hub_mode: int | None = None
 
 
 def synthetic(*, start_soc=87):
@@ -56,7 +60,7 @@ def synthetic(*, start_soc=87):
 
 def reconstruct(now, sample, row):
     """Keep signed upstream residuals outside the modeled converter outputs."""
-    pair_time, pv, pair, _, gx, position = sample
+    pair_time, pv, pair, gx_time, gx, position = sample
     if (
         position not in (1, 2)
         or gx["ActiveInput"] != 1
@@ -102,6 +106,10 @@ def reconstruct(now, sample, row):
         measured_grid=pair["GridPower"],
         measured_battery=gx["BatteryPower"],
         pair_time=pair_time,
+        gx_time=gx_time,
+        ac_flow=tuple(a - b for a, b in zip(outgoing, incoming)),
+        dess_active=gx.get("DynamicEssActive"),
+        hub_mode=gx.get("Hub4Mode"),
         bms_charge_w=gx["Voltage"] * gx["ChargeCurrentLimit"],
     )
 

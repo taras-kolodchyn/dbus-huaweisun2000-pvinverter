@@ -316,6 +316,8 @@ Extended Shadow records include read-only timing fields under `/Diagnostics/Shad
 
 Grid calculations require a new PV and meter pair and a GX observation within a common three-second window. A repeated evaluation may retain the last decision without advancing a rise hold. Incomplete or inconsistent new timestamps invalidate a replay pair. Older recordings use meter time for the PV observation and the original GX time. They cannot recover missing fractions, poll starts or intervening decisions. Inspect `quality.stale_reasons` for expired, future, invalid, repeated or misaligned observations. Older stale records count as `unclassified`. The keys in `quality.limit_mismatch_reasons` give the recorded and replayed limiter reasons in that order.
 
+See [Compare two saved days](docs/offline-checks.md#compare-two-saved-days) for a before-and-after summary of replay agreement, generating time, timing and trial exclusions.
+
 #### Investigate grid export
 
 Run [shadow_export.py](tools/shadow_export.py) on a completed local recording. Supply the saved trial directory whenever a trial took control during the capture.
@@ -582,6 +584,8 @@ A private temporary file holds the initial registers, target, timer and release 
 Both simulations run offline. They install no watchdog on the GX. Matching numbers alone cannot establish ownership on real equipment. These models cannot validate grid protection, off-grid operation or behavior on a specific firmware.
 
 #### Analyze a local daylight trial
+
+For a 90-second trial with up to three attempts, use the [whole-day evidence check and chart](docs/offline-checks.md#check-the-90-second-trial). An individual attempt cannot establish whether earlier attempts were cleared to retry.
 
 The analyzer detects the trial from files in a local copy. Keep captures from different runs in separate directories outside the repository.
 
@@ -1271,6 +1275,8 @@ Default JSON includes separate PV shortfalls during disconnection and while onli
 With `--island-pv`, the model stops issuing commands but leaves Huawei producing as its modeled limit expires. Excess and unmet energy are reported separately with zero grid flow. This stress case omits frequency response, voltage, protection and generator operation. It cannot establish whether an island remains stable or how production firmware will behave.
 
 ### Home model with extended Shadow Mode import
+
+To fit the Quattro model from observed AC and DC flows and check its errors on later segments, see [Calibrate the house model](docs/offline-checks.md#calibrate-the-house-model).
 
 [house_twin.py](tools/house_twin.py) compares four policies in both Total and Per Phase. Each of the eight runs has its own battery state, inverter, limit and response history. The tool runs in memory with a local file or a synthetic day. It never connects to D-Bus, Modbus or a live recorder.
 
