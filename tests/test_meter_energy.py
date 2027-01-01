@@ -175,3 +175,24 @@ def test_history_is_bounded_and_keeps_january_first_in_leap_year():
         energy.observe(sample((start + timedelta(days=i)).isoformat(), i, 0))
     assert len(energy._days) == 370
     assert energy.select(4) and energy.reading() == Reading(365, 0)
+
+
+@pytest.mark.parametrize(
+    "period,points",
+    [
+        (6, [[100, 1, 1]]),
+        (1, [[100, -1, 2]]),
+        (1, [[100, 10, 20], [86410, 9, 30]]),
+        (1, [[100, 10, 20], [200, 20, 30]]),
+    ],
+)
+def test_corrupt_but_parseable_history_cannot_seed_today(tmp_path, period, points):
+    path = tmp_path / "history.json"
+    path.write_text(json.dumps(dict(version=1, source="A", period=period, days=points)))
+    energy = MeterEnergy(path, zone=UTC, source="A")
+    energy.observe(sample("2026-12-30T12:00", 20, 30))
+    assert energy.period == 0
+    assert energy.reading() == Reading(0, 0, True)
+    energy.observe(sample("2026-12-29T12:00", 22, 30))
+    energy.observe(sample("2026-12-30T12:30", 23, 31))
+    assert energy.reading() == Reading(3, 1, True)

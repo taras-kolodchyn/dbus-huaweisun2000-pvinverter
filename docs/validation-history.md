@@ -1,0 +1,64 @@
+# Driver validation history through d690eb9
+
+This archive preserves the results previously reported in [PR #12](https://github.com/taras-kolodchyn/dbus-huaweisun2000-pvinverter/pull/12). Counts and scenarios refer to the named revisions. Older tests include controls that have since been removed. Simulations describe offline behavior only. See the [local checks](../README.md#driver-coverage-and-mutation-tests) for the current procedure.
+
+## Rolling house replay
+
+d690eb90e83f · [Python CI](https://github.com/taras-kolodchyn/dbus-huaweisun2000-pvinverter/actions/runs/53170293706) · [CodeQL](https://github.com/taras-kolodchyn/dbus-huaweisun2000-pvinverter/actions/runs/53170289280)
+
+**2,149 tests passed** (+30), Python 3.15.3 and CI 3.12. Black, Flake8, diff, PyModbus 2.5.3 loopback, audit, install/uninstall, Compose and CodeQL passed. The CI report covered 2,350/2,545 statements (92.34%) in the reported driver modules. The local comparison with branch coverage uses the full `src` tree on Python 3.15.3 and has a different denominator.
+
+## Earlier verification
+
+CI, lint and diff checks passed. CodeQL and Python 3.12.16 checks started at 421 tests, with Python 3.15.3 added at 489 tests.
+
+|Commit|Tests|Checks|
+|---|---:|---|
+|61e91cb|2,119|Quattro fit, 42019, Shadow. [CI](https://github.com/taras-kolodchyn/dbus-huaweisun2000-pvinverter/actions/runs/53167431817) · [CodeQL](https://github.com/taras-kolodchyn/dbus-huaweisun2000-pvinverter/actions/runs/53167426771)|
+|8d467ff|2,057|Shadow timing, export and 32 house cases. [Python CI](https://github.com/taras-kolodchyn/dbus-huaweisun2000-pvinverter/actions/runs/53152603029) · [CodeQL](https://github.com/taras-kolodchyn/dbus-huaweisun2000-pvinverter/actions/runs/53152599169)|
+|20e4764|2,006|Batched FC03 reads, 25 Docker tests and 8 isolated beta22 runs. [Python CI](https://github.com/taras-kolodchyn/dbus-huaweisun2000-pvinverter/actions/runs/53130079864) · [CodeQL](https://github.com/taras-kolodchyn/dbus-huaweisun2000-pvinverter/actions/runs/53130076719)|
+|e23d7b8|1,964|Cloud and configuration checks. Grouping cut four commands to two, saving 2–4 s with restart delays.|
+|e799a2c|1,913|Calibration recovered 100 W/s down and 50 W/s up at nominal 150 W/s. Beta22 confirmed 3/3.|
+|630c81b|1,863|Timed ESS, 18 Dongle tests, private D-Bus and house replay with sender checks|
+|97d341d|1,819|Read-only power panel and interrupted D-Bus updates|
+|e3996f0|1,792|Smart Dongle latency, 23 Docker integration tests|
+|209ca9f|1,757|Restart journal, AC/DC balance and 42019 replay|
+|9d273f3|1,675|GX settings backup, upgrade and rollback rehearsal|
+|0c1cca8|1,621|Automatic event replay and byte-identical synthetic day scan|
+|db2deaf|1,595|Owner restart, client conflicts, ambiguous limits and writer replacement|
+|3707c22|1,554|22 integrations, home replay and preflight|
+|178e74d|1,498|22 integrations and house replay|
+|5e41bd3|1,461|22 integrations, identical 40k-run summary and 12 worst traces|
+|3c8ed41|1,424|22 integrations, 24 forecast pairs and 24 mixed traces matched|
+|65b149a|1,374|22 integrations, 24 traces and four steps matched|
+|2bd5277|1,333|1,000 load/phase cases, 22 integrations|
+|f28b624|1,292|21 Dongle checks, 120 timer, 22 telemetry and 440 regression runs matched|
+|99b715c|1,237|16 Dongle checks, 440 traces matched|
+|6a19dfd|1,213|Two controller runs, identical timer/replay JSON|
+|d5463c8|1,174|19-case sweeps matched on both versions, 754 CSV pairs|
+|e77785f|1,104|754 CSV matches (700 faults, 30 frequency, 24 reconnect)|
+|7540e27|995|240 events, 8 house and 16 BMS runs, 30 kW fallback at 58 s|
+|9b654cd|849|Placement, stale inputs, load loss, phase margins, 2k seeds. 32 runs (14 pairs, four unloaded) hit 30 kW at 58 s|
+|4683ca5|764|Load loss, stale/conflicting data, 60 s retries, 7,500 ticks, five timers. 22 fallbacks at 58 s. No limit calls in monitoring|
+|18b7a9a|685|Private bus, three Quattros, PID, balance, SOC, read-only feedback, 58 s fallback|
+|92d5706|674|Seven Dongle checks and [ten controller runs](https://github.com/taras-kolodchyn/dbus-huaweisun2000-pvinverter/pull/12#victron-solar-inverter-controller-compatibility)|
+|a592fce|658|64 CSV cases matched on both versions, identical 90-row and day JSON|
+|f09a9bf|635|Seven Dongle checks, PyModbus 2.5.3, D-Bus, shell, [probe and capture](https://github.com/taras-kolodchyn/dbus-huaweisun2000-pvinverter/pull/12#huawei-readiness-and-24-hour-capture-on-cerbo-gx)|
+|6b38a4a|598|PyModbus, D-Bus, MPPT pair, BMS, VE.Bus, 11,950 W at zero flow/50 W target, read-only paths, disconnect, one FC03/pair|
+|ea8c8e4|560|PyModbus, 12 home summaries, 34,560 minute samples, both modes|
+|ca07735|538|PyModbus, seven Dongle checks, D-Bus. 1,200 deadlines met, five timers, two expiry models, 1–5 s reads, 3–5 s confirmations|
+|d4c6e92|489|PyModbus, D-Bus signals, zero/repeated/invalid calls, link loss, recovery, refusal. 96 baselines and three 68-point traces matched|
+|ded1a35|469|90 AC coupling cases, 54 timing variants, 5k balance/charge checks|
+|c7230e7|421|Watchdog, PyModbus, D-Bus, five timers, two expiry models, 80 ESS and 50 single trials. Audit, install/uninstall, Compose|
+|58d5577|330|D-Bus, read-only meter, both languages, blocked reads, recovery, no controls/network|
+
+## Additional historical checks
+
+- [685584b](https://github.com/taras-kolodchyn/dbus-huaweisun2000-pvinverter/actions/runs/52743394160) CI, CodeQL, lint, diff, 331 tests. D-Bus covered six buttons, missed/late releases, repeats and invalid inputs.
+- [1d793e7](https://github.com/taras-kolodchyn/dbus-huaweisun2000-pvinverter/actions/runs/52728048557) Audit, coverage, install/uninstall, Compose, 331 tests on 3.12/3.15, lint, shell, diff. PyModbus 2.5.3 mismatches, late exceptions, reconnect. README replay at `36495a0`.
+- D-Bus renewed repeated `SetValue`, verified `GetValue` and rejected invalid/unverified requests.
+- 1,440 cases (8 scenarios × 2 expiry modes × 5 read delays × 3 ramps × 2 ceilings × 3 ack delays). No blind commands, ceiling breaches, duplicate releases or continuation after refusal/conflict. 18 traces matched (9 × 2 gradients).
+- All 41,725 commands in 1,000 sequences respected independent ceilings and ESS deadlines.
+- Docker lifecycle and D-Bus covered six periods, visibility, history, ten cards and balance. Huawei −1,050 W became +1,050 W with −250 W L3, 5,800 W PV and lifetime +555.45 kWh. `switch:101` assigned with `switch:100` reserved.
+- Three meter blocks matched all 66 probe values and units. Fixtures synthetic.
+- 30 kW model, 300 W step. 5,401 W requested, 5,400 W applied. Last request 50 s, capped fallback 9,000 W at 110 s.

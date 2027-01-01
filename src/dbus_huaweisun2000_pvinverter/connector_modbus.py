@@ -1,15 +1,17 @@
-import logging
-import time
-from typing import Optional
+"""Collect read-only SUN2000 samples with block and register fallbacks."""
 
-from dbus.mainloop.glib import DBusGMainLoop
+from __future__ import annotations
+
+import logging
+import math
+import time
+from collections.abc import Callable, Iterator, Mapping
+from typing import Any, NotRequired, TypedDict
 
 from . import config
 from .metrics import DIRECT_REGISTER_METRICS
-from .sun2000_modbus import datatypes
-from .settings import HuaweiSUN2000Settings
-from .sun2000_modbus import inverter
-from .sun2000_modbus import registers
+from .pv_metrics import Measurement, ac_summary, energy_summary, pv_summary
+from .sun2000_modbus import datatypes, inverter, registers
 
 LOG = logging.getLogger(__name__)
 
@@ -21,7 +23,29 @@ _SINGLE_PHASE_MODEL_MARKERS = ("-L1",)
 _THREE_PHASE_MODEL_MARKERS = ("-M0", "-M1", "-M2", "-M3", "-M5", "-MB0", "-MAP0")
 
 
-def _build_pv_string_specs():
+Register = registers.InverterEquipmentRegister
+Batch = dict[str, Any]
+
+
+class ReadGroup(TypedDict):
+    start: int
+    end: int
+    registers: dict[str, Register]
+    refresh_interval_s: NotRequired[float]
+    optional_key: NotRequired[str]
+
+
+class IdentityField(TypedDict):
+    name: str
+    register: Register
+    default: str | int
+    formatted: NotRequired[bool]
+
+
+StringSpec = tuple[str, str, Register, Register]
+
+
+def _build_pv_string_specs() -> tuple[tuple[StringSpec, ...], dict[str, Register]]:
     specs = []
     range_registers = {}
     for index in range(1, 25):
@@ -40,7 +64,7 @@ def _build_pv_string_specs():
 
 
 _PV_STRING_SPECS, _PV_RANGE_REGISTERS = _build_pv_string_specs()
-_LEGACY_MAIN_DATA_RANGE = {
+_LEGACY_MAIN_DATA_RANGE: ReadGroup = {
     "start": 32064,
     "end": 32085,
     "registers": {
@@ -57,7 +81,7 @@ _LEGACY_MAIN_DATA_RANGE = {
     },
 }
 _DEVICE_STATUS = registers.InverterEquipmentRegister.DeviceStatus
-_MAIN_DATA_RANGE = {
+_MAIN_DATA_RANGE: ReadGroup = {
     "start": _LEGACY_MAIN_DATA_RANGE["start"],
     "end": _DEVICE_STATUS.value.address,
     "registers": {
@@ -65,7 +89,7 @@ _MAIN_DATA_RANGE = {
         "_device_status": _DEVICE_STATUS,
     },
 }
-_PV_INPUT_DATA_RANGE = {
+_PV_INPUT_DATA_RANGE: ReadGroup = {
     "start": 32016,
     "end": 32063,
     "optional_key": "_pv_inputs",
@@ -76,7 +100,7 @@ _LIVE_COMBINED_DATA_RANGE = {
     "start": _PV_INPUT_DATA_RANGE["start"],
     "end": _MAIN_DATA_RANGE["end"],
 }
-_AUXILIARY_DATA_RANGES = (
+_AUXILIARY_DATA_RANGES: tuple[ReadGroup, ...] = (
     {
         "start": 30075,
         "end": 30076,
@@ -117,7 +141,7 @@ _AUXILIARY_DATA_RANGES = (
         },
     },
 )
-_STATIC_DATA_SPECS = (
+_STATIC_DATA_SPECS: tuple[IdentityField, ...] = (
     {
         "name": "Model",
         "register": registers.InverterEquipmentRegister.Model,
@@ -168,7 +192,7 @@ _STATIC_DATA_SPECS = (
 )
 
 
-def normalize_phase_type(value) -> Optional[str]:
+def normalize_phase_type(value: object) -> str | None:
     if value is None:
         return None
 
@@ -182,7 +206,7 @@ def normalize_phase_type(value) -> Optional[str]:
     return None
 
 
-def infer_phase_type(model, override=None) -> str:
+def infer_phase_type(model: object, override: str | None = None) -> str:
     normalized_override = normalize_phase_type(override)
     if normalized_override is not None:
         return normalized_override
@@ -208,30 +232,25 @@ def infer_phase_type(model, override=None) -> str:
     return PHASE_TYPE_UNKNOWN
 
 
-def safe_int(val, default=0):
-    try:
-        return int(val)
-    except (TypeError, ValueError):
-        if val is not None:
-            LOG.warning("Modbus value is invalid: %s, using %s", val, default)
+def safe_float(val: Any, default: float | None = 0.0) -> float | None:
+    if val is None or isinstance(val, bool):
         return default
-
-
-def safe_float(val, default=0.0):
     try:
-        return float(val)
-    except (TypeError, ValueError):
-        if val is not None:
-            LOG.warning("Modbus value is invalid: %s, using %s", val, default)
+        number = float(val)
+    except (TypeError, ValueError, OverflowError):
+        LOG.warning("Modbus value is invalid: %s, using %s", val, default)
         return default
+    return number if math.isfinite(number) else default
 
 
-def _clean_static_string(value, default):
+def _clean_static_string(value: object, default: str) -> str:
     normalized = str(value or "").replace("\0", "").strip()
     return normalized or default
 
 
-def _decode_range_register(payload, start_address, register):
+def _decode_range_register(
+    payload: bytes, start_address: int, register: Register
+) -> Any:
     offset = (register.value.address - start_address) * 2
     length = register.value.quantity * 2
     if offset < 0 or offset + length > len(payload):
@@ -245,7 +264,7 @@ def _decode_range_register(payload, start_address, register):
     return raw_value / register.value.gain
 
 
-def _victron_status_code(status):
+def _victron_status_code(status: int | None) -> int:
     """Map Huawei 32089 to the Victron pvinverter /StatusCode enum."""
     if status == 0x0100:
         return 0  # Starting
@@ -260,65 +279,31 @@ def _victron_status_code(status):
     return 99  # No equivalent Victron state, including test and inspection modes
 
 
-state1Readable = {
-    1: "standby",
-    2: "grid connected",
-    4: "grid connected normaly",
-    8: "grid connection with derating due to power rationing",
-    16: (
-        "grid connection with derating due to internal causes of the solar " "inverter"
-    ),
-    32: "normal stop",
-    64: "stop due to faults",
-    128: "stop due to power",
-    256: "shutdown",
-    512: "spot check",
-}
-state2Readable = {
-    1: "locking status (0:locked;1:unlocked)",
-    2: "pv connection stauts (0:disconnected;1:conncted)",
-    4: "grid connected normaly",
-    8: "grid connection with derating due to power rationing",
-    16: (
-        "grid connection with derating due to internal causes of the solar " "inverter"
-    ),
-    32: "normal stop",
-    64: "stop due to faults",
-    128: "stop due to power",
-    256: "shutdown",
-    512: "spot check",
-}
-state3Readable = {
-    1: "off-grid(0:on-grid;1:off-grid",
-    2: "off-grid-switch(0:disable;1:enable)",
-}
-alert1Readable = {1: "", 2: ""}
-
-
 class ModbusDataCollector2000Delux:
     def __init__(
         self,
-        host=config.DEFAULT_MODBUS_HOST,
-        port=config.DEFAULT_MODBUS_PORT,
-        modbus_unit=config.DEFAULT_MODBUS_UNIT,
-        power_correction_factor=config.DEFAULT_POWER_CORRECTION_FACTOR,
-        inverter_factory=inverter.Sun2000,
-        time_fn=time.monotonic,
-    ):
+        host: str = config.DEFAULT_MODBUS_HOST,
+        port: int = config.DEFAULT_MODBUS_PORT,
+        modbus_unit: int = config.DEFAULT_MODBUS_UNIT,
+        power_correction_factor: float = config.DEFAULT_POWER_CORRECTION_FACTOR,
+        inverter_factory: Callable[..., inverter.Sun2000] = inverter.Sun2000,
+        time_fn: Callable[[], float] = time.monotonic,
+    ) -> None:
+        self.power_sample_valid = False
         self.invSun2000 = inverter_factory(
             host=host, port=port, modbus_unit=modbus_unit
         )
         self.power_correction_factor = power_correction_factor
         self._phase_divisor = 3  # default to three-phase; may be updated later
-        self._phase_type: Optional[str] = None
-        self._disabled_optional_keys = set()
+        self._phase_type: str | None = None
+        self._disabled_optional_keys: set[str] = set()
         self._main_range = _MAIN_DATA_RANGE
-        self._rejected_combined_ends = set()
-        self._auxiliary_group_cache = {}
-        self._auxiliary_group_updated_at = {}
+        self._rejected_combined_ends: set[int] = set()
+        self._auxiliary_group_cache: dict[tuple[int, int], Batch] = {}
+        self._auxiliary_group_updated_at: dict[tuple[int, int], float] = {}
         self._time_fn = time_fn
 
-    def set_phase_type(self, phase_type: Optional[str]):
+    def set_phase_type(self, phase_type: str | None) -> None:
         """Adjust per-phase calculations based on inverter topology."""
         self._phase_type = phase_type
         normalized_phase_type = normalize_phase_type(phase_type)
@@ -328,10 +313,10 @@ class ModbusDataCollector2000Delux:
             self._phase_divisor = 1
 
     @staticmethod
-    def _group_cache_key(group):
+    def _group_cache_key(group: ReadGroup) -> tuple[int, int]:
         return (group["start"], group["end"])
 
-    def _read_range_group(self, group):
+    def _read_range_group(self, group: ReadGroup) -> Batch:
         optional_key = group.get("optional_key")
         cache_key = self._group_cache_key(group)
         cached_values = self._auxiliary_group_cache.get(cache_key)
@@ -340,7 +325,9 @@ class ModbusDataCollector2000Delux:
         if optional_key in self._disabled_optional_keys:
             return dict(cached_values or {})
 
-        if self._can_reuse_cached_group(group, cached_values):
+        if cached_values is not None and self._can_reuse_cached_group(
+            group, cached_values
+        ):
             return dict(cached_values)
 
         try:
@@ -382,7 +369,9 @@ class ModbusDataCollector2000Delux:
         self._cache_group_values(group, values)
         return values
 
-    def _can_reuse_cached_group(self, group, cached_values):
+    def _can_reuse_cached_group(
+        self, group: ReadGroup, cached_values: Batch | None
+    ) -> bool:
         refresh_interval = group.get("refresh_interval_s")
         if refresh_interval is None or cached_values is None:
             return False
@@ -393,12 +382,14 @@ class ModbusDataCollector2000Delux:
         )
 
     @staticmethod
-    def _build_group_read_kwargs(group, cached_values):
+    def _build_group_read_kwargs(
+        group: ReadGroup, cached_values: Batch | None
+    ) -> dict[str, int]:
         if group.get("refresh_interval_s") is not None and cached_values is not None:
             return {"retries": 1, "retry_delay": 0}
         return {}
 
-    def _cache_group_values(self, group, values):
+    def _cache_group_values(self, group: ReadGroup, values: Batch) -> None:
         if group.get("refresh_interval_s") is None or not values:
             return
 
@@ -406,7 +397,9 @@ class ModbusDataCollector2000Delux:
         self._auxiliary_group_cache[cache_key] = dict(values)
         self._auxiliary_group_updated_at[cache_key] = self._time_fn()
 
-    def _decode_group_payload(self, group, payload, *, payload_start):
+    def _decode_group_payload(
+        self, group: ReadGroup, payload: bytes, *, payload_start: int
+    ) -> Batch:
         values = {}
         for key, register in group["registers"].items():
             try:
@@ -421,7 +414,7 @@ class ModbusDataCollector2000Delux:
                 )
         return values
 
-    def _read_live_batch_values(self):
+    def _read_live_batch_values(self) -> Batch:
         pv_cached_values = self._auxiliary_group_cache.get(
             self._group_cache_key(_PV_INPUT_DATA_RANGE)
         )
@@ -479,7 +472,7 @@ class ModbusDataCollector2000Delux:
         batch_values.update(self._read_range_group(_PV_INPUT_DATA_RANGE))
         return batch_values
 
-    def _read_device_status(self, batch_values):
+    def _read_device_status(self, batch_values: Batch) -> int | None:
         key = "_device_status"
         if key in self._disabled_optional_keys:
             return None
@@ -499,7 +492,9 @@ class ModbusDataCollector2000Delux:
         # The common decoder divides by gain even for the U16 enum (gain 1).
         return int(value) if value is not None else None
 
-    def _disable_optional_key(self, optional_key, group, err):
+    def _disable_optional_key(
+        self, optional_key: str, group: Mapping[str, object], err: Exception
+    ) -> None:
         if optional_key in self._disabled_optional_keys:
             return
         self._disabled_optional_keys.add(optional_key)
@@ -510,13 +505,17 @@ class ModbusDataCollector2000Delux:
             err,
         )
 
-    def _read_register_value(self, key, register, batch_values):
+    def _read_register_value(
+        self, key: str, register: Register, batch_values: Batch
+    ) -> Any:
         if key in batch_values:
             return batch_values[key]
         return self.invSun2000.read(register)
 
-    def _read_daily_energy_wh(self, batch_values):
-        last_error = None
+    def _read_daily_energy_wh(
+        self, batch_values: Batch
+    ) -> tuple[float | None, Exception | None]:
+        last_error: Exception | None = None
         realtime_key = "_daily_energy_realtime"
         legacy_key = "_daily_energy_legacy"
 
@@ -539,7 +538,7 @@ class ModbusDataCollector2000Delux:
                 last_error = err
             except inverter.InvalidResponseError:
                 raise
-            except Exception as err:  # pragma: no cover - depends on hardware
+            except Exception as err:
                 last_error = err
 
         try:
@@ -550,7 +549,7 @@ class ModbusDataCollector2000Delux:
             )
         except inverter.InvalidResponseError:
             raise
-        except Exception as err:  # pragma: no cover - depends on hardware
+        except Exception as err:
             return None, err if last_error is None else last_error
 
         daily_yield_kwh = safe_float(daily_yield_raw, None)
@@ -558,212 +557,64 @@ class ModbusDataCollector2000Delux:
             return None, last_error
         return round(daily_yield_kwh * 1000.0, 1), last_error
 
-    def _iter_pv_string_measurements(self, batch_values):
+    def _string_value(self, key: str, register: Register, batch: Batch) -> float | None:
+        try:
+            return safe_float(self._read_register_value(key, register, batch), None)
+        except inverter.InvalidResponseError:
+            raise
+        except Exception:
+            return None
+
+    def _iter_pv_string_measurements(self, batch: Batch) -> Iterator[Measurement]:
         if _PV_INPUT_DATA_RANGE["optional_key"] in self._disabled_optional_keys:
-            return []
+            return
+        for vk, ik, voltage, current in _PV_STRING_SPECS:
+            yield self._string_value(vk, voltage, batch), self._string_value(
+                ik, current, batch
+            )
 
-        measurements = []
-        for (
-            voltage_key,
-            current_key,
-            voltage_register,
-            current_register,
-        ) in _PV_STRING_SPECS:
-            try:
-                voltage = safe_float(
-                    self._read_register_value(
-                        voltage_key,
-                        voltage_register,
-                        batch_values,
-                    ),
-                    None,
-                )
-            except inverter.InvalidResponseError:
-                raise
-            except Exception:
-                voltage = None
-
-            try:
-                current = safe_float(
-                    self._read_register_value(
-                        current_key,
-                        current_register,
-                        batch_values,
-                    ),
-                    None,
-                )
-            except inverter.InvalidResponseError:
-                raise
-            except Exception:
-                current = None
-
-            if voltage is None and current is None:
-                continue
-            measurements.append((voltage, current))
-
-        return measurements
-
-    def _derive_pv_metrics(self, data, batch_values):
-        pv_voltage_sum = 0.0
-        pv_current_sum = 0.0
-        positive_voltages = []
-
-        for voltage, current in self._iter_pv_string_measurements(batch_values):
-            if voltage is not None and voltage > 0:
-                positive_voltages.append(voltage)
-            if (
-                voltage is not None
-                and voltage > 0
-                and current is not None
-                and current > 0
-            ):
-                pv_voltage_sum += voltage * current
-                pv_current_sum += current
-
-        pv_voltage = None
-        if pv_current_sum > 0:
-            pv_voltage = round(pv_voltage_sum / pv_current_sum, 1)
-        elif positive_voltages:
-            pv_voltage = round(sum(positive_voltages) / len(positive_voltages), 1)
-
-        dc_power = safe_float(data.get("/Dc/Power"), None)
-        if pv_voltage not in (None, 0):
-            if dc_power is not None:
-                pv_current = round(dc_power / pv_voltage, 1)
-            elif pv_current_sum > 0:
-                pv_current = round(pv_current_sum, 1)
-            else:
-                pv_current = None
-        else:
-            pv_current = None
-
-        data["/Pv/V"] = pv_voltage
-        data["/Pv/I"] = pv_current
-        data["/Yield/Power"] = dc_power
-        data["/Dc/0/Voltage"] = pv_voltage
-        data["/Dc/0/Current"] = pv_current
-
-    def _collect_batch_values(self):
+    def _collect_batch_values(self) -> Batch:
         batch_values = self._read_live_batch_values()
         for group in _AUXILIARY_DATA_RANGES:
             batch_values.update(self._read_range_group(group))
         return batch_values
 
-    def _populate_energy_metrics(self, data, batch_values):
-        energy_forward_raw = self._read_register_value(
-            "_energy_forward",
-            registers.InverterEquipmentRegister.AccumulatedEnergyYield,
-            batch_values,
+    def _add_summaries(self, data: Batch, batch: Batch) -> None:
+        lifetime = self._read_register_value(
+            "_energy_forward", Register.AccumulatedEnergyYield, batch
         )
-        energy_forward = safe_float(energy_forward_raw, 0.0)
-        data["/Ac/Energy/Forward"] = energy_forward
-        if self._phase_divisor == 3:
-            per_phase_energy = round(energy_forward / 3.0, 2)
-            data["/Ac/L1/Energy/Forward"] = per_phase_energy
-            data["/Ac/L2/Energy/Forward"] = per_phase_energy
-            data["/Ac/L3/Energy/Forward"] = per_phase_energy
-        else:
-            per_phase_energy = round(energy_forward, 2)
-            data["/Ac/L1/Energy/Forward"] = per_phase_energy
-            data["/Ac/L2/Energy/Forward"] = 0.0
-            data["/Ac/L3/Energy/Forward"] = 0.0
-
-        daily_yield_wh, last_error = self._read_daily_energy_wh(batch_values)
-
-        if daily_yield_wh is None:
-            if last_error is not None:
-                LOG.warning("Could not read DailyEnergyYield: %s", last_error)
-            data["/Ac/Energy/Today"] = None
-            data["/Ac/L1/Energy/Today"] = None
-            data["/Ac/L2/Energy/Today"] = None
-            data["/Ac/L3/Energy/Today"] = None
-            return
-
-        data["/Ac/Energy/Today"] = daily_yield_wh
-        if self._phase_divisor == 3:
-            per_phase_today = round(daily_yield_wh / 3.0, 1)
-            data["/Ac/L1/Energy/Today"] = per_phase_today
-            data["/Ac/L2/Energy/Today"] = per_phase_today
-            data["/Ac/L3/Energy/Today"] = per_phase_today
-        else:
-            data["/Ac/L1/Energy/Today"] = daily_yield_wh
-            data["/Ac/L2/Energy/Today"] = 0.0
-            data["/Ac/L3/Energy/Today"] = 0.0
-
-    def _populate_ac_summary_metrics(self, data, batch_values):
-        data["/Ac/NumberOfPhases"] = self._phase_divisor
-
-        if self._phase_divisor == 1:
-            data["/Ac/Voltage"] = safe_float(data.get("/Ac/L1/Voltage"), None)
-        else:
-            voltages = [
-                safe_float(data.get("/Ac/L1/Voltage"), None),
-                safe_float(data.get("/Ac/L2/Voltage"), None),
-                safe_float(data.get("/Ac/L3/Voltage"), None),
-            ]
-            valid_voltages = [v for v in voltages if v not in (None, 0.0)]
-            data["/Ac/Voltage"] = (
-                round(sum(valid_voltages) / len(valid_voltages), 1)
-                if valid_voltages
-                else None
-            )
-
-        currents = [
-            safe_float(data.get("/Ac/L1/Current"), None),
-            safe_float(data.get("/Ac/L2/Current"), None),
-            safe_float(data.get("/Ac/L3/Current"), None),
-        ]
-        if any(c is not None for c in currents):
-            data["/Ac/Current"] = round(sum(c or 0.0 for c in currents), 1)
-        else:
-            data["/Ac/Current"] = None
-
-        freq = safe_float(
-            self._read_register_value(
-                "_grid_frequency",
-                registers.InverterEquipmentRegister.GridFrequency,
-                batch_values,
-            ),
-            None,
+        today, error = self._read_daily_energy_wh(batch)
+        if today is None and error is not None:
+            LOG.warning("Could not read DailyEnergyYield: %s", error)
+        data.update(
+            energy_summary(safe_float(lifetime) or 0.0, today, self._phase_divisor)
         )
-        data["/Ac/L1/Frequency"] = freq
-        data["/Ac/L2/Frequency"] = freq
-        data["/Ac/L3/Frequency"] = freq
 
-        cosphi = safe_float(
-            self._read_register_value(
-                "_power_factor",
-                registers.InverterEquipmentRegister.PowerFactor,
-                batch_values,
+        frequency = self._read_register_value(
+            "_grid_frequency", Register.GridFrequency, batch
+        )
+        factor = self._read_register_value("_power_factor", Register.PowerFactor, batch)
+        data.update(
+            ac_summary(
+                data,
+                self._phase_divisor,
+                safe_float(frequency, None),
+                safe_float(factor) or 0.0,
+                self.power_correction_factor,
             )
         )
-        data["/Ac/L1/Power"] = (
-            cosphi
-            * float(data["/Ac/L1/Voltage"])
-            * float(data["/Ac/L1/Current"])
-            * self.power_correction_factor
-        )
-        data["/Ac/L2/Power"] = (
-            cosphi
-            * float(data["/Ac/L2/Voltage"])
-            * float(data["/Ac/L2/Current"])
-            * self.power_correction_factor
-        )
-        data["/Ac/L3/Power"] = (
-            cosphi
-            * float(data["/Ac/L3/Voltage"])
-            * float(data["/Ac/L3/Current"])
-            * self.power_correction_factor
+        data.update(
+            pv_summary(self._iter_pv_string_measurements(batch), data["/Dc/Power"])
         )
 
-    def getData(self):
+    def getData(self) -> Batch | None:
         self.power_sample_valid = False
         # The connect() method internally checks whether there's already a connection
         if not self.invSun2000.connect():
             LOG.error("Connection error Modbus TCP")
             return None
 
-        data = {}
+        data: Batch = {}
         batch_values = self._collect_batch_values()
 
         measured_power = True
@@ -774,12 +625,8 @@ class ModbusDataCollector2000Delux:
                 # Preserve the existing UI fallback, but never model it as measured.
                 measured_power = False
             data[path] = spec["initial"] if value is None else value
-        self.power_sample_valid = measured_power
 
-        self._populate_energy_metrics(data, batch_values)
-        self._populate_ac_summary_metrics(data, batch_values)
-        self._derive_pv_metrics(data, batch_values)
-
+        self._add_summaries(data, batch_values)
         status = self._read_device_status(batch_values)
         data["/Diagnostics/DeviceStatus"] = status
         data["/StatusCode"] = _victron_status_code(status)
@@ -790,9 +637,11 @@ class ModbusDataCollector2000Delux:
                 status, f"Unknown status 0x{status:04X}"
             )
         )
+        # No partial sample can arm the read-only probe or Shadow Mode.
+        self.power_sample_valid = measured_power
         return data
 
-    def getStaticData(self, phase_type_override=None):
+    def getStaticData(self, phase_type_override: str | None = None) -> Batch | None:
         """
         Collects static information from the inverter using Modbus TCP.
         Returns a dictionary with keys such as SN, ModelID, Model, FirmwareVersion,
@@ -803,9 +652,11 @@ class ModbusDataCollector2000Delux:
             LOG.error("Connection error Modbus TCP")
             return None
 
-        data = {}
+        data: Batch = {}
 
-        def safe_read(register, name, default, formatted=False):
+        def safe_read(
+            register: Register, name: str, default: str | int, formatted: bool = False
+        ) -> Any:
             try:
                 value = (
                     self.invSun2000.read_formatted(register)
@@ -849,26 +700,17 @@ class ModbusDataCollector2000Delux:
         return data
 
 
-# Just for testing
 if __name__ == "__main__":
+    from dbus.mainloop.glib import DBusGMainLoop
+    from .settings import HuaweiSUN2000Settings
+
     DBusGMainLoop(set_as_default=True)
     settings = HuaweiSUN2000Settings()
-    inverter = inverter.Sun2000(
+    device = inverter.Sun2000(
         host=settings.get("modbus_host"),
         port=settings.get("modbus_port"),
         modbus_unit=settings.get("modbus_unit"),
     )
-    inverter.connect()
-    if inverter.isConnected():
-
-        attrs = (
-            getattr(registers.InverterEquipmentRegister, name)
-            for name in dir(registers.InverterEquipmentRegister)
-        )
-        datata = dict()
-        for f in attrs:
-            if isinstance(f, registers.InverterEquipmentRegister):
-                datata[f.name] = inverter.read_formatted(f)
-
-        for k, v in datata.items():
-            print(f"{k}: {v}")
+    if device.connect():
+        for field in sorted(Register, key=lambda item: item.name):
+            print(f"{field.name}: {device.read_formatted(field)}")

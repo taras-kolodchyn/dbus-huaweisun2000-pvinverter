@@ -548,3 +548,49 @@ def test_mismatched_tid_retries_on_new_socket(monkeypatch):
     client._open = True
     assert inverter.read_raw_value(make_register()) == 0
     assert client.connect_calls == client.close_calls == 1
+
+
+def test_busy_reply_never_disables_an_optional_register(monkeypatch):
+    clients = install_fake_client(
+        monkeypatch, read_results=[FakeErrorResponse(exception_code=6)]
+    )
+    device = inv.Sun2000("test.invalid", wait=0, retries=1)
+    assert device.connect()
+    assert device.connect()
+    assert clients[0].connect_calls == 1
+    with pytest.raises(inv.ModbusResponseError) as error:
+        device.read_range(40125, quantity=1)
+    assert error.value.exception_code == 6
+    assert not isinstance(error.value, inv.UnsupportedRegisterError)
+
+
+def test_malformed_pdu_invalidates_socket_before_following_poll(monkeypatch):
+    clients = install_fake_client(
+        monkeypatch,
+        read_results=[Raised(IndexError("truncated")), FakeResponse(b"\x00\x2a")],
+    )
+    device = inv.Sun2000("test.invalid", wait=0, retries=1)
+    assert device.connect()
+    with pytest.raises(inv.InvalidResponseError):
+        device.read(make_register())
+    assert not clients[0].is_socket_open()
+    assert device.connect()
+    assert device.read_formatted(make_register()) == 42
+
+
+def test_transport_teardown_errors_do_not_hide_last_failed_read(monkeypatch):
+    clients = install_fake_client(
+        monkeypatch,
+        close_error=OSError("socket closed"),
+        read_results=[FakeModbusIOException("first"), FakeModbusIOException("last")],
+    )
+    device = inv.Sun2000("test.invalid", wait=0, retries=2, retry_delay=0)
+    assert device.connect()
+
+    def fail_connect():
+        raise OSError("link down")
+
+    clients[0].connect = fail_connect
+    with pytest.raises(FakeModbusIOException, match="last"):
+        device.read(make_register())
+    assert len(clients[0].read_calls) == 2

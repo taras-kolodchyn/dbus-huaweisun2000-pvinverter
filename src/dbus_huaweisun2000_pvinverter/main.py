@@ -1,26 +1,18 @@
 #!/usr/bin/env python3
 
-"""
-A class to put a simple service on the dbus, according to victron standards, with
-constantly updating paths. See example usage below. It is used to generate dummy data
-for other processes that rely on the dbus. See files in dbus_vebus_to_pvinverter/test
-and dbus_vrm/test for other usage examples.
+"""Publish SUN2000 measurements and read-only diagnostics on Venus D-Bus."""
 
-To change a value while testing, without stopping your dummy script and changing its
-initial value, write to the dummy data via the dbus. See example.
-
-https://github.com/victronenergy/dbus_vebus_to_pvinverter/tree/master/test
-"""
+from __future__ import annotations
 
 import logging
 import os
 import platform
 import sys
 import time
-from collections import deque
+from collections.abc import Callable, Mapping
 from concurrent.futures import ThreadPoolExecutor
 from functools import partial
-from typing import Dict, Optional
+from typing import Any, TypeVar
 
 from gi.repository import GLib
 from dbus.mainloop.glib import DBusGMainLoop
@@ -35,7 +27,9 @@ from . import (
 )
 from .victron_reader import VictronReader
 from .meter_energy import MeterEnergy, STATE_FILE
+from .formatters import FORMATTERS
 from .metrics import SERVICE_METRICS
+from .polling import PollState
 from .settings import HuaweiSUN2000Settings
 from .smart_meter import FIELDS as METER_FIELDS, SmartMeterMonitor, empty_snapshot
 from . import config
@@ -58,6 +52,8 @@ except ModuleNotFoundError:  # pragma: no cover - exercised only on target hardw
         ) from err
 
 LOG = logging.getLogger(__name__)
+Sample = dict[str, Any]
+T = TypeVar("T")
 SMART_METER_ROOT = "/Diagnostics/SmartMeter/"
 
 
@@ -65,7 +61,7 @@ class _RuntimeNoiseFilter(logging.Filter):
     NOISY_MESSAGES = {"start update", "end update"}
     NOISY_PREFIXES = ("set /",)
 
-    def filter(self, record):
+    def filter(self, record: logging.LogRecord) -> bool:
         message = record.getMessage()
         if record.name == "root" and (
             message in self.NOISY_MESSAGES
@@ -75,7 +71,7 @@ class _RuntimeNoiseFilter(logging.Filter):
         return True
 
 
-def _is_missing_static_metadata(value):
+def _is_missing_static_metadata(value: object) -> bool:
     if value is None:
         return True
 
@@ -85,16 +81,18 @@ def _is_missing_static_metadata(value):
     return False
 
 
-def _normalize_product_id(model_id):
+def _normalize_product_id(model_id: Any) -> int:
     try:
         product_id = int(float(model_id))
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return 0
 
     return product_id if product_id > 0 else 0
 
 
-def _normalize_hardware_version(hardware_version, partnumber):
+def _normalize_hardware_version(
+    hardware_version: str | None, partnumber: str
+) -> str | None:
     if _is_missing_static_metadata(hardware_version):
         if not _is_missing_static_metadata(partnumber):
             return partnumber
@@ -104,61 +102,69 @@ def _normalize_hardware_version(hardware_version, partnumber):
 class DbusSun2000Service:
     def __init__(
         self,
-        servicename,
-        settings,
-        paths,
-        data_connector,
-        serialnumber="X",
-        partnumber="X",
-        productname="Huawei Sun2000 PV-Inverter",
-        firmware_version="1.0",
-        software_version="",
-        hardware_version="0",
-        model_id=0,
-        phase_type="Unknown",
+        servicename: str,
+        settings: HuaweiSUN2000Settings,
+        paths: Mapping[str, Sample],
+        data_connector: ModbusDataCollector2000Delux,
+        serialnumber: str = "X",
+        partnumber: str = "X",
+        productname: str = "Huawei Sun2000 PV-Inverter",
+        firmware_version: str = "1.0",
+        software_version: str = "",
+        hardware_version: str | None = "0",
+        model_id: int = 0,
+        phase_type: str = "Unknown",
         *,
-        service_factory=VeDbusService,
-        timeout_add=GLib.timeout_add,
-        read_executor=None,
-    ):
+        service_factory: Callable[..., Any] = VeDbusService,
+        timeout_add: Callable[[int, Callable[[], bool]], Any] = GLib.timeout_add,
+        read_executor: ThreadPoolExecutor | None = None,
+    ) -> None:
         self._dbusservice = service_factory(servicename, register=False)
         self._settings = settings
-        self._paths = paths
         self._data_connector = data_connector
         self._service_name = servicename
-        self._update_interval_ms = max(int(settings.get("update_time_ms")), 100)
-        self._idle_update_interval_ms = max(
-            self._update_interval_ms,
-            min(
-                max(
-                    self._update_interval_ms
-                    * config.ADAPTIVE_POLLING_IDLE_INTERVAL_MULTIPLIER,
-                    config.ADAPTIVE_POLLING_IDLE_MIN_UPDATE_TIME_MS,
-                ),
-                config.ADAPTIVE_POLLING_IDLE_MAX_UPDATE_TIME_MS,
-            ),
-        )
-        self._offline_min_update_interval_ms = max(
-            self._update_interval_ms,
-            config.ADAPTIVE_POLLING_OFFLINE_MIN_UPDATE_TIME_MS,
-        )
-        self._offline_max_update_interval_ms = max(
-            self._offline_min_update_interval_ms,
-            config.ADAPTIVE_POLLING_OFFLINE_MAX_UPDATE_TIME_MS,
-        )
         self._timeout_add = timeout_add
-        self._failure_count = 0
-        self._idle_cycle_count = 0
-        self._polling_mode = "active"
-        self._last_update: Optional[float] = None
-        self._successful_update_count = 0
-        self._failed_update_count = 0
-        self._latency_samples = deque(maxlen=10)
-
-        logging.debug(
-            "%s /DeviceInstance = %d" % (servicename, settings.get_vrm_instance())
+        self._poll = PollState(max(int(settings.get("update_time_ms")), 100))
+        self._add_identity(
+            serialnumber,
+            partnumber,
+            productname,
+            firmware_version,
+            software_version,
+            hardware_version,
+            model_id,
+            phase_type,
         )
+        self._add_measurements(paths)
+        meter_mode = settings.get("smart_meter")
+        self._add_diagnostics(meter_mode)
+        language = self._add_panel(meter_mode)
+        self._dbusservice.register()
+        if meter_mode == config.SMART_METER_INDICATORS:
+            self._start_indicators(service_factory, serialnumber, language)
 
+        # Keep the panel and the independent freshness check alive during retries.
+        responsive = any(
+            x is not None for x in (self._indicators, self._gx_reader, self._probe)
+        )
+        self._read_executor = read_executor if responsive else None
+        if self._gx_reader is not None:
+            self._poll_victron()
+            self._timeout_add(2000, self._poll_victron)
+        self._schedule_next_update(self._poll.interval_ms)
+
+    def _add_identity(
+        self,
+        serialnumber: str,
+        partnumber: str,
+        productname: str,
+        firmware_version: str,
+        software_version: str,
+        hardware_version: str | None,
+        model_id: int,
+        phase_type: str,
+    ) -> None:
+        settings = self._settings
         # Create the management objects, as specified in the ccgx dbus-api document
         self._dbusservice.add_path("/Mgmt/ProcessName", __file__)
         self._dbusservice.add_path(
@@ -187,17 +193,37 @@ class DbusSun2000Service:
         self._dbusservice.add_path("/Info/PhaseType", phase_type)
         self._dbusservice.add_path("/Connected", 1, writeable=True)
 
-        # Create the mandatory objects
+        self._dbusservice.add_path("/Role", "pvinverter")
+        self._dbusservice.add_path(
+            "/Position",
+            settings.get("position"),
+            writeable=True,
+            onchangecallback=self._handlechangedvalue,
+        )  # 0 = AC-In 1, 1 = AC-Out, 2 = AC-In 2
+        self._dbusservice.add_path("/Serial", serialnumber)
+        self._dbusservice.add_path("/Part", partnumber)
+        self._dbusservice.add_path("/ErrorCode", 0)
+        self._dbusservice.add_path("/StatusCode", None)
+
+    def _add_measurements(self, paths: Mapping[str, Sample]) -> None:
         self._dbusservice.add_path("/Latency", None)
-        self._dbusservice.add_path("/Diagnostics/PollingMode", self._polling_mode)
-        self._dbusservice.add_path("/Diagnostics/SuccessCount", 0)
-        self._dbusservice.add_path("/Diagnostics/FailureCount", 0)
-        self._dbusservice.add_path("/Diagnostics/ConsecutiveFailures", 0)
-        self._dbusservice.add_path("/Diagnostics/LatencyAverage", None)
-        self._dbusservice.add_path("/Diagnostics/LastUpdateTimestamp", None)
         self._dbusservice.add_path("/Diagnostics/DeviceStatus", None)
+        for path, initial in self._poll.diagnostics().items():
+            self._dbusservice.add_path(path, initial)
+        for _path, _settings in paths.items():
+            self._dbusservice.add_path(
+                _path,
+                _settings["initial"],
+                gettextcallback=_settings.get("textformat", lambda p, v: v),
+                writeable=_path not in ("/Ac/StatusCode", "/Status"),
+                onchangecallback=self._handlechangedvalue,
+            )
+
+    def _add_diagnostics(self, meter_mode: int | None) -> None:
+        settings = self._settings
+        data_connector = self._data_connector
         self._smart_meter = None
-        self._indicators = None
+        self._indicators: meter_indicators.MeterIndicators | None = None
         self._shadow = None
         self._victron = self._gx_reader = None
         self._probe = None
@@ -209,7 +235,6 @@ class DbusSun2000Service:
                 self._dbusservice.add_path(
                     power_readiness.ROOT + name, value, writeable=False
                 )
-        meter_mode = settings.get("smart_meter")
         if meter_mode in (1, config.SMART_METER_INDICATORS):
             self._smart_meter = SmartMeterMonitor(data_connector.invSun2000.read_range)
             for name, value in empty_snapshot("waiting").items():
@@ -235,28 +260,9 @@ class DbusSun2000Service:
                 bus = getattr(settings, "dbus_conn", None)
                 if hasattr(bus, "call_async"):
                     self._gx_reader = VictronReader(bus)
-        self._dbusservice.add_path("/Role", "pvinverter")
-        self._dbusservice.add_path(
-            "/Position",
-            settings.get("position"),
-            writeable=True,
-            onchangecallback=self._handlechangedvalue,
-        )  # 0 = AC Input, 1 = AC-Out 1, AC-Out 2
-        self._dbusservice.add_path("/Serial", serialnumber)
-        self._dbusservice.add_path("/Part", partnumber)
-        self._dbusservice.add_path("/ErrorCode", 0)
-        self._dbusservice.add_path("/UpdateIndex", 0)
-        self._dbusservice.add_path("/StatusCode", None)
 
-        for _path, _settings in paths.items():
-            self._dbusservice.add_path(
-                _path,
-                _settings["initial"],
-                gettextcallback=_settings.get("textformat", lambda p, v: v),
-                writeable=_path not in ("/Ac/StatusCode", "/Status"),
-                onchangecallback=self._handlechangedvalue,
-            )
-
+    def _add_panel(self, meter_mode: int | None) -> str | None:
+        settings = self._settings
         self._panel_inputs = None
         language = None
         preview = self._shadow is not None or self._probe is not None
@@ -279,51 +285,47 @@ class DbusSun2000Service:
                 self._dbusservice.add_path(
                     power_panel.ROOT + name, value, writeable=False
                 )
-        self._dbusservice.register()
+        return language
 
-        if meter_mode == config.SMART_METER_INDICATORS:
-            try:
-                instance = settings.get_indicator_instance()
-                # The PV service already exports "/" on the default bus.
-                # Settings uses a private connection on the same D-Bus.
-                service = service_factory(
-                    meter_indicators.SERVICE_NAME,
-                    bus=settings.dbus_conn,
-                    register=False,
-                )
-                zone = settings.get_meter_timezone()
-                identity = (
-                    settings.get("modbus_host")
-                    if _is_missing_static_metadata(serialnumber)
-                    else serialnumber
-                )
-                energy = MeterEnergy(
-                    STATE_FILE,
-                    source=f"{identity}/{settings.get('modbus_unit')}/{zone}",
-                    zone=zone,
-                )
-                self._indicators = meter_indicators.MeterIndicators(
-                    service, instance, energy, language=language
-                )
-            except Exception:
-                LOG.exception("Smart Meter indicators unavailable, keeping diagnostics")
+    def _start_indicators(
+        self,
+        service_factory: Callable[..., Any],
+        serialnumber: str,
+        language: str | None,
+    ) -> None:
+        settings = self._settings
+        try:
+            instance = settings.get_indicator_instance()
+            # The PV service already exports "/" on the default bus.
+            # Settings uses a private connection on the same D-Bus.
+            service = service_factory(
+                meter_indicators.SERVICE_NAME,
+                bus=settings.dbus_conn,
+                register=False,
+            )
+            zone = settings.get_meter_timezone()
+            identity = (
+                settings.get("modbus_host")
+                if _is_missing_static_metadata(serialnumber)
+                else serialnumber
+            )
+            energy = MeterEnergy(
+                STATE_FILE,
+                source=f"{identity}/{settings.get('modbus_unit')}/{zone}",
+                zone=zone,
+            )
+            self._indicators = meter_indicators.MeterIndicators(
+                service, instance, energy, language=language
+            )
+        except Exception:
+            LOG.exception("Smart Meter indicators unavailable, keeping diagnostics")
 
-        # Keep the panel and the independent freshness check alive during retries.
-        responsive = any(
-            x is not None for x in (self._indicators, self._gx_reader, self._probe)
-        )
-        self._read_executor = read_executor if responsive else None
-        if self._gx_reader is not None:
-            self._poll_victron()
-            self._timeout_add(2000, self._poll_victron)
-        self._schedule_next_update(self._update_interval_ms)
-
-    def _on_gui_language(self, language):
+    def _on_gui_language(self, language: str | None) -> None:
         self._refresh_panel(language=language)
         if self._indicators is not None:
             self._indicators.set_language(language)
 
-    def _refresh_panel(self, **changes):
+    def _refresh_panel(self, **changes: Any) -> None:
         if self._panel_inputs is None:
             return
         try:
@@ -341,76 +343,12 @@ class DbusSun2000Service:
             self._panel = None
             LOG.exception("Could not refresh power control diagnostics")
 
-    def _schedule_next_update(self, delay_ms):
+    def _schedule_next_update(self, delay_ms: int) -> None:
         self._timeout_add(max(int(delay_ms), 100), self._update)
 
-    @staticmethod
-    def _coerce_watts(value):
-        try:
-            return abs(float(value))
-        except (TypeError, ValueError):
-            return None
-
-    def _is_idle_sample(self, meter_data: Dict[str, object]) -> bool:
-        power_keys = ("/Ac/Power", "/Dc/Power", "/Yield/Power")
-        observed_values = []
-        for key in power_keys:
-            watts = self._coerce_watts(meter_data.get(key))
-            if watts is None:
-                continue
-            observed_values.append(watts)
-
-        if not observed_values:
-            return False
-
-        return max(observed_values) < config.ADAPTIVE_POLLING_IDLE_POWER_THRESHOLD_W
-
-    def _set_polling_mode(self, mode: str, delay_ms: int):
-        if mode == self._polling_mode:
-            return
-
-        self._polling_mode = mode
-        LOG.info(
-            "Polling mode for %s changed to %s (%dms)",
-            self._service_name,
-            mode,
-            delay_ms,
-        )
-
-    def _resolve_offline_delay_ms(self) -> int:
-        return min(
-            self._offline_min_update_interval_ms
-            * (2 ** max(self._failure_count - 1, 0)),
-            self._offline_max_update_interval_ms,
-        )
-
-    def _resolve_next_delay_ms(self, meter_data: Dict[str, object]) -> int:
-        if self._is_idle_sample(meter_data):
-            self._idle_cycle_count += 1
-            if self._idle_cycle_count >= config.ADAPTIVE_POLLING_IDLE_CONFIRM_CYCLES:
-                self._set_polling_mode("idle", self._idle_update_interval_ms)
-                return self._idle_update_interval_ms
-        else:
-            self._idle_cycle_count = 0
-
-        self._set_polling_mode("active", self._update_interval_ms)
-        return self._update_interval_ms
-
-    def _update_diagnostics(self, service_paths):
-        service_paths["/Diagnostics/PollingMode"] = self._polling_mode
-        service_paths["/Diagnostics/SuccessCount"] = self._successful_update_count
-        service_paths["/Diagnostics/FailureCount"] = self._failed_update_count
-        service_paths["/Diagnostics/ConsecutiveFailures"] = self._failure_count
-        service_paths["/Diagnostics/LastUpdateTimestamp"] = self._last_update
-        if self._latency_samples:
-            service_paths["/Diagnostics/LatencyAverage"] = round(
-                sum(self._latency_samples) / len(self._latency_samples),
-                1,
-            )
-        else:
-            service_paths["/Diagnostics/LatencyAverage"] = None
-
-    def _read(self, operation, on_result):
+    def _read(
+        self, operation: Callable[[], T], on_result: Callable[[Callable[[], T]], None]
+    ) -> None:
         # Pass a callable so both paths raise read errors in the same handler.
         # D-Bus, history, language and period changes stay on the GLib thread.
         if self._read_executor is None:
@@ -419,104 +357,89 @@ class DbusSun2000Service:
         future = self._read_executor.submit(operation)
         future.add_done_callback(lambda done: GLib.idle_add(on_result, done.result))
 
-    def _update(self):
+    def _update(self) -> bool:
         self._read(
             self._data_connector.getData, partial(self._finish_pv, time.monotonic())
         )
         return False
 
-    def _finish_pv(self, start, result):
-        next_delay_ms = self._update_interval_ms
-        meter_data = None
-        with self._dbusservice as s:
+    @staticmethod
+    def _write_diagnostics(paths: Any, state: PollState) -> None:
+        for path, value in state.diagnostics().items():
+            paths[path] = value
 
-            try:
-                meter_data = result()
+    def _publish_pv(self, sample: Sample, latency: float) -> PollState:
+        pending = self._poll.success(sample, time.time(), latency)
+        with self._dbusservice as paths:
+            for path, value in sample.items():
+                if path in paths:
+                    paths[path] = value
+            paths["/Latency"] = latency
+            paths["/Connected"] = 1
+            if "/Ac/StatusCode" in paths:
+                paths["/Ac/StatusCode"] = sample.get("/StatusCode")
+            message = sample.get("status_message")
+            if message or ("/Status" in paths and paths["/Status"]):
+                paths["/Status"] = message or ""
+            self._write_diagnostics(paths, pending)
+        return pending
 
-                if meter_data is None:
-                    raise RuntimeError("Modbus returned no data")
+    def _publish_failure(self, error: Exception) -> PollState:
+        failed = self._poll.failure()
+        LOG.warning(
+            "Update failed for %s (failure #%d, retry in %.1fs): %s",
+            self._service_name,
+            failed.consecutive,
+            failed.delay_ms / 1000,
+            error,
+        )
+        try:
+            with self._dbusservice as paths:
+                paths["/Connected"] = 0
+                paths["/StatusCode"] = None
+                paths["/Diagnostics/DeviceStatus"] = None
+                if "/Ac/StatusCode" in paths:
+                    paths["/Ac/StatusCode"] = None
+                paths["/Status"] = f"Update failed: {error}"[:80]
+                self._write_diagnostics(paths, failed)
+        except Exception:
+            # A broken D-Bus connection must not swallow the next poll.
+            LOG.exception("Could not publish offline status")
+        return failed
 
-                updated_paths = 0
-                for path, value in meter_data.items():
-                    if path not in s:
-                        LOG.debug("Ignoring unexpected datapoint %s", path)
-                        continue
-                    s[path] = value
-                    updated_paths += 1
-
-                # increment UpdateIndex - to show that new data is available (and wrap)
-                s["/UpdateIndex"] = (s["/UpdateIndex"] + 1) % 256
-
-                # update lastupdate vars
-                self._last_update = time.time()
-                latency_ms = round((time.monotonic() - start) * 1000, 1)
-                self._latency_samples.append(latency_ms)
-                self._successful_update_count += 1
-                s["/Latency"] = latency_ms
-                s["/Connected"] = 1
-                if "/Ac/StatusCode" in s:
-                    s["/Ac/StatusCode"] = meter_data.get("/StatusCode")
-                status_message = meter_data.get("status_message")
-                if status_message:
-                    s["/Status"] = status_message
-                else:
-                    try:
-                        if s["/Status"]:
-                            s["/Status"] = ""
-                    except KeyError:
-                        pass
-
-                if self._failure_count > 0:
-                    LOG.info(
-                        (
-                            "Recovered %s after %d failed update(s); applied "
-                            "%d datapoints in %.1fms"
-                        ),
-                        self._service_name,
-                        self._failure_count,
-                        updated_paths,
-                        latency_ms,
-                    )
-                else:
-                    LOG.debug(
-                        "Updated %s with %d datapoints in %.1fms",
-                        self._service_name,
-                        updated_paths,
-                        latency_ms,
-                    )
-
-                self._failure_count = 0
-                next_delay_ms = self._resolve_next_delay_ms(meter_data)
-                self._update_diagnostics(s)
-
-            except Exception as e:
-                self._failure_count += 1
-                self._failed_update_count += 1
-                self._idle_cycle_count = 0
-                next_delay_ms = self._resolve_offline_delay_ms()
-                self._set_polling_mode("offline", next_delay_ms)
-                backoff_seconds = next_delay_ms / 1000.0
-                s["/Connected"] = 0
-                s["/StatusCode"] = None
-                s["/Diagnostics/DeviceStatus"] = None
-                if "/Ac/StatusCode" in s:
-                    s["/Ac/StatusCode"] = None
-                s["/Status"] = f"Update failed: {e}"[:80]
-                self._update_diagnostics(s)
-                LOG.warning(
-                    "Update failed for %s (failure #%d, retry in %.1fs): %s",
+    def _finish_pv(self, start: float, result: Callable[[], Sample | None]) -> None:
+        previous = self._poll
+        try:
+            meter_data = result()
+            if meter_data is None:
+                raise RuntimeError("Modbus returned no data")
+            latency = round((time.monotonic() - start) * 1000, 1)
+            self._poll = self._publish_pv(meter_data, latency)
+        except Exception as error:
+            meter_data = None
+            self._poll = self._publish_failure(error)
+        else:
+            if previous.consecutive:
+                LOG.info(
+                    "Recovered %s after %d failed update(s)",
                     self._service_name,
-                    self._failure_count,
-                    backoff_seconds,
-                    e,
+                    previous.consecutive,
                 )
-                LOG.debug("Update traceback for %s", self._service_name, exc_info=e)
+            LOG.debug("Updated %s in %.1fms", self._service_name, latency)
 
+        next_delay_ms = self._poll.delay_ms
+        if self._poll.mode != previous.mode:
+            LOG.info(
+                "Polling mode for %s changed to %s (%dms)",
+                self._service_name,
+                self._poll.mode,
+                next_delay_ms,
+            )
         # Commit PV first. Count meter time towards the polling interval but
         # don't start another cycle until this one has released the socket.
         if self._panel_inputs is not None:
             self._refresh_panel(
-                watts=None if self._failure_count else meter_data.get("/Ac/MaxPower")
+                watts=meter_data.get("/Ac/MaxPower") if meter_data else None
             )
         due = None
         if self._read_executor is None and self._probe is None:
@@ -526,42 +449,49 @@ class DbusSun2000Service:
         if self._smart_meter is not None:
             self._read(
                 partial(
-                    self._smart_meter.poll, inverter_connected=self._failure_count == 0
+                    self._smart_meter.poll,
+                    inverter_connected=self._poll.consecutive == 0,
                 ),
                 partial(self._finish_meter, meter_data, start, due),
             )
-        elif self._probe is not None:
-            self._poll_probe(meter_data, due)
+        elif self._probe is not None and due is not None:
+            self._poll_probe(self._probe, meter_data, due)
 
-    def _finish_meter(self, meter_data, start, due, result):
+    def _finish_meter(
+        self,
+        meter_data: Sample | None,
+        start: float,
+        due: float | None,
+        result: Callable[[], Sample | None],
+    ) -> None:
         try:
             snapshot = result()
             if snapshot is not None:
                 self._publish_smart_meter(snapshot)
-            if self._shadow is not None:
-                self._update_shadow(meter_data, snapshot, start)
+            self._update_shadow(meter_data, snapshot, start)
         except Exception:
             LOG.exception("Could not update Smart Meter diagnostics")
-            if self._shadow is not None:
-                self._update_shadow(meter_data, {"State": "read-error"}, start)
+            self._update_shadow(meter_data, {"State": "read-error"}, start)
         finally:
-            if self._probe is not None:
-                self._poll_probe(meter_data, due)
+            if self._probe is not None and due is not None:
+                self._poll_probe(self._probe, meter_data, due)
             elif due is not None:
                 self._schedule_next_update(round((due - time.monotonic()) * 1000))
 
-    def _poll_probe(self, pv, due):
+    def _poll_probe(
+        self, probe: power_readiness.PowerProbe, pv: Sample | None, due: float
+    ) -> None:
         rating = None
         if (
-            not self._failure_count
+            not self._poll.consecutive
             and pv
             and pv.get("/Diagnostics/DeviceStatus") in (512, 513)
             and getattr(self._data_connector, "power_sample_valid", True)
         ):
             rating = pv.get("/Ac/MaxPower")
-        self._read(partial(self._probe.poll, rating), partial(self._finish_probe, due))
+        self._read(partial(probe.poll, rating), partial(self._finish_probe, due))
 
-    def _finish_probe(self, due, result):
+    def _finish_probe(self, due: float, result: Callable[[], Sample | None]) -> None:
         try:
             row = result()
             if row is not None:
@@ -575,14 +505,18 @@ class DbusSun2000Service:
         finally:
             self._schedule_next_update(round((due - time.monotonic()) * 1000))
 
-    def _update_shadow(self, pv, snapshot, start):
+    def _update_shadow(
+        self, pv: Sample | None, snapshot: Sample | None, start: float
+    ) -> None:
+        if self._shadow is None:
+            return
         problem = "error"
         result = None
         try:
             # Bound skew from the beginning of the PV read, including retries.
             now = time.time()
             pv_time = now - (time.monotonic() - start)
-            if self._failure_count:
+            if self._poll.consecutive:
                 problem = "inverter-offline"
                 result = self._shadow.reset(problem)
             elif not getattr(self._data_connector, "power_sample_valid", True):
@@ -608,7 +542,9 @@ class DbusSun2000Service:
                 self._victron = victron_shadow.VictronShadow()
             self._refresh_victron()
 
-    def _poll_victron(self):
+    def _poll_victron(self) -> bool:
+        if self._gx_reader is None:
+            return False
         self._refresh_victron()
         try:
             self._gx_reader.poll(self._refresh_victron)
@@ -618,7 +554,9 @@ class DbusSun2000Service:
             self._refresh_victron()
         return True
 
-    def _refresh_victron(self):
+    def _refresh_victron(self) -> None:
+        if self._victron is None:
+            return
         try:
             sample = self._gx_reader.snapshot if self._gx_reader else None
             now = time.monotonic()
@@ -643,12 +581,12 @@ class DbusSun2000Service:
             data = victron_shadow.empty("error")
         self._refresh_panel(gx=data)
 
-    def _publish_shadow(self, result):
+    def _publish_shadow(self, result: Mapping[str, Any]) -> None:
         with self._dbusservice as s:
             for name, value in result.items():
                 s[power_shadow.ROOT + name] = value
 
-    def _publish_smart_meter(self, snapshot):
+    def _publish_smart_meter(self, snapshot: Sample) -> None:
         with self._dbusservice as s:
             for name, value in snapshot.items():
                 s[SMART_METER_ROOT + name] = value
@@ -658,11 +596,15 @@ class DbusSun2000Service:
             except Exception:
                 LOG.exception("Could not update Smart Meter indicators")
 
-    def _handlechangedvalue(self, path, value):
+    def _handlechangedvalue(self, path: str, value: Any) -> bool:
         if path == "/Position":
             try:
                 position = int(value)
-            except (TypeError, ValueError):
+                if isinstance(value, bool) or (
+                    not isinstance(value, str) and value != position
+                ):
+                    return False
+            except (TypeError, ValueError, OverflowError):
                 LOG.warning("Rejecting invalid position value: %r", value)
                 return False
 
@@ -685,11 +627,11 @@ class DbusSun2000Service:
         return True  # accept the change
 
 
-def exit_mainloop(mainloop):
+def exit_mainloop(mainloop: GLib.MainLoop) -> None:
     mainloop.quit()
 
 
-def _format_smart_meter(path, value):
+def _format_smart_meter(path: str, value: Any) -> str:
     if value is None:
         return "---"
     field = METER_FIELDS.get(path.removeprefix(SMART_METER_ROOT))
@@ -701,60 +643,7 @@ def _format_smart_meter(path, value):
     return str(value)
 
 
-def _format_kwh(p, v):
-    if v is None:
-        return None
-    return str(round(v, 2)) + " kWh"
-
-
-def _format_wh(p, v):
-    if v is None:
-        return None
-    return str(round(v, 1)) + " Wh"
-
-
-def _format_a(p, v):
-    if v is None:
-        return None
-    return str(round(v, 1)) + " A"
-
-
-def _format_w(p, v):
-    if v is None:
-        return None
-    return str(round(v, 1)) + " W"
-
-
-def _format_v(p, v):
-    if v is None:
-        return None
-    return str(round(v, 1)) + " V"
-
-
-def _format_hz(p, v):
-    if v is None:
-        return None
-    return f"{v:.4f}Hz"
-
-
-def _format_n(p, v):
-    if isinstance(v, int):
-        return f"{v:d}"
-    return str(v)
-
-
-FORMATTERS = {
-    "a": _format_a,
-    "hz": _format_hz,
-    "kwh": _format_kwh,
-    "n": _format_n,
-    "v": _format_v,
-    "w": _format_w,
-    "wh": _format_wh,
-}
-
-
-def _build_dbus_paths():
+def _build_dbus_paths() -> dict[str, Sample]:
     paths = {}
     for path, spec in SERVICE_METRICS.items():
         path_spec = {"initial": spec["initial"]}
@@ -765,11 +654,11 @@ def _build_dbus_paths():
     return paths
 
 
-def _is_unconfigured_host(host):
+def _is_unconfigured_host(host: object) -> bool:
     return str(host).strip() in config.UNCONFIGURED_MODBUS_HOSTS
 
 
-def main():
+def _configure_logging() -> None:
     handler = logging.StreamHandler()
     handler.addFilter(_RuntimeNoiseFilter())
     logging.basicConfig(
@@ -782,7 +671,9 @@ def main():
     logging.getLogger("pymodbus").setLevel(logging.WARNING)
     logging.getLogger("dbus").setLevel(logging.WARNING)
 
-    # Have a mainloop, so we can send/receive asynchronous calls to and from dbus
+
+def main() -> None:
+    _configure_logging()
     DBusGMainLoop(set_as_default=True)
 
     settings = HuaweiSUN2000Settings()
@@ -802,6 +693,17 @@ def main():
         f"'{settings.get('power_correction_factor')}'"
     )
 
+    modbus, staticdata = _discover(settings)
+    with ThreadPoolExecutor(max_workers=1, thread_name_prefix="modbus") as reads:
+        try:
+            _serve(settings, modbus, staticdata, reads)
+        except Exception:
+            LOG.exception("Error in main loop")
+
+
+def _discover(
+    settings: HuaweiSUN2000Settings,
+) -> tuple[ModbusDataCollector2000Delux, Sample]:
     while _is_unconfigured_host(settings.get("modbus_host")):
         # This catches the initial setting and allows the service
         # to be installed without configuring it first
@@ -840,55 +742,53 @@ def main():
 
     modbus.set_phase_type(staticdata.get("PhaseType"))
 
-    # One worker for the single Modbus connection. It starts on first submit.
-    reads = ThreadPoolExecutor(max_workers=1, thread_name_prefix="modbus")
-    try:
-        logging.info("Starting up")
+    return modbus, staticdata
 
-        dbuspath = _build_dbus_paths()
 
-        DbusSun2000Service(
-            servicename="com.victronenergy.pvinverter.sun2000",
-            settings=settings,
-            paths=dbuspath,
-            productname=staticdata["Model"],
-            model_id=staticdata["ModelID"],
-            serialnumber=staticdata["SN"],
-            partnumber=staticdata["PN"],
-            firmware_version=staticdata["FirmwareVersion"],
-            software_version=staticdata["SoftwareVersion"],
-            hardware_version=staticdata["HardwareVersion"],
-            phase_type=staticdata.get("PhaseType", "Unknown"),
-            data_connector=modbus,
-            read_executor=reads,
-        )
+def _serve(
+    settings: HuaweiSUN2000Settings,
+    modbus: ModbusDataCollector2000Delux,
+    staticdata: Sample,
+    reads: ThreadPoolExecutor,
+) -> None:
+    logging.info("Starting up")
+    dbuspath = _build_dbus_paths()
+    DbusSun2000Service(
+        servicename="com.victronenergy.pvinverter.sun2000",
+        settings=settings,
+        paths=dbuspath,
+        productname=staticdata["Model"],
+        model_id=staticdata["ModelID"],
+        serialnumber=staticdata["SN"],
+        partnumber=staticdata["PN"],
+        firmware_version=staticdata["FirmwareVersion"],
+        software_version=staticdata["SoftwareVersion"],
+        hardware_version=staticdata["HardwareVersion"],
+        phase_type=staticdata.get("PhaseType", "Unknown"),
+        data_connector=modbus,
+        read_executor=reads,
+    )
+    logging.info(
+        "Connected to dbus, and switching over to GLib.MainLoop() " "(= event based)"
+    )
+    mainloop = GLib.MainLoop()
+    oneshot_env = os.getenv("DBUS_HUAWEISUN2000_ONESHOT")
+    if oneshot_env is not None:
+        try:
+            timeout_ms = max(int(oneshot_env), 100)
+        except ValueError:
+            timeout_ms = settings.get("update_time_ms") * 2
 
-        logging.info(
-            "Connected to dbus, and switching over to GLib.MainLoop() "
-            "(= event based)"
-        )
-        mainloop = GLib.MainLoop()
-        oneshot_env = os.getenv("DBUS_HUAWEISUN2000_ONESHOT")
-        if oneshot_env is not None:
-            try:
-                timeout_ms = max(int(oneshot_env), 100)
-            except ValueError:
-                timeout_ms = settings.get("update_time_ms") * 2
+        def stop_loop() -> bool:
+            logging.info(
+                "Oneshot mode active, stopping main loop after %d ms",
+                timeout_ms,
+            )
+            mainloop.quit()
+            return False
 
-            def stop_loop():
-                logging.info(
-                    "Oneshot mode active, stopping main loop after %d ms",
-                    timeout_ms,
-                )
-                mainloop.quit()
-                return False
-
-            GLib.timeout_add(timeout_ms, stop_loop)
-        mainloop.run()
-    except Exception as e:
-        logging.critical("Error at %s", "main", exc_info=e)
-    finally:
-        reads.shutdown()
+        GLib.timeout_add(timeout_ms, stop_loop)
+    mainloop.run()
 
 
 if __name__ == "__main__":

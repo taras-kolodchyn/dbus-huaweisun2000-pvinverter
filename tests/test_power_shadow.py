@@ -198,3 +198,29 @@ def test_configure_shadow_changes_only_local_setting(tmp_path, flag, key):
         f"-y com.victronenergy.settings /Settings/HuaweiSUN2000/{key} SetValue 1",
         f"-y com.victronenergy.settings /Settings/HuaweiSUN2000/{key} SetValue 0",
     ]
+
+
+def test_shadow_bounds_include_rated_output_and_expire_after_twelve_seconds():
+    from dbus_huaweisun2000_pvinverter.power_shadow import pv_problem
+
+    assert pv_problem(None, 1, 1) == "inverter-offline"
+    assert pv_problem(pv(30000), 100, 112) is None
+    assert pv_problem(pv(30001), 100, 112) == "invalid-power"
+    assert pv_problem(pv(), 100, 112.01) == "stale"
+    assert pv_problem(pv(), 0, 1) == "stale"
+    assert pv_problem({**pv(1), "/Ac/MaxPower": 1}, 1, 1) is None
+
+
+@pytest.mark.parametrize("total,delta", [(100, 5), (1000, 10)])
+def test_phase_mismatch_tolerance_and_direction(total, delta):
+    from dbus_huaweisun2000_pvinverter.power_shadow import meter_only
+
+    assert meter_only({"State": "offline"})["State"] == "offline"
+    sample = meter(100, (total, 0, 0))
+    sample["Power"] += delta
+    row = meter_only(sample)
+    assert row["State"] == "meter-only"
+    assert row["GridPower"] == -(total + delta)
+    sample["Power"] += 1
+    assert meter_only(sample)["State"] == "meter-mismatch"
+    assert meter_only(meter(100, (-300, 0, 50)))["GridPower"] == 250

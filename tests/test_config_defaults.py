@@ -256,3 +256,8 @@ def test_connection_settings_still_request_restart(monkeypatch):
         settings.set("shadow_mode", 1)
     with pytest.raises(SystemExit):
         settings.set("power_probe", 1)
+
+
+def test_numeric_and_invalid_log_levels():
+    assert config._resolve_log_level("30") == logging.WARNING
+    assert config._resolve_log_level("nonsense") == logging.INFO

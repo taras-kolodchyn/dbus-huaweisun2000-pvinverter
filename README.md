@@ -1531,6 +1531,36 @@ This procedure is specific to the site above. The [offline report](tools/venus_u
 
 4. See [CONTRIBUTING.md](CONTRIBUTING.md) for additional guidelines.
 
+### Driver coverage and mutation tests
+
+See the [validation history](docs/validation-history.md) for earlier results through `d690eb9`.
+
+Run these checks from the checkout with the development dependencies installed. The full suite uses loopback sockets for the Smart Dongle emulator. No GX login, inverter address, trial log or Shadow Mode recording is needed.
+
+```bash
+export PYTHONPATH="$PWD/src:$PWD/tools"
+reports="$(mktemp -d)"
+export COVERAGE_FILE="$reports/driver.coverage"
+python3.12 -m coverage run --branch --source=src -m pytest -q
+python3.12 -m coverage report --show-missing
+python3.12 -m coverage json -o "$reports/coverage.json"
+python3.12 tools/mutate_driver.py > "$reports/mutations.json"
+echo "$reports"
+```
+
+The coverage report combines statements and branches. For separate rates, use `covered_lines / num_statements` and `covered_branches / num_branches` under `totals` in the JSON. The scope is the installed driver source tree, excluding the offline tools and test fixtures.
+
+The [mutation plan](tools/mutate_driver.py) targets selected comparisons, boundary conditions, signs and multiplications in the driver. It checks each original test module before changing one operator at a time in a temporary copy. A failing test names the detected change in `killed_by`. A broken baseline, collection failure, skip or timeout invalidates the run. Unreviewed survivors cause a nonzero exit. Reviewed equivalents remain in the raw survivor count. The score describes only the selected mutations and cannot establish device safety.
+
+For an optional type check, install `mypy` in the development environment and run the following in Bash. The check permits missing platform bindings on machines without Venus OS.
+
+```bash
+python3.12 -m mypy --python-version 3.12 --ignore-missing-imports \
+  --follow-imports=silent --disallow-untyped-defs \
+  src/dbus_huaweisun2000_pvinverter/{main,formatters,polling,pv_metrics,connector_modbus}.py \
+  tools/mutate_driver.py
+```
+
 ### Docker playground
 
 Launch the simulator stack with:

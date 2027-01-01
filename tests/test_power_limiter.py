@@ -113,3 +113,12 @@ def test_events_use_monotonic_time(invalid):
 def test_invalid_configuration(options):
     with pytest.raises(ValueError):
         PowerLimiter(**{"max_watts": 30_000, **options})
+
+
+def test_second_increase_must_wait_for_its_own_hold_period():
+    limiter = PowerLimiter(30000, hold_seconds=10)
+    limiter.update(0, 1000)
+    limiter.update(1, 2000)
+    assert limiter.update(11, 2000) == Decision(2000, "raise", True)
+    assert limiter.update(25, 3000) == Decision(2000, "hold", False)
+    assert limiter.update(35, 3000) == Decision(3000, "raise", True)

@@ -191,3 +191,10 @@ def test_gx_failure_preserves_specific_diagnosis(code):
     row = sample(gx=dict(State="gx-unavailable", Reason=code))
     assert code in row["Reasons"].split(",")
     assert panel.message(code, "uk") in row["Blockers"]
+
+
+@pytest.mark.parametrize("source", ["island", "generator"])
+def test_non_grid_source_warns_even_while_state_changes(source):
+    row = sample(gx={"State": "recovering", "Mode": source})
+    assert source in row["Reasons"].split(",")
+    assert row["PowerControl"] == 0

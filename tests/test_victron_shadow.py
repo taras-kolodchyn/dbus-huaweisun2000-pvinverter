@@ -280,3 +280,31 @@ def test_polls_do_not_overlap_or_accept_late_replies():
     t = 5
     bus.respond([])
     assert events == [2, 3] and reader.snapshot is None
+
+
+def test_synchronous_gx_errors_complete_poll_without_retaining_old_values():
+    class LostBus:
+        def call_async(
+            self, service, path, interface, method, signature, args, ok, error, timeout
+        ):
+            if path == "/Dc/Battery/Soc":
+                ok(87.5)
+            else:
+                raise RuntimeError("transport closed")
+
+    reader = gx.VictronReader(LostBus(), lambda: 10)
+    reader.snapshot = (9, {"Hub": 4, "Voltage": 52})
+    done = []
+    reader.poll(lambda: done.append(reader.snapshot))
+    [(stamp, row)] = done
+    assert stamp == 10 and row["Soc"] == 87.5
+    assert row["Hub"] is None and row["Voltage"] is None
+
+
+def test_idle_and_unknown_hub_mode_withdraw_a_previous_limit():
+    model, live = ready()
+    assert live["Limit"] is not None
+    idle = step(model, 112, generation=0, fault="idle")
+    assert idle["Limit"] is None and idle["State"] == "idle"
+    unknown = step(model, 118, gx_sample(Hub4Mode=7))
+    assert unknown["Limit"] is None and unknown["State"] == "ess-unavailable"

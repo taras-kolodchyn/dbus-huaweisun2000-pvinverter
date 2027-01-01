@@ -1584,3 +1584,227 @@ def test_get_data_recovers_after_initial_connection_flap():
     assert second["/Ac/Power"] == 9000.0
     assert second["/Pv/V"] == 500.0
     assert holder["instance"].connect_calls == 2
+
+
+@pytest.mark.parametrize("bad", [float("nan"), float("inf"), True, "invalid"])
+def test_invalid_live_power_cannot_arm_shadow_or_probe(bad):
+    values = build_values()
+    values[registers.InverterEquipmentRegister.ActivePower] = bad
+    collector = cm.ModbusDataCollector2000Delux(
+        inverter_factory=lambda **_: FakeSun2000(values=values)
+    )
+    assert collector.getData()["/Ac/Power"] == 0
+    assert collector.power_sample_valid is False
+
+
+@pytest.mark.parametrize(
+    "name",
+    [
+        "DeviceStatus",
+        "DailyEnergyYieldRealtime",
+        "DailyEnergyYield",
+        "PV1Current",
+        "PV1Voltage",
+    ],
+)
+def test_desynchronization_late_in_cycle_invalidates_previous_sample(name):
+    class BrokenSocket(FakeSun2000):
+        fail = False
+
+        def read(self, register, **kwargs):
+            if self.fail:
+                if register.name == name:
+                    raise cm.inverter.InvalidResponseError("mismatched transaction")
+                if (
+                    name == "DailyEnergyYield"
+                    and register.name == "DailyEnergyYieldRealtime"
+                ):
+                    return None
+            return super().read(register, **kwargs)
+
+    client = BrokenSocket(values=build_values())
+    collector = cm.ModbusDataCollector2000Delux(inverter_factory=lambda **_: client)
+    assert collector.getData()["/Ac/Power"] == 9000
+    assert collector.power_sample_valid
+    client.fail = True
+    with pytest.raises(cm.inverter.InvalidResponseError):
+        collector.getData()
+    assert collector.power_sample_valid is False
+    client.fail = False
+    assert collector.getData()["/Ac/Power"] == 9000
+    assert collector.power_sample_valid
+
+
+@pytest.mark.parametrize("current,expected", [(4, 4.0), (None, None)])
+def test_dc_current_uses_string_current_if_dc_power_unavailable(current, expected):
+    from dbus_huaweisun2000_pvinverter.pv_metrics import pv_summary
+
+    result = pv_summary([(430, current), (0, 10), (None, None)], None)
+    assert result["/Pv/V"] == 430
+    assert result["/Pv/I"] == expected
+    assert result["/Dc/0/Current"] == expected
+    assert result["/Yield/Power"] is None
+
+
+def test_optional_string_and_daily_failures_do_not_zero_missing_energy():
+    r = registers.InverterEquipmentRegister
+
+    class Missing(FakeSun2000):
+        def read(self, register, **kwargs):
+            if register in (r.PV1Current, r.PV1Voltage, r.DailyEnergyYield):
+                raise TimeoutError("unavailable")
+            if register == r.DailyEnergyYieldRealtime:
+                raise cm.inverter.UnsupportedRegisterError(40562, 40563, None)
+            return super().read(register, **kwargs)
+
+    client = Missing(values=build_values())
+    collector = cm.ModbusDataCollector2000Delux(inverter_factory=lambda **_: client)
+    for _ in range(2):
+        data = collector.getData()
+        assert data["/Ac/Power"] == 9000
+        assert data["/Pv/V"] is None
+        assert data["/Ac/Energy/Forward"] == 123.45
+        for phase in ("", "L1/", "L2/", "L3/"):
+            assert data[f"/Ac/{phase}Energy/Today"] is None
+
+
+def test_rejected_legacy_power_block_is_not_a_valid_sample():
+    class Rejected(FakeSun2000):
+        def read_range(self, start, end_address, **kwargs):
+            raise cm.inverter.UnsupportedRegisterError(start, end_address, None)
+
+    collector = cm.ModbusDataCollector2000Delux(inverter_factory=Rejected)
+    for _ in range(2):
+        with pytest.raises(cm.inverter.UnsupportedRegisterError):
+            collector.getData()
+        assert collector.power_sample_valid is False
+
+
+def test_truncated_group_retries_missing_members_using_individual_reads():
+    class Partial(FakeSun2000):
+        def read_range(self, start, end_address, **kwargs):
+            if start == 32016:
+                raise cm.inverter.UnsupportedRegisterError(start, end_address, None)
+            return b"\x00\x00"
+
+    client = Partial(values=build_values())
+    collector = cm.ModbusDataCollector2000Delux(inverter_factory=lambda **_: client)
+    data = collector.getData()
+    assert data["/Ac/Power"] == 9000
+    assert data["/Pv/V"] is None
+    assert registers.InverterEquipmentRegister.PV1Voltage not in client.read_calls
+    assert registers.InverterEquipmentRegister.ActivePower in client.read_calls
+
+
+@pytest.mark.parametrize("override", ["AUTO", "wrong", ""])
+def test_unrecognized_override_still_detects_ktl(override):
+    assert cm.infer_phase_type("SUN2000-10KTL", override) == "Three-phase"
+
+
+def test_codec_bitfields_preserve_leading_zeroes_and_wire_order():
+    kind = datatypes.DataType
+    assert datatypes.decode(b"\x00\x81", kind.BITFIELD16) == "0000000010000001"
+    assert (
+        datatypes.decode(b"\x00\x00\x01\x00", kind.BITFIELD32) == "0" * 23 + "100000000"
+    )
+    assert datatypes.decode(b"\x00abc\xff\x00", kind.STRING) == "abc\ufffd"
+    assert datatypes.decode(b"\x01\x02", kind.MULTIDATA) == b"\x01\x02"
+    assert datatypes.encode(b"\x01\x02", kind.MULTIDATA) == b"\x01\x02"
+    with pytest.raises(ValueError):
+        datatypes.encode(b"\x01", kind.MULTIDATA)
+    with pytest.raises(ValueError):
+        datatypes.encode("M3", kind.STRING)
+    with pytest.raises(ValueError):
+        datatypes.decode(b"", None)
+
+
+def test_auxiliary_cache_refreshes_at_exact_deadline_and_retries_after_failure():
+    class Auxiliary(FakeSun2000):
+        attempts = 0
+
+        def read_range(self, start, end_address, **kwargs):
+            if start != 32106:
+                raise TimeoutError("fall back")
+            self.attempts += 1
+            if self.attempts == 2:
+                raise TimeoutError("missed refresh")
+            return (100 * self.attempts).to_bytes(4, "big")
+
+    client = Auxiliary(values=build_values())
+    now = 10
+    collector = cm.ModbusDataCollector2000Delux(
+        inverter_factory=lambda **_: client, time_fn=lambda: now
+    )
+    for now, energy, attempts in [(10, 1, 1), (19.99, 1, 1), (20, 1, 2), (20.01, 3, 3)]:
+        assert collector.getData()["/Ac/Energy/Forward"] == energy
+        assert client.attempts == attempts
+
+
+@pytest.mark.parametrize("phase,voltage", [("Single-phase", 220), ("Three-phase", 230)])
+def test_unequal_phases_apply_voltage_and_correction_individually(phase, voltage):
+    r = registers.InverterEquipmentRegister
+    values = build_values()
+    values.update(
+        {
+            r.PhaseAVoltage: 220,
+            r.PhaseCVoltage: 240,
+            r.PhaseACurrent: 1,
+            r.PhaseBCurrent: 2,
+            r.PhaseCCurrent: 3,
+            r.PowerFactor: 0.8,
+        }
+    )
+    client = FakeSun2000(values=values)
+    collector = cm.ModbusDataCollector2000Delux(
+        inverter_factory=lambda **_: client, power_correction_factor=0.5
+    )
+    collector.set_phase_type(phase)
+    sample = collector.getData()
+    assert sample["/Ac/Voltage"] == voltage
+    assert [sample[f"/Ac/L{i}/Power"] for i in (1, 2, 3)] == pytest.approx(
+        [88, 184, 288]
+    )
+    assert sample["/Ac/Current"] == 6
+
+
+def test_missing_daily_counters_stay_unknown_on_reconnect():
+    r = registers.InverterEquipmentRegister
+    client = FakeSun2000(
+        values={
+            **build_values(),
+            r.DailyEnergyYield: None,
+            r.DailyEnergyYieldRealtime: None,
+        }
+    )
+    collector = cm.ModbusDataCollector2000Delux(inverter_factory=lambda **_: client)
+    client.connect = lambda: False
+    assert collector.getStaticData() is None
+    client.connect = lambda: True
+    assert collector.getData()["/Ac/Energy/Today"] is None
+
+
+def test_invalid_response_cannot_be_hidden_by_previously_cached_energy():
+    class Desynced(FakeSun2000):
+        value = 100
+
+        def read_range(self, start, end_address, **kwargs):
+            if start != 32106:
+                raise TimeoutError("fall back")
+            if self.value is None:
+                raise cm.inverter.InvalidResponseError("transaction mismatch")
+            return self.value.to_bytes(4, "big")
+
+    client = Desynced(values=build_values())
+    now = 10
+    collector = cm.ModbusDataCollector2000Delux(
+        inverter_factory=lambda **_: client, time_fn=lambda: now
+    )
+    assert collector.getData()["/Ac/Energy/Forward"] == 1
+    now = 20
+    client.value = None
+    with pytest.raises(cm.inverter.InvalidResponseError):
+        collector.getData()
+    assert not collector.power_sample_valid
+    client.value = 200
+    assert collector.getData()["/Ac/Energy/Forward"] == 2
+    assert collector.power_sample_valid

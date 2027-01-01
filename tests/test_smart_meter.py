@@ -528,3 +528,9 @@ def test_one_read_per_sample_backoff_and_recovery(failure):
     clock.return_value = 65
     assert monitor.poll()["Power"] == -201
     assert read.call_count == 3
+
+
+def test_truncated_meter_block_reports_expected_and_received_byte_counts():
+    with pytest.raises(ValueError) as caught:
+        decode_meter(meter_block()[:-1])
+    assert "78" in str(caught.value) and "77" in str(caught.value)

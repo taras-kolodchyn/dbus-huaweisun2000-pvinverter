@@ -87,3 +87,25 @@ def test_bad_length_and_disconnect_clear_values():
     assert probe.poll(30000)["R40125/Value"] == 100
     assert probe.poll(None)["R40125/Value"] is None
     assert probe.poll(30000)["State"] == "scanning"
+
+
+def test_gradient_floor_and_sixty_second_timer_are_valid():
+    row = scan({**RAW, 42017: 100, 42019: 60})
+    assert row["State"] == "unverified"
+    assert row["R42017/Value"] == 0.1
+    assert row["R42019/Value"] == 60
+    assert "expiry-over-60s" not in row["Reasons"]
+
+
+@pytest.mark.parametrize(
+    "function,code,expected",
+    [(131, 2, "unsupported"), (131, 6, "read-error"), (134, 2, "read-error")],
+)
+def test_only_fc03_illegal_address_is_unsupported(function, code, expected):
+    error = RuntimeError()
+    error.function_code = function
+    error.exception_code = code
+    row = scan({**RAW, 42019: error})
+    assert row["R42019/Status"] == expected
+    assert row["R42019/Value"] is None
+    assert row["State"] == "blocked"
