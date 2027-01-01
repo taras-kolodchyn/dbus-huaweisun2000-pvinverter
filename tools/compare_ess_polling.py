@@ -10,7 +10,29 @@ from statistics import median
 import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from ess_dongle import POLICIES, TimedDongle  # noqa: E402
+from ess_dongle import GROUP_MS, POLICIES, TimedDongle  # noqa: E402
+from simulate_venus_ess import RAMP_MODES  # noqa: E402
+
+
+def staircase(gradient, mode, group_ms):
+    """Repeat four ESS cuts, scoring physical AC separately from 40126."""
+    requests = {0: 9000, 2000: 8950, 4000: 8900, 6000: 8850}
+    with closing(
+        TimedDongle(gradient=gradient, ramp_mode=mode, group_ms=group_ms)
+    ) as lab:
+        result = dict(gradient_pct_s=gradient, ramp_mode=mode, group_ms=group_ms)
+        for ms in range(0, 40001, 100):
+            now = 2000 + ms
+            lab.advance(now, defer_dispatch=ms in requests)
+            if ms in requests:
+                if not lab.request(requests[ms]):
+                    raise RuntimeError("Staircase request rejected")
+                lab.advance(now)
+            if ms == 8000:
+                result.update(readback_8s_w=lab.observed, ac_8s_w=lab.physical_w)
+            if lab.physical_w <= 8850:
+                result.setdefault("ac_target_ms", ms)
+        return dict(**result, commands=lab.commands, confirmed=lab.confirmed)
 
 
 def trial(policy, case, seed, gradient):
@@ -73,8 +95,21 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--seeds", type=int, default=100)
     parser.add_argument("--gradient", type=float, choices=(0.5, 5), default=5)
+    parser.add_argument(
+        "--staircase",
+        action="store_true",
+        help="Compare repeated cuts with and without grouping",
+    )
     args = parser.parse_args()
     try:
-        print(json.dumps(compare(args.seeds, args.gradient), allow_nan=False))
+        if args.staircase:
+            report = [
+                staircase(args.gradient, m, g)
+                for m in RAMP_MODES
+                for g in (0, GROUP_MS)
+            ]
+        else:
+            report = compare(args.seeds, args.gradient)
+        print(json.dumps(report, allow_nan=False))
     except ValueError as exc:
         parser.error(str(exc))

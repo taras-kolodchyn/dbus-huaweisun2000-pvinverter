@@ -29,6 +29,14 @@ def started(session, **options):
     return lab
 
 
+def measured_until(lab, end, *, solar_floor=11500):
+    """Separate synthetic site meter and irradiance channel at one hertz."""
+    for stamp in range((lab.now // 1000 + 1) * 1000, end + 1, 1000):
+        lab.advance(stamp)
+        lab.site_sample(stamp, lab.physical_w, solar_floor)
+    lab.advance(end)
+
+
 def test_register_confirmation_and_ac_settling_are_separate(session):
     lab = started(session)
     lab.advance(2400)
@@ -45,10 +53,10 @@ def test_reconnect_requires_independent_evidence_and_a_fresh_tighter_cut(
     session, fault
 ):
     lab = started(session, case=fault)
-    lab.advance(5400)
+    measured_until(lab, 5400)
     assert not lab.request(6000)
     assert lab.observed is None
-    lab.advance(17000)
+    measured_until(lab, 17000)
     assert lab.recovery == "matched"
     assert lab.device.writes == [9000]
     assert lab.summary()["confirmed"] == 0
@@ -90,9 +98,9 @@ def test_weak_sun_does_not_validate_a_lost_command(session):
 
 def test_slow_ramp_does_not_unlock_from_register_alone(session):
     lab = started(session, case="lost-ack", gradient=0.5)
-    lab.advance(18000)
+    measured_until(lab, 18000)
     assert lab.observed is None and not lab.request(0)
-    lab.advance(30000)
+    measured_until(lab, 30000)
     assert lab.recovery == "matched"
 
 
@@ -208,7 +216,7 @@ def test_no_fresh_pv_timestamp_for_cached_reads(session):
 def test_lost_raise_cannot_become_a_confirmed_cut():
     from ess_dongle import Intent, Reconciliation
 
-    check = Reconciliation(Intent(100, 3000, 4000, 7000))
+    check = Reconciliation(Intent(100, 3000, 4000, 7000), 30000, 1500)
     assert check.observe(5000, 4000, 3999) is None
     assert check.observe(6000, 4000, 3998) is None
 
@@ -216,9 +224,14 @@ def test_lost_raise_cannot_become_a_confirmed_cut():
 def test_two_recovery_samples_cannot_span_an_outage():
     from ess_dongle import Intent, Reconciliation
 
-    check = Reconciliation(Intent(100, 30000, 4000, 7000))
+    check = Reconciliation(Intent(100, 30000, 4000, 7000), 30000, 1500)
+    for t in range(1000, 5001, 1000):
+        check.site(t, max(4000, 7000 - t), 6900)
     assert check.observe(5000, 4000, 3999) is None
+    for t in range(6000, 25001, 1000):
+        check.site(t, 4000, 6900)
     assert check.observe(25000, 4000, 3998) is None
+    check.site(26000, 4000, 6900)
     assert check.observe(26000, 4000, 3998) == "matched"
 
 
@@ -233,7 +246,7 @@ def test_inflight_command_can_land_after_owner_loss_but_never_confirms(session):
 
 def test_after_recovery_foreign_writer_blocks_even_a_tighter_cut(session):
     lab = started(session, case="lost-ack")
-    lab.advance(12000)
+    measured_until(lab, 12000)
     assert lab.state == "cuts-only"
     lab.device.registers.inject("external-limit", 500)
     assert lab.request(3000)
@@ -273,7 +286,8 @@ def test_adaptive_slows_down_after_a_long_round_trip(session):
     lab = session(case="slow-read")
     lab.advance(1600)
     lab.load_drop()
-    lab.advance(5000)
+    # Six inventory reads and a limit read precede the 4 s PV reply.
+    lab.advance(5400)
     assert lab.interval >= 2000
     assert lab.summary()["sent"]["pv"] == 1
     lab.advance(20000)
@@ -292,8 +306,8 @@ def test_urgent_request_precedes_telemetry_due_at_the_same_time(session):
 
 
 def test_same_clock_gives_same_outcome_independent_of_tick_size(session):
-    a = started(session, case="jitter", seed=1)
-    b = started(session, case="jitter", seed=1)
+    a = started(session, case="jitter", seed=11)
+    b = started(session, case="jitter", seed=11)
     a.advance(20000)
     for tick in range(2000, 20000, 100):
         b.advance(tick)
@@ -331,6 +345,297 @@ def test_ambiguous_before_trip_is_never_duplicated(session):
     lab = started(session, case="lost-ack")
     lab.advance(2010)
     assert lab.request(0)
-    lab.advance(18000)
+    measured_until(lab, 18000)
     assert lab.state == "cuts-only"
     assert lab.device.writes == [9000]
+
+
+@pytest.mark.parametrize("sun", [8990, 8995, 9000])
+def test_cloud_at_target_cannot_unlock_a_stalled_cut(session, sun):
+    lab = started(session, case="stalled")
+    lab.advance(2500)
+    lab.device.registers.inject("sun", sun)
+    lab.advance(12000)
+    assert lab.recovery is None and lab.observed is None
+    assert not lab.request(6000)
+    lab.advance(103000)
+    assert lab.recovery == "ac-unverified"
+    assert lab.device.writes == [9000]
+
+
+@pytest.mark.parametrize("register,changed", [(30075, 20000), (42017, 500)])
+def test_reconnect_checks_model_parameters(session, register, changed):
+    lab = started(session, case="lost-ack")
+    lab.advance(2500)
+    lab.device.registers.values[register] = changed
+    lab.advance(10000)
+    assert lab.state == "config-changed"
+    assert not lab.request(0) and lab.device.writes == [9000]
+
+
+@pytest.mark.parametrize(
+    "register,changed", [(30075, 20000), (42017, 500), (42019, 10)]
+)
+def test_idle_audit_rejects_configuration_drift(session, register, changed):
+    lab = started(session)
+    lab.advance(6000)
+    lab.device.registers.values[register] = changed
+    lab.advance(25000)
+    assert lab.state == "config-changed"
+    assert lab.observed is None and not lab.request(1000)
+
+
+def test_unobserved_recovery_is_inconclusive_even_with_good_sun(session):
+    lab = started(session, case="lost-ack")
+    lab.advance(17000)
+    assert lab.state == "ambiguous-response"
+    assert lab.observed is None and not lab.request(1000)
+    assert lab.summary()["evidence_issue"] == "missing-site"
+    lab.advance(103000)
+    assert lab.state == "ac-unverified"
+
+
+def staircase(session, **options):
+    lab = session(**options)
+    for i, w in enumerate((9000, 8950, 8900, 8850)):
+        lab.advance(2000 + i * 2000, defer_dispatch=True)
+        assert lab.request(w)
+    lab.advance(10000)
+    return lab
+
+
+def test_small_steps_do_not_starve_ac_response(session):
+    lab = staircase(session)
+    assert lab.commands == [(2000, 9000), (8000, 8850)]
+    assert lab.physical_w == 9000
+    assert lab.observed == 8850
+    lab.advance(10300)
+    assert lab.physical_w == 8850
+
+
+@pytest.mark.parametrize("mode,expected", [("restart", 12000), ("continue", 8900)])
+def test_unfiltered_plant_hypotheses(session, mode, expected):
+    lab = staircase(session, ramp_mode=mode, group_ms=0)
+    # In continue mode 8900 W already settled before the last 50 W cut.
+    assert lab.confirmed == 4 and lab.physical_w == expected
+
+
+@pytest.mark.parametrize(
+    "register,value,field",
+    [
+        (30075, 20000, "rating"),
+        (42017, 500, "gradient"),
+        (42014, 0, "scheduling"),
+        (42019, 10, "timer"),
+    ],
+)
+def test_drift_after_match_inhibits_next_cut(session, register, value, field):
+    lab = started(session, case="lost-ack")
+    measured_until(lab, 12000)
+    assert lab.state == "cuts-only"
+    lab.device.registers.values[register] = value
+    assert lab.request(6000)
+    lab.advance(17000)
+    assert lab.summary()["config_drift"] == field
+    assert lab.state == "config-changed" and not lab.request(0)
+    assert lab.device.writes == [9000]
+
+
+@pytest.mark.parametrize(
+    "case,gradient,field",
+    [
+        ("rating-changed", 5, "rating"),
+        ("gradient-changed", 5, "gradient"),
+        ("gradient-changed", 0.5, "gradient"),
+    ],
+)
+def test_configuration_drift_during_ambiguous_command(session, case, gradient, field):
+    lab = started(session, case=case, gradient=gradient)
+    measured_until(lab, 14000)
+    assert lab.state == "config-changed" and lab.observed is None
+    assert lab.device.writes == [9000] and lab.drift == field
+
+
+def test_invalid_configuration_at_startup_never_permits_a_command(session):
+    lab = session(gradient=0.5)
+    lab.device.registers.values[42017] = 5000
+    lab.advance(5000)
+    assert lab.state == "config-changed" and lab.observed is None
+    assert not lab.request(0) and not lab.commands
+
+
+@pytest.mark.parametrize("seed", [1, 11])
+def test_delayed_inventory_is_tick_independent(session, seed):
+    a, b = (session(case="jitter", seed=seed, trace=True) for _ in range(2))
+    for lab in (a, b):
+        lab.advance(2000)
+        assert lab.request(9000) == (seed == 11)
+    a.advance(45000)
+    for t in range(2010, 45001, 10):
+        b.advance(t)
+    assert a.summary() == b.summary() and a.trace == b.trace
+
+
+@pytest.mark.parametrize("sun", [8990, 8995, 9000])
+def test_matching_cloud_with_gradual_descent_requires_independent_sun(session, sun):
+    lab = started(session, case="stalled")
+    # Cloud motion alone follows the same 1500 W/s trajectory as a working cut.
+    for t, available in enumerate([12000, 12000, 10650, 9150, sun], start=3):
+        lab.advance(t * 1000)
+        lab.device.registers.inject("sun", available)
+        lab.site_sample(lab.now, available, available)
+    measured_until(lab, 15000, solar_floor=sun)
+    assert lab.state == "ambiguous-response"
+    assert lab.summary()["evidence_issue"] == "insufficient-sun"
+    assert lab.observed is None and not lab.request(1000)
+    assert lab.device.writes == [9000]
+
+
+@pytest.mark.parametrize(
+    "error,reason",
+    [
+        ("stale", "stale-site"),
+        ("duplicate", "site-gap"),
+        ("invalid", "invalid-site"),
+        ("future", "stale-site"),
+        ("jump", "implausible-drop"),
+        ("gap", "site-gap"),
+        ("reverse", "unexpected-motion"),
+        ("disagree", "ac-disagreement"),
+        ("cloud", "insufficient-sun"),
+    ],
+)
+def test_bad_ac_or_reference_cannot_be_repaired_by_matching_endpoint(
+    session, error, reason
+):
+    lab = started(session, case="lost-ack")
+    for t in range(3000, 18000, 1000):
+        lab.advance(t)
+        ac, solar, stamp = lab.physical_w, 11500, t
+        if t == 4000:
+            if error == "stale":
+                stamp -= 1
+            if error == "future":
+                stamp += 1
+            if error == "duplicate":
+                lab.site_sample(stamp, ac, solar)
+            if error == "invalid":
+                solar = float("nan")
+            if error == "jump":
+                ac = 9000
+            if error == "gap":
+                continue
+            if error == "cloud":
+                solar = 9010
+        if t == 6000 and error == "reverse":
+            ac = 11500
+        if error == "disagree":
+            ac = max(ac, 9200)
+        lab.site_sample(stamp, ac, solar)
+    assert lab.state == "ambiguous-response" and not lab.request(0)
+    assert lab.summary()["evidence_issue"] == reason
+    assert lab.device.writes == [9000]
+
+
+def test_short_step_without_intermediate_meter_sample_stays_unverified(session):
+    lab = session(case="lost-ack")
+    lab.advance(2000)
+    assert lab.request(11500)
+    measured_until(lab, 15000, solar_floor=12000)
+    assert lab.state == "ambiguous-response"
+    assert lab.summary()["evidence_issue"] == "unobserved-descent"
+
+
+@pytest.mark.parametrize("target", [0, 3000, 8849])
+def test_large_or_zero_cut_overtakes_group_without_wait(session, target):
+    lab = started(session)
+    lab.advance(4000)
+    assert lab.request(8950)
+    lab.advance(4100)
+    assert lab.request(target)
+    lab.advance(12000)
+    assert lab.commands == [(2000, 9000), (4100, target)]
+
+
+def test_grid_drop_flushes_small_cut_and_heartbeat_does_not_extend_it(session):
+    for drop, expected in [(True, 4100), (False, 8000)]:
+        lab = started(session)
+        lab.advance(4000)
+        assert lab.request(8950)
+        lab.advance(4100)
+        if drop:
+            lab.load_drop()
+        assert lab.request(8950)
+        assert lab.request(9500)
+        lab.advance(12000)
+        assert lab.commands == [(2000, 9000), (expected, 8950)]
+
+
+def test_grouping_preserves_the_lowest_pending_request_and_verification(session):
+    lab = started(session)
+    lab.advance(2200)
+    assert lab.request(8950)
+    lab.advance(2300)
+    assert lab.request(0)
+    lab.advance(3300)
+    assert lab.device.writes == [9000] and not lab.confirmed
+    lab.advance(9000)
+    assert lab.commands == [(2000, 9000), (3400, 0)]
+    assert lab.confirmed == 2
+
+
+def test_queued_burst_is_cancelled_on_owner_loss(session):
+    lab = started(session)
+    lab.advance(4000)
+    assert lab.request(8950)
+    lab.stop("owner-lost")
+    lab.advance(12000)
+    assert lab.device.writes == [9000]
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [
+        dict(group_ms=-1),
+        dict(group_ms=True),
+        dict(group_ms=6001),
+        dict(ramp_mode="guess"),
+    ],
+)
+def test_invalid_lab_policy_is_rejected(session, bad):
+    with pytest.raises(ValueError):
+        session(**bad)
+
+
+@pytest.mark.parametrize("reg,value", [(30075, 12000), (42017, 500)])
+def test_drift_while_observing_ramp_cannot_briefly_unlock(session, reg, value):
+    lab = started(session, case="lost-ack", trace=True)
+    measured_until(lab, 6000)
+    # The reconnect inventory is complete. The periodic audit isn't due yet.
+    assert lab.state == "reconciling"
+    lab.device.registers.values[reg] = value
+    measured_until(lab, 14000)
+    assert lab.state == "config-changed"
+    assert not any(e["event"] == "reconciled" for e in lab.trace)
+    assert lab.device.writes == [9000]
+
+
+@pytest.mark.parametrize(
+    "rate,mode,ungrouped,grouped",
+    [
+        (5, "restart", 10200, 8200),
+        (5, "continue", 8200, 8200),
+        (0.5, "restart", 29100, 25100),
+        (0.5, "continue", 23100, 23100),
+    ],
+)
+def test_response_comparison_scores_ac_and_register_separately(
+    session, rate, mode, ungrouped, grouped
+):
+    from compare_ess_polling import staircase
+
+    for window, expected, count in [(0, ungrouped, 4), (6000, grouped, 2)]:
+        row = staircase(rate, mode, window)
+        assert row["ac_target_ms"] == expected
+        assert row["readback_8s_w"] == 8850 < row["ac_8s_w"]
+        assert row["confirmed"] == len(row["commands"]) == count

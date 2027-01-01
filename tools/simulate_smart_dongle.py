@@ -40,6 +40,7 @@ class _Registers:
         delay,
         timer_mode="write",
         response_delay=0,
+        ramp_mode="restart",
     ):
         if not (
             type(ceiling) is int
@@ -63,6 +64,7 @@ class _Registers:
             gradient,
             readback_delay=delay,
             response_delay=response_delay,
+            ramp_mode=ramp_mode,
             device_ttl=device_ttl,
         )
         self.available = available

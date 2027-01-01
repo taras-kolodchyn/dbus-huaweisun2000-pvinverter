@@ -882,6 +882,8 @@ Compare `set_value_result` (D-Bus return code), `result` (simulated transport ou
 
 For repeated ESS requests, see the [timed controller experiment](docs/timed-ess.md). It couples the pinned Venus OS 3.90 controller to the private Smart Dongle and three Quattros. The experiment compares fixed and adaptive polling, then checks what happens when a write acknowledgement is lost. The installed driver and the scheduled timer trial are independent of this lab.
 
+The [recovery checks](docs/timed-ess.md#coincident-clouds-and-independent-observations) require independent site evidence and recheck the rating and gradient before resuming cuts. The [staircase experiment](docs/timed-ess.md#repeated-reductions) compares two possible responses to repeated reductions. Run `python3 -IS tools/compare_ess_polling.py --staircase --gradient 5` to see AC output alongside limit readback.
+
 [simulate_dongle_latency.py](tools/simulate_dongle_latency.py) uses a virtual millisecond clock and synthetic Modbus frames. The default path stays in memory. An optional `--loopback` run creates a new private TCP pair on each reconnect and keeps the same simulated register bank. The delays and late callbacks are scheduled in the simulator. No address, GX settings, hardware or trial logs are used.
 
 ```bash

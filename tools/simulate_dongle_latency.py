@@ -110,10 +110,17 @@ class Exchange:
 class Device:
     """Keep the same plant across sessions. Only the fixture sees physical truth."""
 
-    def __init__(self, gradient, response_delay, loopback):
+    def __init__(self, gradient, response_delay, loopback, *, ramp_mode="restart"):
         # Retain throughout the experiment. No assumption of 42019 release.
         self.registers = _Registers(
-            RATING, 12000, gradient, 90, True, 1, response_delay=response_delay
+            RATING,
+            12000,
+            gradient,
+            90,
+            True,
+            1,
+            response_delay=response_delay,
+            ramp_mode=ramp_mode,
         )
         self.loopback = loopback
         self.channel = ExitStack()

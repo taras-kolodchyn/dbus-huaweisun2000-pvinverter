@@ -33,6 +33,7 @@ SCENARIOS = (
     "conflict",
     "lost-ack",
 )
+RAMP_MODES = ("restart", "continue")
 
 
 def ess_request(loads, regulation, max_watts):
@@ -396,11 +397,15 @@ class SimulatedInverter:
         readback_delay=1,
         response_delay=0,
         recovery_gradient=None,
+        ramp_mode="restart",
     ):
         if not 0 <= available <= rating or not 0 < gradient <= 100:
             raise ValueError("Invalid available power or gradient")
         if recovery_gradient is not None and not 0 < recovery_gradient <= 100:
             raise ValueError("Invalid recovery gradient")
+        if ramp_mode not in RAMP_MODES:
+            raise ValueError("Invalid response to a superseding cut")
+        self.ramp_mode = ramp_mode
         self.available = available
         self.ramp = rating * gradient / 100
         self.recovery_ramp = (
@@ -428,11 +433,17 @@ class SimulatedInverter:
         """Update register state separately from the simulated AC response."""
         if command is not None:
             if self.limit != command:
+                # A tighter cap may preserve an already requested descent,
+                # including the part of its start delay still outstanding.
+                continuing = (
+                    self.ramp_mode == "continue" and command < self.limit < self.power
+                )
                 self.limit = command
                 self.visible_at = second + self.readback_delay
                 # Calibrated dispatch delay only describes a reduction.
                 rising = self.recovery_ramp is not None and command > self.power
-                self.ramp_start = second if rising else second + self.response_delay
+                if not continuing:
+                    self.ramp_start = second if rising else second + self.response_delay
             self.expires = second + self.device_ttl if self.device_ttl else None
 
     def advance(self, second, command):
@@ -476,6 +487,7 @@ def simulate(
     readback_delay=1,
     response_delay=0,
     recovery_gradient=None,
+    ramp_mode="restart",
     confirmation_seconds=3,
     retained_limit=False,
     device_ttl=10,
@@ -508,6 +520,7 @@ def simulate(
         readback_delay=readback_delay,
         response_delay=response_delay,
         recovery_gradient=recovery_gradient,
+        ramp_mode=ramp_mode,
     )
     if scenario not in SCENARIOS:
         raise ValueError("Unknown scenario")
@@ -606,6 +619,12 @@ def main():
     parser.add_argument("--readback-delay", type=int, help="Seconds")
     parser.add_argument("--ack-delay", type=float, help="Seconds")
     parser.add_argument("--response-delay", type=float, help="Seconds")
+    parser.add_argument(
+        "--ramp-mode",
+        choices=RAMP_MODES,
+        default="restart",
+        help="Response to a tighter cap during an unfinished reduction",
+    )
     source = parser.add_mutually_exclusive_group()
     source.add_argument("--trial", type=Path, help="Copied A/B trial, fixed slope")
     source.add_argument("--calibrate", type=Path, help="Fit a copied A/B or T trial")

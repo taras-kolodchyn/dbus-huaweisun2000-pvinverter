@@ -6,7 +6,8 @@ import json
 import time
 
 from check_venus_controller import BUILD, LOADS, VerifiedSite, controller
-from ess_dongle import CASES, POLICIES, TimedDongle
+from ess_dongle import CASES, GROUP_MS, POLICIES, TimedDongle
+from simulate_venus_ess import RAMP_MODES
 from ess_site import Point
 from ess_timed_site import INVENTORY_MS
 from quattro_balance import PHASES, summarize
@@ -17,8 +18,9 @@ REBOUND_S = 28
 
 
 class TimedSite(VerifiedSite):
-    def __init__(self, mode, position):
+    def __init__(self, mode, position, timing):
         super().__init__(mode, position, LOADS, quattro=True)
+        self.timing = timing
         self.scenario = "timed"
         self.samples = []
 
@@ -28,6 +30,21 @@ class TimedSite(VerifiedSite):
         if second >= REBOUND_S:
             return Point((4000, 5000, 6000))
         return Point(LOADS)
+
+    def sample(self, second, power, available):
+        feedback = super().sample(second, power, available)
+        flow = self.frames[-1]
+        # This synthetic site has separately metered house loads. On input 2
+        # the grid meter and VE.Bus input sit on opposite sides of the PV.
+        ac = (
+            sum(self.input.loads) - sum(flow.output)
+            if self.position == 1
+            else sum(flow.active_in) - sum(flow.grid)
+        )
+        # The simulated reference sees clear sky even during a local cloud.
+        # This tests the AC trajectory independently of any fault label.
+        self.timing.site_sample(INVENTORY_MS + 1000 * second, round(ac, 6), 11500)
+        return feedback
 
     def publish(self, model):
         self.publish_flows()
@@ -45,11 +62,31 @@ class TimedSite(VerifiedSite):
         )
 
 
-def check(mode, position, policy, case, gradient, seconds, seed, trace=False):
+def check(
+    mode,
+    position,
+    policy,
+    case,
+    gradient,
+    seconds,
+    seed,
+    trace=False,
+    ramp_mode="restart",
+    group_ms=GROUP_MS,
+):
     if not __debug__:
         raise RuntimeError("Run with assertions enabled")
-    site = TimedSite(mode, position)
-    timing = TimedDongle(policy, case, seed, gradient, loopback=True, trace=trace)
+    timing = TimedDongle(
+        policy,
+        case,
+        seed,
+        gradient,
+        loopback=True,
+        trace=trace,
+        ramp_mode=ramp_mode,
+        group_ms=group_ms,
+    )
+    site = TimedSite(mode, position, timing)
     with (
         closing(timing),
         power_limit_lab(site=site, position=position, timing=timing) as (item, step),
@@ -73,15 +110,21 @@ def check(mode, position, policy, case, gradient, seconds, seed, trace=False):
             assert all(
                 s["readback_w"] is None
                 for s in site.samples
-                if s["state"] == "reconciling"
+                if s["state"] in ("reconciling", "ambiguous-response")
             )
             if case == "fixed":
                 assert site.calls and timing.commands
                 assert timing.epoch == 0 and not timing.stop_reason
+            if case in ("rating-changed", "gradient-changed", "cloud-at-limit"):
+                assert timing.observed is None and len(timing.commands) == 1
+                if case == "cloud-at-limit":
+                    assert timing.state in ("ambiguous-response", "ac-unverified")
+                else:
+                    assert timing.state == "config-changed"
             if case == "lost-ack":
                 assert timing.epoch == 1
                 if timing.recovery is None:
-                    assert timing.state == "reconciling"
+                    assert timing.state in ("reconciling", "ambiguous-response")
                 else:
                     assert timing.recovery == "matched"
                 assert all(
@@ -125,6 +168,8 @@ def main():
     parser.add_argument("--policy", choices=POLICIES, default="adaptive")
     parser.add_argument("--case", choices=CASES, default="fixed")
     parser.add_argument("--gradient", type=float, choices=(0.5, 5), default=5)
+    parser.add_argument("--ramp-mode", choices=RAMP_MODES, default="restart")
+    parser.add_argument("--group-ms", type=int, default=GROUP_MS)
     parser.add_argument("--seconds", type=int, default=45)
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--trace", action="store_true")
