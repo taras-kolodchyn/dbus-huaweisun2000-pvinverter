@@ -352,6 +352,13 @@ def private_dongle(
         timer_mode,
         response_delay,
     )
+    with _paired(registers) as client:
+        yield client
+
+
+@contextmanager
+def _paired(registers):
+    """Open a fresh loopback session while preserving simulated device state."""
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as client:
         client.settimeout(3)
         with socketserver.TCPServer(("127.0.0.1", 0), _Handler) as server:

@@ -1,0 +1,518 @@
+"""Virtual millisecond clock for a single synthetic SUN2000 connection."""
+
+import argparse
+from collections import Counter
+from contextlib import ExitStack
+from dataclasses import dataclass
+import heapq
+import io
+import json
+import math
+from pathlib import Path
+import random
+import struct
+import sys
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from simulate_smart_dongle import (  # noqa: E402
+    LAB_SERIAL,
+    RATING,
+    WORDS,
+    _Registers,
+    _frame,
+    _paired,
+    _receive,
+)
+from ess_source_recovery import SourceRecovery  # noqa: E402
+
+CASES = (
+    "fixed",
+    "jitter",
+    "slow-read",
+    "late-read",
+    "late-write",
+    "link-loss",
+    "foreign",
+    "replacement",
+    "inflight",
+    "drop-write",
+    "slow-confirm",
+)
+TRIP = 250
+WINDOW = 10000
+END = 120000
+RECONNECT = 2000
+CONFIRM = SourceRecovery.CONFIRM_S * 1000
+READ = {
+    "pv": 32080,
+    "rating": 30075,
+    "gradient": 42017,
+    "limit": 40126,
+    "identity": 30015,
+    "recheck": 40126,
+    "verify": 40126,
+}
+WRITE = {"urgent": 0, "normal": 9000}
+
+
+def latency(case, seed, kind, index):
+    """Draw the same nth RTT per request type regardless of queue order."""
+    if case == "jitter":
+        rng = random.Random(f"{seed}/{kind}/{index}")
+        p = rng.random()
+        if p < 0.8:
+            return rng.randint(50, 350)
+        if p < 0.95:
+            return rng.randint(351, 2000)
+        return rng.randint(2001, 10000)
+    if not index:
+        if kind == "pv" and case in ("slow-read", "late-read"):
+            return 4000 if case == "slow-read" else 10000
+        if kind == "urgent" and case == "late-write":
+            return 10000
+        if kind == "verify" and case == "slow-confirm":
+            return 3100
+    return 200
+
+
+@dataclass(frozen=True)
+class Exchange:
+    kind: str
+    epoch: int
+    tx: int
+    sent: int
+    rtt: int
+
+    def request(self):
+        if self.kind in WRITE:
+            return struct.pack(">BHHBI", 16, 40126, 2, 4, WRITE[self.kind])
+        addr = READ[self.kind]
+        return struct.pack(">BHH", 3, addr, WORDS[addr])
+
+    def decode(self, pdu):
+        if self.kind in WRITE:
+            if pdu != self.request()[:5]:
+                raise ValueError("Bad simulated FC16 acknowledgement")
+            return None
+        n = 2 * WORDS[READ[self.kind]]
+        if len(pdu) != n + 2 or pdu[:2] != bytes([3, n]):
+            raise ValueError("Bad simulated FC03 reply")
+        return int.from_bytes(pdu[2:], "big")
+
+
+class Device:
+    """Keep the same plant across sessions. Only the fixture sees physical truth."""
+
+    def __init__(self, gradient, response_delay, loopback):
+        # Retain throughout the experiment. No assumption of 42019 release.
+        self.registers = _Registers(
+            RATING, 12000, gradient, 90, True, 1, response_delay=response_delay
+        )
+        self.loopback = loopback
+        self.channel = ExitStack()
+        self.now = 0
+        self.energy_ws = 0
+        self.zero_ms = self.ramp_start_ms = self.accepted_ms = None
+        self.writes = []
+
+    def connect(self):
+        self.channel.close()
+        if self.loopback:
+            self.client = self.channel.enter_context(_paired(self.registers))
+
+    def advance(self, now):
+        """Integrate the piecewise linear downward ramp exactly between events."""
+        plant = self.registers.plant
+        start = max(self.now, round(plant.ramp_start * 1000))
+        ramp_ms = max(0, (plant.power - plant.limit) * 1000 / plant.ramp)
+        if plant.limit == 0 and self.zero_ms is None and now >= start + ramp_ms:
+            self.zero_ms = round(start + ramp_ms) - TRIP
+        # The event loop splits intervals at the trip and at the energy horizon.
+        if TRIP <= self.now < TRIP + WINDOW:
+            moving = max(0, min(now - start, ramp_ms))
+            tail = max(0, now - start - ramp_ms)
+            self.energy_ws += plant.power * (now - self.now) / 1000
+            self.energy_ws -= plant.ramp * moving * (moving / 2 + tail) / 1e6
+        if now > start:
+            plant.power = max(
+                min(plant.power, plant.limit),
+                plant.power - plant.ramp * (now - start) / 1000,
+            )
+        self.now = now
+        self.registers.second = now / 1000
+        plant.observe(now / 1000)
+
+    def exchange(self, op):
+        if self.loopback:
+            reply = self.client._exchange(op.request())
+        else:
+            tx, pdu = _receive(io.BytesIO(_frame(op.tx, op.request())))
+            reply = self.registers.respond(pdu)
+            assert tx == op.tx
+        if self.registers.pending is not None:
+            cap = self.registers.pending
+            self.registers.pending = None
+            self.registers.plant.dispatch(self.now / 1000, cap)
+            self.registers.arm_timer()
+            self.writes.append(cap)
+            if cap == 0:
+                self.accepted_ms = self.now - TRIP
+                self.ramp_start_ms = (
+                    round(self.registers.plant.ramp_start * 1000) - TRIP
+                )
+        return _frame(op.tx, reply)
+
+
+class Bench:
+    """One in-flight request. Old sessions never regain control of the queue."""
+
+    def __init__(self, device, case, seed, priority, timeout, trace):
+        self.device = device
+        self.case = case
+        self.seed = seed
+        self.priority = priority
+        self.timeout = timeout
+        self.trace = [] if trace else None
+        self.events = []
+        self.queue = []
+        self.counts = Counter()
+        self.now = self.seq = self.epoch = self.tx = 0
+        self.reconnects = self.timeouts = self.late = self.suppressed = 0
+        self.tripped = False
+        self.online = True
+        self.expected = RATING
+        self.pending = self.active = self.blocked = None
+        self.queue_ms = self.ack_ms = self.confirmed_ms = None
+
+    def at(self, when, callback, *args):
+        self.seq += 1
+        heapq.heappush(self.events, (when, self.seq, callback, args))
+
+    def log(self, event, op=None, **fields):
+        if self.trace is not None:
+            if op:
+                fields.update(kind=op.kind, epoch=op.epoch, tx=op.tx)
+            self.trace.append(dict(ms=self.now, event=event, **fields))
+
+    def block(self, reason):
+        self.blocked = self.blocked or reason
+        self.queue.clear()
+        self.log("blocked", reason=self.blocked)
+
+    def enqueue(self, kind):
+        self.log("enqueue", kind=kind)
+        if kind == "urgent":
+            self.tripped = True
+            self.suppressed += self.queue.count("normal")
+            self.queue = [k for k in self.queue if k != "normal"]
+        if kind == "normal" and self.tripped:
+            self.suppressed += 1
+            return
+        if self.blocked or kind in self.queue:
+            return
+        if kind in ("verify", "identity", "recheck") or (
+            kind == "urgent" and self.priority
+        ):
+            self.queue.insert(0, kind)
+        else:
+            self.queue.append(kind)
+
+    def send(self):
+        if self.blocked or not self.online or self.active or not self.queue:
+            return
+        kind = self.queue[0]
+        # Do not start a slow routine read while waiting for FC03 to become
+        # meaningful. This applies to both policies, including ordinary cuts.
+        if self.pending and kind != "verify":
+            return
+        self.queue.pop(0)
+        self.tx = (self.tx + 1) & 0xFFFF
+        delay = latency(self.case, self.seed, kind, self.counts[kind])
+        self.counts[kind] += 1
+        op = self.active = Exchange(kind, self.epoch, self.tx, self.now, delay)
+        if kind == "urgent":
+            self.queue_ms = self.now - TRIP
+        self.log("send", op, rtt_ms=delay)
+        # At an exact tie the device may accept a request before client timeout.
+        self.at(self.now + delay // 2, self.deliver, op)
+        self.at(self.now + self.timeout, self.expire, op)
+
+    def deliver(self, op):
+        if self.active != op:
+            self.log("undelivered", op)
+            return
+        reply = self.device.exchange(op)
+        self.log("device", op)
+        self.at(op.sent + op.rtt, self.receive, op, reply)
+
+    def expire(self, op):
+        if self.active == op:
+            self.log("timeout", op)
+            self.timeouts += 1
+            self.disconnect()
+
+    def disconnect(self):
+        self.log("disconnect", self.active)
+        if self.pending or (self.active and self.active.kind in WRITE):
+            self.block("ambiguous-write")
+        self.device.channel.close()
+        self.active = None
+        self.online = False
+        self.epoch += 1
+        self.tx = 0
+        self.queue = [k for k in self.queue if k == "urgent"]
+        self.at(self.now + RECONNECT, self.reconnect, self.epoch)
+
+    def reconnect(self, epoch):
+        if self.epoch != epoch:
+            return
+        self.device.connect()
+        self.reconnects += 1
+        self.online = True
+        self.log("reconnect", epoch=epoch)
+        self.enqueue("identity")
+
+    def receive(self, op, frame):
+        tx, pdu = _receive(io.BytesIO(frame))
+        if self.epoch != op.epoch or op != self.active or tx != op.tx:
+            self.late += 1
+            self.log("ignored", op)
+            return
+        self.active = None
+        value = op.decode(pdu)
+        self.log("reply", op, value=value)
+        if self.blocked:
+            return
+        if op.kind in WRITE:
+            self.pending = op
+            if op.kind == "urgent":
+                self.ack_ms = self.now - TRIP
+            if self.now >= op.sent + CONFIRM:
+                self.block("confirmation-timeout")
+            else:
+                self.at(self.now + 1000, self.enqueue, "verify")
+                self.at(op.sent + CONFIRM, self.deadline, op)
+        elif op.kind == "identity":
+            if value != LAB_SERIAL:
+                self.block("identity-mismatch")
+            else:
+                self.checks = 0
+                self.enqueue("recheck")
+        elif op.kind == "recheck":
+            if value != self.expected:
+                self.block("foreign-limit")
+            else:
+                self.checks += 1
+                if self.checks < 2:
+                    self.enqueue("recheck")
+        elif op.kind == "verify":
+            if value != WRITE[self.pending.kind]:
+                self.block("foreign-limit")
+            else:
+                self.expected = value
+                if self.pending.kind == "urgent":
+                    self.confirmed_ms = self.now - TRIP
+                self.pending = None
+        elif op.kind == "limit" and value != self.expected and not self.pending:
+            self.block("foreign-limit")
+
+    def deadline(self, op):
+        if self.pending == op and self.confirmed_ms is None:
+            self.block("confirmation-timeout")
+
+    def run(self):
+        self.device.connect()
+        if self.case in ("inflight", "drop-write"):
+            self.at(0, self.enqueue, "normal")
+        else:
+            self.at(200, self.enqueue, "normal")
+        for t, kind in enumerate(("pv", "rating", "gradient", "limit")):
+            self.at(t * 50, self.enqueue, kind)
+        self.at(TRIP, self.enqueue, "urgent")
+        self.at(500, self.enqueue, "normal")
+        for t in range(3000, 15001, 3000):
+            self.at(t, self.enqueue, "pv")
+        if self.case in ("link-loss", "foreign", "replacement", "drop-write"):
+            self.at(125, self.disconnect)
+        if self.case == "foreign":
+            self.at(500, self.device.registers.inject, "external-limit", 5000)
+        if self.case == "replacement":
+            self.at(500, self.device.registers.inject, "replace-device", 42)
+        self.at(TRIP + WINDOW, self.log, "window-end")
+        self.at(END, self.log, "end")
+        while self.events:
+            now = self.events[0][0]
+            if now > END:
+                break
+            self.now = now
+            self.device.advance(now)
+            while self.events and self.events[0][0] == now:
+                _, _, fn, args = heapq.heappop(self.events)
+                fn(*args)
+            self.send()
+        state = self.blocked or (
+            "confirmed" if self.confirmed_ms is not None else "unresolved"
+        )
+        result = dict(
+            case=self.case,
+            seed=self.seed,
+            policy="priority" if self.priority else "fifo",
+            state=state,
+            queue_ms=self.queue_ms,
+            accepted_ms=self.device.accepted_ms,
+            ack_ms=self.ack_ms,
+            confirmed_ms=self.confirmed_ms,
+            ramp_start_ms=self.device.ramp_start_ms,
+            zero_ms=self.device.zero_ms,
+            energy_10s_wh=round(self.device.energy_ws / 3600, 5),
+            writes=self.device.writes,
+            timeouts=self.timeouts,
+            reconnects=self.reconnects,
+            late_replies=self.late,
+            suppressed=self.suppressed,
+        )
+        if self.trace is not None:
+            result["trace"] = self.trace
+        return result
+
+
+def simulate(
+    case="jitter",
+    *,
+    seed=0,
+    priority=True,
+    timeout_ms=5000,
+    gradient=5,
+    response_delay=2,
+    trace=False,
+    loopback=False,
+):
+    if not (
+        case in CASES
+        and type(seed) is int
+        and type(priority) is bool
+        and type(timeout_ms) is int
+        and 100 <= timeout_ms <= 10000
+        and type(loopback) is bool
+        and type(trace) is bool
+    ):
+        raise ValueError("Invalid latency scenario")
+    device = Device(gradient, response_delay, loopback)
+    try:
+        result = Bench(device, case, seed, priority, timeout_ms, trace).run()
+        result.update(
+            gradient=gradient, response_delay_s=response_delay, timeout_ms=timeout_ms
+        )
+        return result
+    finally:
+        device.channel.close()
+
+
+def summarize(rows):
+    def distribution(key):
+        values = sorted(r[key] for r in rows if r[key] is not None)
+
+        def percentile(p):
+            return values[math.ceil(len(values) * p / 100) - 1] if values else None
+
+        return dict(
+            count=len(values),
+            p50=percentile(50),
+            p95=percentile(95),
+            max=percentile(100),
+        )
+
+    return dict(
+        states=Counter(r["state"] for r in rows),
+        missed_3s=sum(
+            r["confirmed_ms"] is None or r["confirmed_ms"] > 3000 for r in rows
+        ),
+        timeouts=sum(r["timeouts"] for r in rows),
+        late_replies=sum(r["late_replies"] for r in rows),
+        **{
+            k: distribution(k)
+            for k in (
+                "queue_ms",
+                "accepted_ms",
+                "ack_ms",
+                "confirmed_ms",
+                "zero_ms",
+                "energy_10s_wh",
+            )
+        },
+    )
+
+
+def compare(runs, *, seed=0, timeout_ms=5000, gradient=5, response_delay=2):
+    if type(runs) is not int or not 1 <= runs <= 10000 or type(seed) is not int:
+        raise ValueError("Expected 1..10000 paired runs and integer seed")
+    options = dict(
+        timeout_ms=timeout_ms, gradient=gradient, response_delay=response_delay
+    )
+    results = dict(
+        runs=runs,
+        seed=seed,
+        timeout_ms=timeout_ms,
+        gradient=gradient,
+        response_delay_s=response_delay,
+    )
+    times = []
+    for priority in (False, True):
+        rows = [
+            simulate("jitter", priority=priority, seed=i, **options)
+            for i in range(seed, seed + runs)
+        ]
+        results[rows[0]["policy"]] = summarize(rows)
+        times.append([r["accepted_ms"] for r in rows])
+    paired = dict(faster=0, slower=0, equal=0, missing=0)
+    for fifo, priority in zip(*times):
+        if fifo is None or priority is None:
+            paired["missing"] += 1
+        elif fifo == priority:
+            paired["equal"] += 1
+        else:
+            paired["faster" if priority < fifo else "slower"] += 1
+    return dict(**results, paired_acceptance=paired)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    source = parser.add_mutually_exclusive_group()
+    source.add_argument("--case", choices=CASES)
+    source.add_argument("--compare", type=int, metavar="RUNS")
+    parser.add_argument("--seed", type=int, default=0)
+    parser.add_argument("--gradient", type=float, choices=(0.5, 5), default=5)
+    parser.add_argument("--response-delay", type=int, default=2)
+    parser.add_argument("--timeout-ms", type=int, default=5000)
+    parser.add_argument("--fifo", action="store_true")
+    parser.add_argument("--trace", action="store_true")
+    parser.add_argument("--loopback", action="store_true")
+    args = parser.parse_args()
+    options = dict(
+        seed=args.seed,
+        gradient=args.gradient,
+        response_delay=args.response_delay,
+        timeout_ms=args.timeout_ms,
+    )
+    try:
+        if args.compare is not None:
+            if args.trace or args.fifo or args.loopback:
+                parser.error(
+                    "Paired comparisons use both in-memory policies without trace"
+                )
+            result = compare(args.compare, **options)
+        else:
+            result = simulate(
+                args.case or "jitter",
+                priority=not args.fifo,
+                loopback=args.loopback,
+                trace=args.trace,
+                **options,
+            )
+        print(json.dumps(result, allow_nan=False, indent=2))
+    except ValueError as exc:
+        parser.error(str(exc))
+
+
+if __name__ == "__main__":
+    main()

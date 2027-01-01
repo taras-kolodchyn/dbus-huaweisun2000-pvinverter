@@ -14,6 +14,16 @@ from simulate_dongle_faults import simulate  # noqa: E402
 
 
 class DongleTest(unittest.TestCase):
+    def test_latency_clock_matches_private_tcp_across_reconnections(self):
+        from simulate_dongle_latency import CASES, simulate as timed
+
+        for case in CASES:
+            for priority in (False, True):
+                with self.subTest(case=case, priority=priority):
+                    expected = timed(case, priority=priority, trace=True)
+                    actual = timed(case, priority=priority, trace=True, loopback=True)
+                    self.assertEqual(actual, expected)
+
     def test_controller_restart_keeps_the_emulated_dongle_and_restores_once(self):
         model = PowerLimitModel(ceiling=11000, retained_limit=True, device_ttl=90)
         with model.loopback():

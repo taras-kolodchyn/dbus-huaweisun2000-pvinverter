@@ -822,6 +822,39 @@ The following register behavior is specific to the emulator. A single operation 
 
 Compare `set_value_result` (D-Bus return code), `result` (simulated transport outcome), `limit_watts` (usable readback) and `power_watts` (output). `command_count` includes renewals and attempts without an acknowledgement. The diagnostics group also exposes `Transport`, `Result`, `CommandCount`, `DeadlineSecond`, `ConfirmedSecond` and `FallbackState`.
 
+#### Smart Dongle latency and emergency priority
+
+[simulate_dongle_latency.py](tools/simulate_dongle_latency.py) uses a virtual millisecond clock and synthetic Modbus frames. The default path stays in memory. An optional `--loopback` run creates a new private TCP pair on each reconnect and keeps the same simulated register bank. The delays and late callbacks are scheduled in the simulator. No address, GX settings, hardware or trial logs are used.
+
+```bash
+python3 -IS tools/simulate_dongle_latency.py --case fixed --trace
+python3 -IS tools/simulate_dongle_latency.py --case slow-read --fifo --trace
+python3 -IS tools/simulate_dongle_latency.py --case late-write --trace
+python3 -IS tools/simulate_dongle_latency.py --compare 1000 --gradient 0.5 --seed 0
+python3 -IS tools/simulate_dongle_latency.py --compare 1000 --gradient 5 --seed 0
+run_venus_test tools/simulate_dongle_latency.py --case late-read --loopback --trace
+run_venus_test tests/integration/check_smart_dongle.py
+```
+
+**Workload.** A previously identified 30 kW inverter produces 12 kW with a 30 kW limit. A burst of FC03 reads for power, rating, gradient and limit arrives at 50 ms intervals. A routine 9 kW request arrives at 200 ms and an emergency 0 W request at 250 ms. Both policies discard unsent ordinary commands at the trip and suppress later raises. Priority moves the emergency request ahead of queued telemetry. Neither policy interrupts an active exchange. Both reserve the next slot for register verification one second after a write acknowledgement. The separate `inflight` and `drop-write` cases start a normal command before telemetry.
+
+**Timing assumptions.** A fixed exchange takes 200 ms. The seeded jitter experiment draws 80% of round trips from 50–350 ms, 15% from 351–2,000 ms and 5% from 2,001–10,000 ms, uniformly within each band. The same request type and occurrence get the same delay in each policy. Device processing occurs halfway through the round trip. The simulated output begins ramping after `--response-delay` seconds (default 2). The model retains the cap throughout the 120 s run. This distribution is synthetic and assumes no particular 42019 expiry on the physical device.
+
+**Faults.** A read timeout (default `--timeout-ms 5000`) or lost link starts a new session after 2 s. Before sending a waiting cut, check the serial and obtain two matching limit readings. Reject replies from older connections even when transaction IDs repeat. An interrupted write or missing confirmation inhibits further commands in that run. The model never blindly repeats a write. A request still in transit when its session closes is modeled as undelivered. A previously accepted write can continue affecting AC power after the client has stopped waiting.
+
+| Synthetic metric, seeds 0–999 | FIFO | Emergency priority |
+| --- | ---: | ---: |
+| Median queue wait | 1,251 ms | 153 ms |
+| Median device acceptance | 1,519 ms | 324 ms |
+| 95th percentile device acceptance | 9,413 ms | 4,984 ms |
+| Confirmation within 3 s of the emergency | 433/1,000 | 748/1,000 |
+| Median time to 0 W at 5%/s | 11.519 s | 10.324 s |
+| Median time to 0 W at 0.5%/s | 83.519 s | 82.324 s |
+
+Device acceptance was earlier in 954 pairs and equal in 46 at each ramp rate. Both policies confirmed 871 requests within the separate three-second window measured from FC16 dispatch. The other 129 runs comprised 108 confirmation timeouts and 21 ambiguous writes. `missed_3s` includes all unconfirmed runs and confirmations over three seconds from the trip. Percentiles include only observed events and report their sample counts.
+
+Trace timestamps start at workload launch. Summary latencies start at the emergency. `accepted_ms`, `ramp_start_ms` and `zero_ms` use simulated device state. Only the acknowledgements and register replies reach the queue controller. `energy_10s_wh` integrates gross AC generation for ten seconds after the trip. Actual export, battery absorption, hardware latency and electrical protection remain unverified.
+
 #### Compound Smart Dongle faults
 
 The [fault simulator](tools/simulate_dongle_faults.py) runs 22 scenarios through the paired sockets with synthetic GX samples and ESS requests. Use the isolated `run_venus_test` function above. The optional guard is confined to this lab. It requires no GX service or installation settings.
