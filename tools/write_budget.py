@@ -117,6 +117,23 @@ class WriteBudget:
             or 100 * len(self._day) >= percent * day
         )
 
+    def can_lead_cut(self, cut_ms: int) -> bool:
+        """Keep a one-second advance within its reporting hour and rolling peak."""
+        if not valid(cut_ms) or not self._now < cut_ms < self._now + RENEWAL_MS:
+            return False
+        if cut_ms // HOUR != (cut_ms + 1000) // HOUR:
+            return False
+        # Allow for the rise and all four ungrouped cuts. A prediction
+        # must not depend on saving a write or reaching the daily reserve.
+        if len(self._day) + 5 > self.daily:
+            return False
+        # A write exactly one hour before the original cut still counts
+        # on its proposed earlier tick. Include the pending plateau rise.
+        expires = bisect_right(self._hour, cut_ms - HOUR)
+        at_drop = bisect_right(self._hour, cut_ms + 1000 - HOUR)
+        projected = len(self._hour) - expires + 2
+        return at_drop == expires or projected <= self._counts["hour_peak"]
+
     def cycle_pressure(self, duration_ms: int, attempts: int) -> bool:
         """Would repeating the observed cycle fill the hour with little day left?"""
         if not valid(duration_ms, RENEWAL_MS) or not duration_ms or not valid(attempts):

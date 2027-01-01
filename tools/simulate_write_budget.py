@@ -3,6 +3,7 @@
 
 import argparse
 from collections import deque
+from dataclasses import dataclass
 from hashlib import sha256
 import json
 from pathlib import Path
@@ -98,6 +99,65 @@ def paired_limits(levels: list[int], rate: int, peak: int) -> tuple[int, int] | 
     return (high, bottom) if relief > 0 else None
 
 
+@dataclass(frozen=True)
+class Plateau:
+    """One possible rise and the time of an already expected nonzero cut."""
+
+    request: int
+    limit: int
+    cut: int
+    cut_ms: int
+
+
+def plan_plateau(cycle: list[int], now_ms: int, rate: int, peak: int) -> Plateau | None:
+    """Check a learned cycle against paired cuts before proposing a finer rise."""
+    if not cycle or not cycle[0] or cycle[-1] or len(cycle) * SAMPLE_MS > RENEWAL_MS:
+        return None
+    top = cycle[0]
+    drop = next(i for i, value in enumerate(cycle) if value != top)
+    levels = [top, *cycle[drop : cycle.index(0)], 0]
+    if any(a <= b for a, b in zip(levels, levels[1:])):
+        return None
+    pair = paired_limits(levels, rate, peak)
+    if pair is None:
+        return None
+    first, low = pair
+    full, raised = floor_step(top), top - GRID_TARGET
+    bottom = floor_step(levels[3])
+    seconds = drop * SAMPLE_S - RISE_HOLD_S
+    # Lead by just one response tick. Bound both the observed load step
+    # and the corresponding AC change before the next measurement.
+    if (
+        not full < raised <= DISCHARGE_LIMIT
+        or max(top - levels[1], rate) > MAX_EARLY_CUT_W
+        or (seconds - 1) * rate < raised
+        or low <= rate
+    ):
+        return None
+
+    # The plateau must pay for the earlier cut and the lower final cap.
+    # Compare every second, including the transition to zero demand.
+    old = new = relief = 0
+    for duration, request, before, after in (
+        (seconds - 1, top, full, raised),
+        (1, top, full, first),
+        (SAMPLE_S, levels[1], first, first),
+        (SAMPLE_S, levels[2], low, bottom),
+        (SAMPLE_S, levels[3], low, bottom),
+        (SAMPLE_S, 0, 0, 0),
+    ):
+        demand = request + GRID_TARGET if request else 0
+        for _ in range(duration):
+            old = max(old - rate, min(old + rate, before))
+            new = max(new - rate, min(new + rate, after))
+            relief += max(0, request - old) - max(0, request - new)
+            if relief < 0 or new > max(old, demand):
+                return None
+    if not relief:
+        return None
+    return Plateau(top, raised, first, now_ms + drop * SAMPLE_MS - 1000)
+
+
 class FallingRequests:
     """Learn a short descending sequence from past requests only."""
 
@@ -109,7 +169,14 @@ class FallingRequests:
         self.paired_cuts = 0
 
     def refine(
-        self, sample: BatterySample, proposed: int, rate: int, peak: int, conserve: bool
+        self,
+        sample: BatterySample,
+        proposed: int,
+        rate: int,
+        peak: int,
+        conserve: bool,
+        *,
+        protect_zero: bool = False,
     ) -> int:
         """Refine two existing reductions. All rises retain the coarse grid."""
         pair, self._pair = self._pair, None
@@ -145,6 +212,10 @@ class FallingRequests:
             and proposed == levels[3]
         ):
             self.paired_cuts += 1
+            if protect_zero:
+                # Do not let a finer last cap raise the first second of
+                # export when the next actual request is zero.
+                return min(pair[1], max(ordinary, rate))
             return pair[1]
         return ordinary
 
@@ -196,6 +267,56 @@ class CycleRecovery:
         self._cycle: list[int] = []
         self._history: deque[list[int]] = deque(maxlen=2)
         self._plan: int | None = None
+        self._plateau: Plateau | None = None
+
+    def plateau_limit(
+        self, sample: BatterySample, conserve: bool, peak: int, budget: WriteBudget
+    ) -> int | None:
+        """Pass the whole proposed rise through the existing 30-second hold."""
+        if len(self._cycle) == 1:
+            self._plateau = None
+            if (
+                conserve
+                and sample.limit == sample.output == 0
+                and len(self._history) == 2
+                and self._history[0] == self._history[1]
+                and sample.request == self._history[0][0]
+            ):
+                self._plateau = plan_plateau(
+                    self._history[0], sample.ms, self._rate, peak
+                )
+                if self._plateau and not budget.can_lead_cut(self._plateau.cut_ms):
+                    self._plateau = None
+        plan = self._plateau
+        if plan is None:
+            return None
+        if (
+            sample.ms >= plan.cut_ms
+            or sample.request != plan.request
+            or self._plan is not None
+            or (
+                len(self._cycle) > 1 + RISE_HOLD_S // SAMPLE_S
+                and sample.limit != plan.limit
+            )
+        ):
+            self._plateau = None
+            return None
+        return plan.limit
+
+    def lead_cut(self, ms: int, cap: int, output: int, available: int) -> int | None:
+        """Tighten a confirmed plateau once, without fabricating a heartbeat."""
+        plan = self._plateau
+        if plan is None or ms != plan.cut_ms:
+            return None
+        self._plateau = None
+        if (
+            self._last != ms + 1000 - SAMPLE_MS
+            or cap != plan.limit
+            or output != cap
+            or available < plan.request
+        ):
+            return None
+        return plan.cut
 
     def _plateau_energy(self, limit: int, seconds: int) -> int:
         """Delivered watt-seconds from rest, including the one-second ramp."""
@@ -248,6 +369,7 @@ class CycleRecovery:
             self._history.clear()
             self._cycle = []
             self._plan = None
+            self._plateau = None
             rising = False
         self._last = sample.ms
         self._zero = request == 0
@@ -313,6 +435,9 @@ def regressions(baseline: dict[str, Any], candidate: dict[str, Any]) -> list[str
         "day_peak",
     )
     failed = [key for key in limits if candidate[key] > baseline[key]]
+    for key in ("zero_load_peak_w", "load_drop_peak_w"):
+        if key in baseline and candidate[key] > baseline[key]:
+            failed.append(key)
     if candidate["cap_above_request_count"]:
         failed.append("cap_above_request_count")
     if candidate["discharge_ws"] >= baseline["discharge_ws"]:
@@ -381,6 +506,7 @@ def replay(
     battery_aware: bool = False,
     optimize: bool = False,
     refine_cuts: bool = True,
+    protect_zero: bool = True,
 ) -> dict[str, Any]:
     if optimize and (budget is None or reference is not None):
         raise ValueError("Reserve optimization requires a local write budget")
@@ -388,6 +514,7 @@ def replay(
     # The candidate quantizes before the limiter so a paired reduction
     # can retain watt precision without changing the hold or admission.
     refine_cuts = optimize and refine_cuts
+    protect_zero = refine_cuts and protect_zero
     step = 1 if refine_cuts else STEP_W
     limiter = PowerLimiter(RATING, step_watts=step, hold_seconds=RISE_HOLD_S)
     falling = FallingRequests()
@@ -395,11 +522,13 @@ def replay(
     cycle_rises = 0
     priority = ReservePriority(rate)
     held = peak_export = prior_peak = 0
-    grouped = paired = 0
+    grouped = paired = early = 0
     upstream = reference(RATING) if reference else None
     cap = RATING
     output = conditions(scenario, 0)[0]
     writes = peak = late = export = discharge = 0
+    zero_peak = zero_export = drop_peak = 0
+    previous_demand = 0
     last = None
     recent: deque[int] = deque()
     for tick in range(seconds):
@@ -462,9 +591,26 @@ def replay(
                     proposed = min(proposed, cycle_cap)
                 if refine_cuts:
                     proposed = falling.refine(
-                        sample, proposed, rate, peak_export, conserve
+                        sample,
+                        proposed,
+                        rate,
+                        peak_export,
+                        conserve,
+                        protect_zero=protect_zero,
                     )
-            wish = limiter.update(tick, proposed).limit_watts
+                if protect_zero and budget is not None:
+                    plateau = recovery.plateau_limit(
+                        sample, conserve, peak_export, budget
+                    )
+                    if plateau is not None:
+                        proposed = plateau
+            ceiling = RATING
+            if protect_zero and request is None:
+                cut = recovery.lead_cut(now_ms, cap, output, available)
+                if cut is not None:
+                    ceiling = cut
+                    early += 1
+            wish = limiter.update(tick, proposed, ceiling_watts=ceiling).limit_watts
             if optimize and sample is not None and budget is not None:
                 using_reserve = (
                     budget.utilization() >= 1 and not budget.reserve_pressure()
@@ -490,11 +636,20 @@ def replay(
         output = min(available, max(output - rate, min(output + rate, cap, available)))
         export += max(0, output - demand)
         peak_export = max(peak_export, output - demand)
+        if demand == 0:
+            zero_peak = max(zero_peak, output)
+            zero_export += output
+        if demand < previous_demand:
+            drop_peak = max(drop_peak, output - demand)
+        previous_demand = demand
         discharge += min(DISCHARGE_LIMIT, max(0, demand - GRID_TARGET - output))
     result = dict(
         writes=writes,
         hour_peak=peak,
         peak_export_w=max(prior_peak, peak_export),
+        zero_load_peak_w=zero_peak,
+        zero_load_export_ws=zero_export,
+        load_drop_peak_w=drop_peak,
         export_ws=export,
         discharge_ws=discharge,
         export_wh=round(export / 3600, 3),
@@ -510,6 +665,7 @@ def replay(
         result["reserve_holds"] = held + priority.held
         result["cycle_rises"] = cycle_rises
         result["paired_cuts"] = paired + falling.paired_cuts
+        result["early_cuts"] = early
     return result
 
 
@@ -558,10 +714,11 @@ def run(
                     else checkpoint
                 ),
                 battery_aware=name == "battery_aware",
-                optimize=name in ("coarse", "candidate"),
-                refine_cuts=name == "candidate",
+                optimize=name in ("coarse", "paired", "candidate"),
+                refine_cuts=name in ("paired", "candidate"),
+                protect_zero=name == "candidate",
             )
-            for name in ("adaptive", "battery_aware", "coarse", "candidate")
+            for name in ("adaptive", "battery_aware", "coarse", "paired", "candidate")
         }
 
     if restart_at is None:
@@ -588,8 +745,12 @@ def run(
     # beats battery_aware but spends an extra command over the coarse run.
     coarse_failed = regressions(runs["battery_aware"], runs["coarse"])
     incumbent = "battery_aware" if coarse_failed else "coarse"
+    paired_failed = regressions(runs[incumbent], runs["paired"])
+    if not paired_failed:
+        incumbent = "paired"
     failed = regressions(runs[incumbent], runs["candidate"])
     result["coarse_rejected_by"] = coarse_failed
+    result["paired_rejected_by"] = paired_failed
     result["rejected_by"] = failed
     result["selected_policy"] = incumbent if failed else "candidate"
     result["optimized"] = result[result["selected_policy"]].copy()
