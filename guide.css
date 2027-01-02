@@ -584,3 +584,162 @@ header .save {
     margin-left: 0;
   }
 }
+aside {
+  background: linear-gradient(163deg, #12374a 0%, #102b3f 38%, #0b2236 100%);
+}
+.brand {
+  margin-bottom: 18px;
+}
+.brand svg {
+  filter: drop-shadow(0 0 9px #59dcc850);
+}
+.languages {
+  display: flex;
+  gap: 3px;
+  background: #081e2d99;
+  padding: 4px;
+  border-radius: 10px;
+  border: 1px solid #416173;
+  margin-bottom: 13px;
+}
+.languages button,
+#phone .languages button {
+  flex: 1;
+  border: none;
+  border-radius: 7px;
+  background: transparent;
+  padding: 6px 7px;
+  font-size: 13px;
+  font-weight: 600;
+  line-height: 1.5;
+  color: #c4dae4;
+  transition: background 0.12s;
+}
+.languages button:hover,
+#phone .languages button:hover {
+  background: #24465b;
+  color: white;
+}
+.languages button[aria-pressed="true"],
+#phone .languages button[aria-pressed="true"] {
+  background: #a2ecdc;
+  color: #0a3641;
+  box-shadow: 0 1px 3px #0003;
+}
+:focus-visible {
+  outline: 3px solid #149f91;
+  outline-offset: 3px;
+}
+aside :focus-visible,
+#phone :focus-visible {
+  outline-color: #f7d18e;
+}
+nav h3 + small {
+  padding: 0 11px 6px;
+  color: #ffde9e;
+}
+aside output:not(:empty) {
+  display: block;
+  padding: 11px 8px 0;
+  font-size: 13px;
+  color: #a2ecdc;
+}
+aside footer .save {
+  display: inline-block;
+  border-radius: 7px;
+  padding: 8px 13px;
+  font-size: 14px;
+  font-weight: 600;
+  text-decoration: none;
+  background: #204359;
+  margin-bottom: 12px;
+}
+header {
+  flex-wrap: wrap;
+}
+header b {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+}
+header b:before {
+  content: "";
+  width: 7px;
+  height: 7px;
+  background: #159889;
+  border-radius: 50%;
+}
+header b.dev:before {
+  background: #db871b;
+}
+header a:hover {
+  text-decoration: underline;
+}
+h1 {
+  letter-spacing: -0.035em;
+}
+#Home h1 + p {
+  color: #334f63;
+  line-height: 1.65;
+}
+.notice {
+  background: #fff6e6;
+  border-left: 4px solid #df9224;
+  padding: 12px 18px;
+}
+@media (max-width: 780px) {
+  #phone {
+    padding: 8px 12px;
+    gap: 7px;
+  }
+  #phone .languages {
+    margin: 0;
+    padding: 3px;
+  }
+  #phone .languages button {
+    font-size: 12px;
+    padding: 5px 8px;
+  }
+  #phone button[aria-controls] {
+    font-size: 13px;
+    padding: 6px 9px;
+  }
+  #phone strong {
+    font-size: 14px;
+    letter-spacing: -0.45px;
+  }
+  aside .languages {
+    display: none;
+  }
+  aside input[type="search"] {
+    font-size: 16px;
+  }
+  header b {
+    letter-spacing: 0.5px;
+    font-size: 10px;
+  }
+  header {
+    font-size: 12px;
+    gap: 7px;
+  }
+  th {
+    overflow-wrap: anywhere;
+  }
+}
+@media (max-width: 355px) {
+  #phone strong {
+    display: none;
+  }
+  #phone .languages {
+    flex: 1;
+  }
+}
+@media print {
+  #phone {
+    display: none;
+  }
+}
+
+nav a[hidden] {
+  display: none;
+}

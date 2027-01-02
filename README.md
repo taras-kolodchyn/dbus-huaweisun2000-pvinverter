@@ -1,12 +1,27 @@
 # SUN2000 field guide
 
-[Open the guide](https://taras-kolodchyn.github.io/dbus-huaweisun2000-pvinverter/) · [Wiki source](https://github.com/taras-kolodchyn/dbus-huaweisun2000-pvinverter/wiki) · [Driver](https://github.com/taras-kolodchyn/dbus-huaweisun2000-pvinverter)
+[English](https://taras-kolodchyn.github.io/dbus-huaweisun2000-pvinverter/?lang=en) · [Українська](https://taras-kolodchyn.github.io/dbus-huaweisun2000-pvinverter/?lang=uk) · [Wiki](https://github.com/taras-kolodchyn/dbus-huaweisun2000-pvinverter/wiki) · [Publishing runs](https://github.com/taras-kolodchyn/dbus-huaweisun2000-pvinverter/actions/workflows/field-guide.yml)
 
-GitHub Pages serves `docs/` from `gh-pages`. The website and the downloadable HTML use the same Wiki revision. Each publication is a reviewed snapshot. Wiki edits alone do not republish the site.
+This branch holds the guide generator. The [workflow on main](https://github.com/taras-kolodchyn/dbus-huaweisun2000-pvinverter/blob/main/.github/workflows/field-guide.yml) builds the website and the self-contained offline edition from the same Wiki checkout. Publication uses the GitHub Pages environment. The tracked `docs/` directory retains the pre-automation snapshot for rollback. The workflow excludes it from checkout and publishes a fresh build. Leave local preview output out of source commits.
 
-## Refresh the guide
+## Edit a chapter
 
-Use a separate checkout of this branch with Git, Node.js 22.13 or newer and npm.
+1. Edit the English Wiki page or its Ukrainian counterpart with the `UK-` prefix, for example [Home](https://github.com/taras-kolodchyn/dbus-huaweisun2000-pvinverter/wiki/Home) and [UK-Home](https://github.com/taras-kolodchyn/dbus-huaweisun2000-pvinverter/wiki/UK-Home).
+2. Use full Wiki URLs for cross-references. Link to the matching language. Put screenshots on their own lines as PNG images from the Wiki `assets/` directory. Use only public data.
+3. Translate the prose, captions and headings. Preserve shell commands, configuration keys and values. When the English source changes, the Ukrainian article displays a review notice. After reviewing the translation against the current English Markdown, replace its trailing `<!-- source-sha256: … -->` value with the SHA-256 of the exact English file. The build log prints the expected digest. For example, run `shasum -a 256 .wiki/Home.md`.
+4. Newly added Markdown pages appear under More pages. When only one language is available the other version links to that source and shows a notice. Add a curated title and position in `build.cjs` for permanent chapters. Update links before deleting or renaming a chapter. A missing required chapter, broken internal link or missing image stops publication.
+
+The site chooses a supported browser language on first visit and remembers a manual selection. Share a language and chapter directly with a link such as [Перевірка у VRM](https://taras-kolodchyn.github.io/dbus-huaweisun2000-pvinverter/?lang=uk#Verify-in-VRM).
+
+## Publication
+
+A Wiki event triggers a build. A scheduled check at minutes 17 and 47 of each hour compares the [published Wiki revision](https://taras-kolodchyn.github.io/dbus-huaweisun2000-pvinverter/wiki-revision.txt) and [generator revision](https://taras-kolodchyn.github.io/dbus-huaweisun2000-pvinverter/site-revision.txt) with their Git repositories. This catches direct Git pushes, deletions and generator changes. Unchanged scheduled runs skip deployment. GitHub can delay scheduled jobs.
+
+To rebuild immediately, open **Actions → Publish field guide → Run workflow** on `main`. A failed build leaves the last successful Pages deployment online. Check the build log and fix the source before trying again.
+
+## Local preview
+
+Use a dedicated checkout, Git, Node.js 24 and npm.
 
 ```sh
 git clone --single-branch --branch gh-pages https://github.com/taras-kolodchyn/dbus-huaweisun2000-pvinverter.git field-guide
@@ -16,19 +31,6 @@ npm ci --ignore-scripts
 npm run build
 ```
 
-For subsequent updates, run `git pull --ff-only` in the guide checkout, then `git -C .wiki pull --ff-only` and `npm run build`. A separate clean Wiki checkout also works with `npm run build -- /path/to/wiki`.
+For subsequent builds, run `git pull --ff-only` and `git -C .wiki pull --ff-only` first. To use another clean checkout, run `npm run build -- /path/to/wiki`.
 
-Edit the Wiki for article content. Edit `guide.css` and `guide.js` here for presentation and interactions. Keep chapter order, version labels and the two text alternatives for the Wiki diagrams in `build.cjs` in sync with the source. The build checks chapter coverage, screenshot coverage and internal anchors.
-
-## Publish
-
-Preview `docs/index.html` and `docs/SUN2000-Guide.html` locally. Check mobile navigation, search, images and offline use. Review the Wiki diff since the revision in `git show HEAD:docs/wiki-revision.txt` and check `git status --short` for obsolete assets. Only publish public material.
-
-```sh
-git add docs
-git diff --cached --stat
-git commit -m "Refresh the field guide from the Wiki"
-git push origin gh-pages
-```
-
-Verify the published [Wiki revision](https://taras-kolodchyn.github.io/dbus-huaweisun2000-pvinverter/wiki-revision.txt) and both editions once the Pages deployment completes.
+Open `docs/index.html` and `docs/SUN2000-Guide.html` in a browser. Check search, chapter navigation, the language switch and screenshot enlargement at desktop and phone widths. Check the offline file without network access. Edit `guide.css` and `guide.js` for layout and interactions.
