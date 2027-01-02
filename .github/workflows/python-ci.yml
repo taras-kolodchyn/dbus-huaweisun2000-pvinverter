@@ -14,7 +14,8 @@ on:
 jobs:
   ci:
     runs-on: ubuntu-24.04
-    timeout-minutes: 20
+    # Allow two full coverage runs plus mutation and container tests.
+    timeout-minutes: 25
     steps:
       - name: Checkout code
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -66,7 +67,7 @@ jobs:
         id: baseline
         if: ${{ !env.ACT && !startsWith(github.ref, 'refs/tags/') }}
         continue-on-error: true
-        timeout-minutes: 6
+        timeout-minutes: 10
         env:
           TARGET: ${{ github.event.pull_request.head.sha || github.sha }}
         run: bash ci/previous-coverage.sh "$TARGET"
@@ -80,6 +81,9 @@ jobs:
           if [[ "$BASELINE" == success ]]; then
             options+=(--previous previous-coverage.json)
           else
+            if [[ "$BASELINE" == failure ]]; then
+              echo "::warning::Previous coverage run failed. The report will omit coverage changes."
+            fi
             echo "Previous coverage unavailable. Current thresholds still apply." >> "$GITHUB_STEP_SUMMARY"
           fi
           python ci/quality.py coverage.json "${options[@]}" | tee -a "$GITHUB_STEP_SUMMARY"
