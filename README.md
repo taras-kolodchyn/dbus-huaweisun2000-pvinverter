@@ -7,14 +7,15 @@
 
 Monitor your Huawei SUN2000 on a Cerbo GX and in the VRM Portal.
 `dbus-huaweisun2000-pvinverter` reads the inverter over Modbus TCP and publishes
-a native PV inverter service on Venus OS. The driver sends no power commands.
+a native PV inverter service on Venus OS. The driver sends no power commands
+and reconnects automatically after a lost connection.
 
-**[Illustrated setup guide](https://github.com/taras-kolodchyn/dbus-huaweisun2000-pvinverter/wiki)** · [Download release ZIP](https://github.com/taras-kolodchyn/dbus-huaweisun2000-pvinverter/releases/latest/download/dbus-huaweisun2000-pvinverter.zip) · [Troubleshooting](https://github.com/taras-kolodchyn/dbus-huaweisun2000-pvinverter/wiki/Troubleshooting)
+**[Wiki · Illustrated setup guide](https://github.com/taras-kolodchyn/dbus-huaweisun2000-pvinverter/wiki)** · [Download release ZIP](https://github.com/taras-kolodchyn/dbus-huaweisun2000-pvinverter/releases/latest/download/dbus-huaweisun2000-pvinverter.zip) · [Troubleshooting](https://github.com/taras-kolodchyn/dbus-huaweisun2000-pvinverter/wiki/Troubleshooting)
 
-![Huawei SUN2000 on GX showing 807 W, cumulative energy and three phase readings](img/new-ui/main-ui-2.png)
+![Cerbo GX showing Huawei SUN2000 at 545 W, three AC phases and AC input 2](https://raw.githubusercontent.com/wiki/taras-kolodchyn/dbus-huaweisun2000-pvinverter/assets/gx-position.png)
 
-*GX → Overview → Solar yield → Huawei SUN2000.* Check live AC power, accumulated
-energy and phase readings. The driver reconnects automatically after a lost connection.
+**Cerbo GX** · Open **Overview → Solar → Huawei SUN2000** to check AC power and
+each phase. [See the GX walkthrough in the Wiki](https://github.com/taras-kolodchyn/dbus-huaweisun2000-pvinverter/wiki/Verify-on-GX).
 
 ## Requirements
 
@@ -69,8 +70,13 @@ svstat /service/dbus-huaweisun2000-pvinverter
 dbus -y com.victronenergy.pvinverter.sun2000 /Ac/Power GetValue
 ```
 
-Open [Solar yield on GX](https://github.com/taras-kolodchyn/dbus-huaweisun2000-pvinverter/wiki/Verify-on-GX), then check the
-[VRM device list](https://github.com/taras-kolodchyn/dbus-huaweisun2000-pvinverter/wiki/Verify-in-VRM). If readings are missing, inspect the log.
+![VRM Dashboard showing 697 W from the PV inverter and 667 W from solar chargers](https://raw.githubusercontent.com/wiki/taras-kolodchyn/dbus-huaweisun2000-pvinverter/assets/vrm-flow.png)
+
+**VRM Dashboard** · In this example, **PV Inverter** supplies 697 W and **PV Charger**
+supplies 667 W. Together they account for **1,364 W** of total solar power.
+[Find your inverter in VRM](https://github.com/taras-kolodchyn/dbus-huaweisun2000-pvinverter/wiki/Verify-in-VRM).
+
+If readings are missing, inspect the log.
 
 ```sh
 tail -n 20 /var/log/dbus-huaweisun2000/current | tai64nlocal
