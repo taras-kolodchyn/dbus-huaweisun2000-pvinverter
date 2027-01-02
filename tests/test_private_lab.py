@@ -18,9 +18,10 @@ import simulate_dbus_power_limit as lab  # noqa: E402
 
 @pytest.fixture
 def bus(monkeypatch):
-    from test_service import FakeService, m
+    from driver_lab.bus import FakeDBus
+    from driver_lab.service import m
 
-    class Service(FakeService):
+    class Service(FakeDBus):
         def add_path(self, path, initial=None, itemtype=None, **options):
             super().add_path(path, initial, **options)
             item = itemtype() if itemtype else SimpleNamespace()

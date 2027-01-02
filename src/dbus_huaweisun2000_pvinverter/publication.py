@@ -43,22 +43,6 @@ class PVPublisher:
             self._write_diagnostics(paths, pending)
         return pending
 
-    def failed(self, error: Exception) -> PollState:
-        failed = self.state.failure()
-        LOG.warning(
-            "Update failed for %s (failure #%d, retry in %.1fs): %s",
-            self.name,
-            failed.consecutive,
-            failed.delay_ms / 1000,
-            error,
-        )
-        try:
-            self.publish_offline(failed, str(error))
-        except Exception:
-            # A broken D-Bus connection must not swallow the next poll.
-            LOG.exception("Could not publish offline status")
-        return failed
-
     def publish_offline(self, state: PollState, reason: str) -> None:
         """Retry an interrupted offline batch without counting another failure."""
         with self.bus as paths:

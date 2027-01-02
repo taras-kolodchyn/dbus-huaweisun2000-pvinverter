@@ -98,6 +98,7 @@ def test_campaign_covers_all_critical_paths_and_has_distinct_mutations():
     assert {
         "block_reader.py",
         "poll_cycle.py",
+        "poll_watchdog.py",
         "publication.py",
         "shadow_coordinator.py",
         "victron_shadow.py",
@@ -117,9 +118,16 @@ def test_watchdog_campaign_uses_the_same_guards_and_fixtures_as_the_suite(tmp_pa
     assert staged == tmp_path / "src" / lab.PACKAGE
     for name in (
         "tests/conftest.py",
-        "tests/test_service.py",
-        "tests/test_monitoring_contract.py",
+        "tests/driver_lab/monitoring.py",
+        "tests/driver_lab/venus.py",
         "tools/simulate_power_limit.py",
         "configure.sh",
     ):
         assert (tmp_path / name).read_bytes() == (lab.ROOT / name).read_bytes()
+
+
+def test_missing_test_pattern_aborts_instead_of_running_unrelated_tests(tmp_path):
+    with pytest.raises(ValueError, match="No test modules match"):
+        lab._stage(
+            lab.ROOT, tmp_path, {"poll_cycle.py": ("test_missing_*.py", ("update",))}
+        )

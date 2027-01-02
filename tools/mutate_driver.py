@@ -20,19 +20,23 @@ ROOT = Path(__file__).resolve().parents[1]
 Plan = Mapping[str, tuple[str, tuple[str, ...]]]
 PLAN: Plan = {
     "sun2000_modbus/inverter.py": ("test_inverter.py", ("_checked_payload",)),
-    "modbus_groups.py": ("test_connector_modbus.py", ("fresh",)),
+    "modbus_groups.py": ("test_connector_*.py", ("fresh",)),
     "pv_metrics.py": (
-        "test_connector_modbus.py",
+        "test_connector_*.py",
         ("pv_summary", "energy_summary", "ac_summary"),
     ),
-    "polling.py": ("test_service.py", ("idle_sample", "mode")),
-    "main.py": ("test_service.py", ("_handlechangedvalue",)),
+    "polling.py": ("test_service*.py", ("idle_sample", "mode")),
+    "main.py": ("test_service*.py", ("_handlechangedvalue",)),
+    "poll_watchdog.py": (
+        "test_poll_watchdog.py",
+        ("expired", "begin", "failed", "check"),
+    ),
     "poll_cycle.py": (
         "test_poll_watchdog.py",
-        ("probe_rating", "_expired", "watchdog", "_deliver", "update", "_finish_meter"),
+        ("probe_rating", "watchdog", "_fail", "_deliver", "_finish_meter"),
     ),
     "block_reader.py": (
-        "test_connector_modbus.py",
+        "test_connector_*.py",
         (
             "string_timestamp",
             "_read_live_batch_values",
@@ -41,8 +45,8 @@ PLAN: Plan = {
             "device_status",
         ),
     ),
-    "publication.py": ("test_service.py", ("publish", "health")),
-    "shadow_coordinator.py": ("test_service.py", ("_estimate", "observe", "refresh")),
+    "publication.py": ("test_service*.py", ("publish", "health")),
+    "shadow_coordinator.py": ("test_service*.py", ("_estimate", "observe", "refresh")),
     "victron_shadow.py": (
         "test_victron_shadow.py",
         (
@@ -206,7 +210,10 @@ def _test(folder: Path, test: str, label: str) -> str | None:
             "--tb=short",
             "--junitxml",
             str(report),
-            "tests/" + test,
+            *[
+                str(p.relative_to(folder))
+                for p in sorted((folder / "tests").glob(test))
+            ],
         ],
         cwd=folder,
         env=env,
@@ -264,10 +271,19 @@ def _stage(root: Path, folder: Path, plan: Plan) -> Path:
     guard = root / "tests" / "conftest.py"
     if guard.exists():
         shutil.copyfile(guard, folder / "tests" / guard.name)
-    # The watchdog rig uses the service and monitoring fixtures.
-    if "poll_cycle.py" in plan:
-        for helper in ("test_service.py", "test_monitoring_contract.py"):
-            shutil.copyfile(root / "tests" / helper, folder / "tests" / helper)
+    adapters = root / "tests" / "driver_lab"
+    if adapters.is_dir():
+        shutil.copytree(
+            adapters,
+            folder / "tests" / adapters.name,
+            ignore=shutil.ignore_patterns("__pycache__", "*.pyc"),
+        )
+    for pattern in sorted({test for test, _ in plan.values()}):
+        files = list((root / "tests").glob(pattern))
+        if not files:
+            raise ValueError(f"No test modules match {pattern}")
+        for path in files:
+            shutil.copyfile(path, folder / "tests" / path.name)
     return pkg
 
 
@@ -277,7 +293,6 @@ def run(root: Path = ROOT, plan: Plan = PLAN) -> dict[str, Any]:
         folder = Path(tmp)
         pkg = _stage(root, folder, plan)
         for test in sorted({test for test, _ in plan.values()}):
-            shutil.copyfile(root / "tests" / test, folder / "tests" / test)
             failure = _test(folder, test, "baseline")
             if failure:
                 raise RuntimeError(f"Failing baseline: {test}::{failure}")

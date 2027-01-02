@@ -74,7 +74,11 @@ class PollState:
             latencies=(*self.latencies[-9:], latency),
         )
 
-    def failure(self) -> PollState:
+    def failure(self, *, counted: bool = False) -> PollState:
+        # A successful PV publication can reset the backoff before a later
+        # stage of an already reported cycle times out.
+        if counted:
+            return replace(self, consecutive=max(1, self.consecutive), idle_count=0)
         return replace(
             self,
             failures=self.failures + 1,

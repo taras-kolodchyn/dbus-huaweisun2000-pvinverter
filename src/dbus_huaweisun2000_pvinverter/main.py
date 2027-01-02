@@ -37,7 +37,8 @@ from .service_paths import (
 from .formatters import FORMATTERS  # noqa: F401 - retained for service clients
 from .telemetry import Row as Sample
 from .polling import PollState
-from .poll_cycle import PVObservation, PollCoordinator
+from .poll_watchdog import Expiry
+from .poll_cycle import Invalidation, PVObservation, PollCoordinator
 from .publication import PVPublisher
 from .shadow_coordinator import ShadowCoordinator
 from .settings import HuaweiSUN2000Settings
@@ -297,9 +298,10 @@ class DbusSun2000Service:
     def _update(self) -> bool:
         return self._cycle.update()
 
-    def _expire(self, pv_lost: bool) -> None:
+    def _expire(self, notice: Invalidation) -> None:
+        pv_lost = notice.event is not Expiry.PAIR
         if self._shadow is not None:
-            self._shadow.expire(pv_lost)
+            self._shadow.expire(pv_lost, notice.failed_pv)
         if self._smart_meter is not None:
             state = "inverter-offline" if pv_lost else "offline"
             self._publish_smart_meter(empty_snapshot(state))

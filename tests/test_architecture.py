@@ -17,6 +17,7 @@ CORE = {
     "shadow_targets",
     "victron_shadow",
     "polling",
+    "poll_watchdog",
     "pv_metrics",
     "string_health",
     "health_alarms",

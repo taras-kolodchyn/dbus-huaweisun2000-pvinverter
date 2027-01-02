@@ -40,6 +40,9 @@ Validate scalar types and units when constructing snapshots in `samples.py`.
 Keep Unix timestamps for recordings separate from monotonic deadlines.
 `poll_cycle.py` serializes PV, meter and readiness reads. A failed publication
 must invalidate that observation before further diagnostics.
+Keep the deadline and failure transitions in `poll_watchdog.py`. Pass elapsed
+time into the state machine. A cycle can report a failure only once, including
+when a previous reading expires before the worker returns.
 Keep the expiry timer on GLib. Discard late results before publication and
 wait for the worker to return before resetting its caches or scheduling a retry.
 `publication.py` updates the PV service, and `shadow_coordinator.py` matches
@@ -49,6 +52,9 @@ should acquire the real Modbus connection.
 The PR workflow checks [coverage and mutations](docs/development.md#driver-coverage-and-mutation-tests).
 When changing D-Bus paths, review initial types, access and the values after
 loss of communication. Keep the monitoring service free of writable ESS limits.
+Use the shared adapters in `tests/driver_lab/` instead of importing fixtures
+from other test modules. Run the [offline soak](docs/development.md#offline-monitoring-soak)
+when changing the worker, watchdog, or retry schedule.
 
 ## Coding guidelines
 

@@ -5,49 +5,26 @@ from types import SimpleNamespace
 
 import pytest
 
-from test_monitoring_contract import monitor
+from driver_lab.monitoring import monitor
+from driver_lab.clock import VirtualClock, VirtualWorker
 
 
 @pytest.fixture
-def rig(tmp_path, monkeypatch):
-    from test_service import m
-
-    work, callbacks = [], []
-    clock = SimpleNamespace(now=100.0)
-
-    def submit(action):
-        future = Future()
-        work.append((action, future))
-        return future
-
-    def respond():
-        action, future = work.pop(0)
-        future.set_result(action())
-        cb, value = callbacks.pop(0)
-        cb(value)
-        return lambda: cb(value)
-
-    def drain():
-        while work:
-            respond()
-
-    monkeypatch.setattr(
-        m.GLib, "idle_add", lambda cb, v: callbacks.append((cb, v)), raising=False
-    )
-    monkeypatch.setattr("time.monotonic", lambda: clock.now)
-    monkeypatch.setattr("time.time", lambda: 1700000000 + clock.now)
-    svc, _, reads, timers = monitor(tmp_path, SimpleNamespace(submit=submit))
-    svc._smart_meter._clock = svc._probe.clock = lambda: clock.now
-    return SimpleNamespace(
-        service=svc,
-        timers=timers,
-        paths=svc._dbusservice.paths,
-        reads=reads,
-        clock=clock,
-        work=work,
-        respond=respond,
-        drain=drain,
-    )
+def rig(tmp_path):
+    worker = VirtualWorker()
+    with VirtualClock().install() as clock, worker.install():
+        svc, _, reads, timers = monitor(tmp_path, worker)
+        svc._smart_meter._clock = svc._probe.clock = clock.monotonic
+        yield SimpleNamespace(
+            service=svc,
+            timers=timers,
+            paths=svc._dbusservice.paths,
+            reads=reads,
+            clock=clock,
+            work=worker.work,
+            respond=worker.respond,
+            drain=worker.drain,
+        )
 
 
 def start(rig):
@@ -273,7 +250,8 @@ def test_pv_snapshot_cannot_be_changed_during_a_meter_read(rig):
 
 
 def test_minimal_service_expires_without_a_meter_probe_or_monitor(monkeypatch):
-    from test_service import m, FakeService, FakeSettingsForService, SpyTimeout
+    from driver_lab.bus import FakeDBus
+    from driver_lab.service import m, FakeSettingsForService, SpyTimeout
 
     timers = SpyTimeout()
     result = Future()
@@ -289,7 +267,7 @@ def test_minimal_service_expires_without_a_meter_probe_or_monitor(monkeypatch):
         m._build_dbus_paths(),
         device,
         timeout_add=timers.add,
-        service_factory=FakeService,
+        service_factory=FakeDBus,
         read_executor=SimpleNamespace(submit=lambda action: result),
     )
     timers.func()
@@ -299,3 +277,126 @@ def test_minimal_service_expires_without_a_meter_probe_or_monitor(monkeypatch):
     assert service._dbusservice.paths["/Connected"] == 0
     assert service._dbusservice.paths["/Ac/Power"] is None
     assert timers.ms == 5000
+
+
+@pytest.mark.parametrize("age", [12, 12.01, 13, 14, 18, 18.01])
+def test_sample_expiry_and_worker_failure_charge_the_same_cycle_once(rig, age):
+    tick = start(rig)
+    rig.service._data_connector.getData = lambda: None
+    rig.clock.now += 6
+    rig.timers.func()
+    rig.clock.now += age - 6
+    tick()
+    rig.drain()
+    assert rig.paths["/Diagnostics/FailureCount"] == 1
+    assert rig.paths["/Diagnostics/ConsecutiveFailures"] == 1
+    assert rig.timers.ms == 5000
+    rig.clock.now += 5
+    rig.timers.func()
+    rig.drain()
+    assert rig.paths["/Diagnostics/FailureCount"] == 2
+    assert rig.timers.ms == 10000
+
+
+@pytest.mark.parametrize("outage", [1, 3, 7])
+def test_lost_offline_publication_retries_independently_of_modbus(
+    rig, monkeypatch, outage
+):
+    tick = start(rig)
+    connector = rig.service._data_connector
+    connector.getData = lambda: None
+    rig.clock.now += 1
+    rig.timers.func()
+    with monkeypatch.context() as patch:
+        patch.setattr(rig.service._dbusservice, "offline", True)
+        rig.drain()
+        for _ in range(outage):
+            rig.clock.now += 1
+            tick()
+    reads, timers = rig.reads.copy(), rig.timers.calls.copy()
+    tick()
+    assert rig.paths["/Connected"] == 0
+    assert rig.paths["/Ac/Power"] is None
+    assert rig.paths["/Diagnostics/FailureCount"] == 1
+    assert rig.paths["/Diagnostics/Shadow/Total/Limit"] is None
+    assert rig.paths["/Diagnostics/SmartMeter/Power"] is None
+    assert rig.paths["/Diagnostics/PowerReadiness/R40125/Value"] is None
+    assert rig.reads == reads and rig.timers.calls == timers and not rig.work
+
+
+def test_restored_dbus_does_not_overwrite_a_new_generation(rig, monkeypatch):
+    tick = start(rig)
+    connector = rig.service._data_connector
+    with monkeypatch.context() as patch:
+        patch.setattr(connector, "getData", lambda: None)
+        patch.setattr(rig.service._dbusservice, "offline", True)
+        rig.timers.func()
+        rig.drain()
+    rig.clock.now += 5
+    rig.timers.func()
+    rig.drain()
+    tick()
+    assert rig.paths["/Connected"] == 1
+    assert rig.paths["/Ac/Power"] == 14000
+    assert rig.paths["/Diagnostics/FailureCount"] == 1
+    assert rig.paths["/Diagnostics/ConsecutiveFailures"] == 0
+
+
+def test_late_success_followed_by_stuck_meter_keeps_offline_backoff(rig):
+    tick = start(rig)
+    rig.clock.now += 5
+    rig.timers.func()
+    rig.clock.now += 8
+    tick()
+    rig.respond()
+    assert rig.paths["/Connected"] == 1
+    rig.clock.now += 5
+    tick()
+    rig.drain()
+    assert rig.paths["/Connected"] == 0
+    assert rig.paths["/Diagnostics/FailureCount"] == 1
+    assert rig.paths["/Diagnostics/PollingMode"] == "offline"
+    assert rig.timers.ms == 5000
+
+
+@pytest.mark.parametrize("warm", [False, True])
+def test_read_error_reports_inverter_offline_even_before_first_valid_pv(rig, warm):
+    if warm:
+        start(rig)
+    rig.service._data_connector.getData = lambda: None
+    rig.timers.func()
+    rig.drain()
+    root = "/Diagnostics/Shadow/Victron/"
+    assert rig.paths[root + "State"] == "inverter-lost"
+    assert rig.paths[root + "MeterState"] == "inverter-offline"
+    assert rig.paths[root + "Reason"] == "inverter-offline"
+
+
+def test_logged_backoff_matches_scheduled_seconds(rig, caplog):
+    rig.service._data_connector.getData = lambda: None
+    for seconds in (5, 10):
+        rig.timers.func()
+        rig.drain()
+        assert rig.timers.ms == seconds * 1000
+        assert f"retry in {seconds:.1f}s" in caplog.text
+
+
+def test_fresh_meter_supersedes_a_failed_pair_invalidation(rig, monkeypatch):
+    tick = start(rig)
+    rig.clock.now += 9
+    rig.timers.func()
+    rig.respond()
+    rig.clock.now += 4
+
+    def lost_flush(notice):
+        raise OSError("temporary failure publishing expired pair")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(rig.service._cycle, "on_expire", lost_flush)
+        tick()
+        rig.respond()
+    tick()
+    rig.drain()
+    assert rig.paths["/Diagnostics/SmartMeter/Power"] == 0
+    assert rig.paths["/Diagnostics/Shadow/PairIssue"] == "pair-skew"
+    assert rig.paths["/Diagnostics/FailureCount"] == 0
