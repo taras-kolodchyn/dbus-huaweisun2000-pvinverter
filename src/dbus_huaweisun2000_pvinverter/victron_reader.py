@@ -77,6 +77,15 @@ class VictronReader:
         self._notify: Callable[[], None] | None = None
         self._events = GXEvents(bus, self._revoke)
 
+    @property
+    def signals(self) -> frozenset[str]:
+        return self._events.active
+
+    def close(self) -> None:
+        self._notify = None
+        self._events.close()
+        self._revoke()
+
     def _revoke(self) -> None:
         self._events.binding = self._events.sample = None
         self._batch += 1
@@ -88,6 +97,12 @@ class VictronReader:
         now = self.clock()
         if self.started is not None and now - self.started < 2:
             return
+        previous = self.signals
+        if not self._events.ensure(now):
+            return
+        if self.signals != previous:
+            # A sample taken in the gap cannot qualify after re-registration.
+            self.snapshot = self._binding = self._events.sample = None
         expired = self.started is not None and self.snapshot is not None
         self._batch += 1
         batch = self._batch

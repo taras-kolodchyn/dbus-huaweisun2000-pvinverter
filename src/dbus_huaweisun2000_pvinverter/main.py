@@ -238,7 +238,7 @@ def _serve(
     monitor, energy = histories
     logging.info("Starting up")
     dbuspath = _build_dbus_paths()
-    DbusSun2000Service(
+    driver = DbusSun2000Service(
         servicename="com.victronenergy.pvinverter.sun2000",
         settings=settings,
         paths=dbuspath,
@@ -269,7 +269,11 @@ def _serve(
         except ValueError:
             timeout_ms = settings.get("update_time_ms") * 2
         LOG.info("Oneshot mode active, stopping main loop after %d ms", timeout_ms)
-    run.run(timeout_ms)
+    try:
+        run.run(timeout_ms)
+    finally:
+        if driver.diagnostics.reader is not None:
+            driver.diagnostics.reader.close()
 
 
 if __name__ == "__main__":

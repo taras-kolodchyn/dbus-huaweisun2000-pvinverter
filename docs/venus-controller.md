@@ -25,6 +25,7 @@ run_venus_test tests/integration/check_smart_dongle.py
 run_venus_test tests/integration/check_venus_ess.py
 run_venus_test -I tests/integration/check_history_lifecycle.py
 run_venus_test -I tests/integration/check_service_cycles.py
+run_venus_test -I tests/integration/check_bus_cycles.py
 run_venus_test -I tests/integration/check_monitoring_stack.py
 ```
 

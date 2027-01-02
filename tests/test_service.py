@@ -284,7 +284,12 @@ def test_startup_waits_for_host_and_complete_identity(monkeypatch, oneshot, dela
         monkeypatch.setenv("DBUS_HUAWEISUN2000_ONESHOT", oneshot)
     monkeypatch.setattr(m, "HuaweiSUN2000Settings", lambda: settings)
     monkeypatch.setattr(m.bootstrap, "ModbusDataCollector2000Delux", Collector)
-    monkeypatch.setattr(m, "DbusSun2000Service", lambda **kw: services.append(kw))
+
+    def service(**kwargs):
+        services.append(kwargs)
+        return types.SimpleNamespace(diagnostics=types.SimpleNamespace(reader=None))
+
+    monkeypatch.setattr(m, "DbusSun2000Service", service)
     monkeypatch.setattr(m, "DBusGMainLoop", lambda **kw: None)
     monkeypatch.setattr(
         m.lifecycle,

@@ -1,4 +1,5 @@
 from pathlib import Path
+from types import SimpleNamespace
 import sys
 
 import pytest
@@ -799,7 +800,9 @@ class SignallingBus(ChangingControls):
         self.listeners = []
 
     def add_signal_receiver(self, callback, **options):
-        self.listeners.append((callback, options))
+        entry = (callback, options)
+        self.listeners.append(entry)
+        return SimpleNamespace(remove=lambda: self.listeners.remove(entry))
 
     def signal(self, owner, path, value, grouped):
         member = "ItemsChanged" if grouped else "PropertiesChanged"

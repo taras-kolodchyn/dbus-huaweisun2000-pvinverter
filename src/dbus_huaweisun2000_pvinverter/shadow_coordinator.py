@@ -7,7 +7,7 @@ import logging
 import time
 from typing import TYPE_CHECKING
 
-from . import power_shadow, victron_shadow
+from . import gx_events, power_shadow, victron_shadow
 from .telemetry import Row as Sample
 from .victron_reader import VictronReader
 
@@ -36,6 +36,7 @@ class ShadowCoordinator:
         self.victron = victron_shadow.VictronShadow()
         self._gx_wall_sample: float | None = None
         self._gx_wall_time = 0.0
+        self._published_signals: frozenset[str] | None = None
 
     def _estimate(
         self,
@@ -108,10 +109,16 @@ class ShadowCoordinator:
         return True
 
     def refresh(self) -> None:
+        active: frozenset[str] = frozenset()
         try:
-            sample = self.reader.snapshot if self.reader else None
+            if self.reader is not None:
+                active = self.reader.signals
+            complete = active == gx_events.SIGNALS
+            sample = self.reader.snapshot if self.reader and complete else None
             now = time.monotonic()
             data = self.victron.evaluate(now, sample, self.position())
+            if self.reader and not complete and data["State"] == "gx-unavailable":
+                data["Reason"] = "signal-coverage"
             if sample and 0 <= now - sample[0] <= victron_shadow.GX_MAX_AGE:
                 # Repeated evaluations of one GX poll must use one timestamp.
                 if self._gx_wall_sample != sample[0]:
@@ -123,11 +130,19 @@ class ShadowCoordinator:
             LOG.exception("Could not calculate Victron shadow diagnostics")
             self.victron = victron_shadow.VictronShadow()
             data = victron_shadow.empty("error")
+        self._publish_gx(data, active)
+
+    def _publish_gx(self, data: Sample, active: frozenset[str]) -> None:
         try:
             with self._dbusservice as service:
                 for key, value in data.items():
                     service[victron_shadow.ROOT + key] = value
+                if active != self._published_signals:
+                    for key, status in gx_events.diagnostics(active).items():
+                        service[gx_events.ROOT + key] = status
+            self._published_signals = active
         except Exception:
+            self._published_signals = None
             LOG.exception("Could not publish Victron shadow diagnostics")
             data = victron_shadow.empty("error")
         self.on_gx(data)

@@ -41,6 +41,7 @@ def test_worker_delivers_meter_failure_on_main_loop_then_resumes(monkeypatch):
     settings.dbus_conn = types.SimpleNamespace(call_async=lambda: None)
 
     class Reader:
+        signals = frozenset()
         snapshot = (1, {})
 
         def __init__(self, bus):

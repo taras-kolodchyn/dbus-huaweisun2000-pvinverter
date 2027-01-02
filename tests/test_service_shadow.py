@@ -4,6 +4,7 @@ import types
 import pytest
 from unittest.mock import Mock
 from dbus_huaweisun2000_pvinverter import victron_shadow
+from dbus_huaweisun2000_pvinverter.gx_events import SIGNALS
 from dbus_huaweisun2000_pvinverter.shadow_coordinator import ShadowCoordinator
 from driver_lab.bus import FakeDBus
 from driver_lab.service import (
@@ -93,7 +94,7 @@ def test_precise_gx_time_stays_bound_to_the_poll(monkeypatch):
     from dbus_huaweisun2000_pvinverter import shadow_coordinator
 
     bus = FakeDBus("test.service")
-    reader = types.SimpleNamespace(snapshot=None)
+    reader = types.SimpleNamespace(signals=SIGNALS, snapshot=None)
     shadow = ShadowCoordinator(bus, reader, lambda: 2, Mock())
     clock = types.SimpleNamespace(
         monotonic=Mock(side_effect=[22, 23, 24, 30]),
@@ -405,7 +406,7 @@ def test_future_or_expired_gx_values_never_acquire_a_new_timestamp(monkeypatch):
     from dbus_huaweisun2000_pvinverter import shadow_coordinator
 
     bus = FakeDBus("test.gx")
-    reader = types.SimpleNamespace(snapshot=(100, {}))
+    reader = types.SimpleNamespace(signals=SIGNALS, snapshot=(100, {}))
     shadow = ShadowCoordinator(bus, reader, lambda: 1, Mock())
     now = 100
     monkeypatch.setattr(

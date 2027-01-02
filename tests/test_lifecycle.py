@@ -292,9 +292,12 @@ def test_discovery_and_file_io_run_off_glib(loop, monkeypatch, tmp_path):
         assert current_thread() is main_thread
         assert kwargs["energy"] is not None
         settings.request_restart()
+        return driver
 
+    driver = Mock()
     monkeypatch.setattr(m, "DbusSun2000Service", start)
     m.main()
+    driver.diagnostics.reader.close.assert_called_once()
     assert len(seen) == 2 and seen[0] is seen[1] and main_thread not in seen
     assert not loop.callbacks
     device.invSun2000.disconnect.assert_called_once()

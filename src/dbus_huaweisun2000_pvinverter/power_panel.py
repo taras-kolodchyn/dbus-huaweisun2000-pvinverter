@@ -42,6 +42,10 @@ MESSAGES = {
     "inverter-lost": ("Inverter readings lost.", "Втрачено дані інвертора."),
     "idle": ("No PV generation.", "Генерації немає."),
     "recovering": ("Waiting for fresh samples.", "Очікуємо нові виміри."),
+    "signal-coverage": (
+        "Missing GX signal subscriptions.",
+        "Бракує підписок на сигнали GX.",
+    ),
     "gx-unavailable": (
         "GX data missing or inconsistent.",
         "Дані GX відсутні або неузгоджені.",
@@ -111,6 +115,7 @@ def _gx_reasons(gx: Row, mode: str, position: int | None) -> Iterator[str]:
     if gx.get("Mode") in ("island", "generator"):
         yield gx["Mode"]
     if state in ("gx-unavailable", "ess-unavailable") and detail in (
+        "signal-coverage",
         "invalid-bms-mppt-or-phases",
         "invalid-grid-or-battery-power",
         "dynamic-ess-error",

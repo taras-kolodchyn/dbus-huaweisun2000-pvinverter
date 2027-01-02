@@ -28,6 +28,7 @@ from simulate_dbus_power_limit import (  # noqa: E402
     drain_private_bus,
     private_bus,
 )
+from private_dbus import unexport_service  # noqa: E402
 from ve_utils import unwrap_dbus_value  # noqa: E402
 from vedbus import VeDbusService  # noqa: E402
 from dbus_huaweisun2000_pvinverter.main import (  # noqa: E402
@@ -149,7 +150,7 @@ class MonitoringSettings(HuaweiSUN2000Settings):
         return "en"
 
 
-def monitoring(settings, bus, dev, worker, run, writer, energy):
+def monitoring(stack, settings, bus, dev, worker, run, writer, energy):
     first = True
 
     def post(cb):
@@ -159,15 +160,18 @@ def monitoring(settings, bus, dev, worker, run, writer, energy):
             return  # Drop exactly one completed operation.
         run.post(cb)
 
+    def export(name, bus=bus, **kwargs):
+        instance = VeDbusService(name, bus=bus, **kwargs)
+        stack.callback(unexport_service, instance)
+        return instance
+
     return DbusSun2000Service(
         SERVICE,
         settings,
         _build_dbus_paths(),
         dev,
         phase_type="Three-phase",
-        service_factory=lambda name, bus=bus, **kwargs: VeDbusService(
-            name, bus=bus, **kwargs
-        ),
+        service_factory=export,
         timeout_add=run.timer,
         post=post,
         read_executor=worker,
@@ -204,7 +208,11 @@ def lab(server, path):
             lambda: MeterEnergy(path, source=f"lab/7/{zone}", zone=zone, writer=writer)
         )
         energy = run.wait_for(history, "history restore")
-        service = monitoring(settings, server_bus, dev, worker, run, writer, energy)
+        service = monitoring(
+            stack, settings, server_bus, dev, worker, run, writer, energy
+        )
+        if service.diagnostics.reader is not None:
+            stack.callback(service.diagnostics.reader.close)
         stack.callback(server.release.set)
         stack.enter_context(running(run))
 

@@ -72,7 +72,17 @@ The driver listens for `PropertiesChanged` and `ItemsChanged` from the selected 
 
 A signal from the selected system service that crosses the 100% SOC boundary in either direction or reports invalid SOC immediately withdraws the estimate. This applies even if the BMS and VE.Bus current limits stay constant. Ordinary changes below 100% and repeated 100% notifications leave a qualified estimate alone. The next verified full-battery sample has zero charge budget. Grid and island estimates require two fresh synchronized observations to resume. The generator policy still targets zero on a verified generator input.
 
-A signal can only withdraw an estimate. In a simulated 300 ms BMS disconnection between GX polls, the first event cleared the 11,950 W estimate and 13,000 W charge budget. Reconnection alone left the limit empty. Two fresh synchronized observations were required. If signals are unavailable, the two reads still run. A change that reverses between reads without a delivered signal can go undetected. A blocked main loop cannot immediately update D-Bus.
+The driver registers each of 22 signal subscriptions independently. Two cover `NameOwnerChanged` and `ItemsChanged`. The other 20 watch `PropertiesChanged` on individual paths. Inspect the read-only fields under `/Diagnostics/GXSignals/` when Shadow Mode is enabled.
+
+| Field | Meaning |
+| --- | --- |
+| `Expected`, `Active`, `Complete` | Required and registered counts. Only a complete set produces `Complete = 1`. |
+| `NameOwnerChanged`, `ItemsChanged` | Each reports 1 for a registered receiver or 0 for a missing receiver. |
+| `PropertiesChanged/Info/MaxChargeCurrent`, `PropertiesChanged/Dc/Battery/Soc` and the other watched paths | Per-path registration status, shared by all selected services that use that path. |
+
+If a subscription fails, the reader still checks values twice. The Victron estimate withholds `Target`, `Limit` and `ChargeBudget` while any receiver is missing. Look for `Reason = signal-coverage` when PV data is available. The independent meter-only estimates continue. The driver retries only missing subscriptions on the first eligible poll after 2, 4, 8, 16 and then 30 seconds between attempts. Disconnecting the bus revokes pending reads and clears registration state. Reconnecting a real system bus may require a service restart. A complete set confirms registration only. It cannot prove that a device emitted every change or GLib handled it on time.
+
+A signal can only withdraw an estimate. In a simulated 300 ms BMS disconnection between GX polls, the first event cleared the 11,950 W estimate and 13,000 W charge budget. Reconnection alone left the limit empty. Two fresh synchronized observations were required. A change that reverses between reads without a delivered signal can go undetected.
 
 Grid and island estimates resume after two fresh, synchronized observations. A GX reply alone cannot qualify a Huawei sample taken during the interruption. In the private D-Bus test a transfer from a 320 A BMS limit to 0 A clears the simulated 11,950 W limit before the new 8,950 W estimate appears. These values depend on the synthetic load and generation.
 

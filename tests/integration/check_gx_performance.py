@@ -17,6 +17,7 @@ from gi.repository import GLib
 HERE = Path(__file__).resolve().parent
 sys.path[:0] = [str(HERE), str(HERE.parents[1] / "src")]
 from check_venus_ess import gx_services, private_bus  # noqa: E402
+from private_dbus import drain_private_bus, unexport_service  # noqa: E402
 from simulate_victron_shadow import gx_sample  # noqa: E402
 from dbus_huaweisun2000_pvinverter.victron_reader import VictronReader  # noqa: E402
 
@@ -137,14 +138,18 @@ def check():
     assert number(dbus.Double(99.9)) == 99.9 and number(dbus.Int32(0)) == 0
     with ExitStack() as stack:
         address = stack.enter_context(private_bus())
+        stack.callback(drain_private_bus)
         services, connections = gx_services(address)
         for bus in connections:
             stack.callback(bus.close)
+        for service in services:
+            stack.callback(unexport_service, service)
         readers = {}
         for mode in ("scalar", "grouped"):
             client = dbus.bus.BusConnection(address)
             stack.callback(client.close)
             reader = VictronReader(MeteredBus(client), grouped=mode == "grouped")
+            stack.callback(reader.close)
             readers[mode] = reader
             for _ in range(5):
                 poll(reader)

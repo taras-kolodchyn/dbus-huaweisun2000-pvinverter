@@ -25,6 +25,7 @@ if [[ -n ${GITHUB_STEP_SUMMARY:-} ]]; then
 fi
 check_venus check_history_lifecycle
 check_venus check_service_cycles
+check_venus check_bus_cycles
 
 printf 'Running check_supervisor\n' >&2
 docker run --rm --pull=never --platform linux/amd64 --network none \

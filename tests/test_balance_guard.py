@@ -133,3 +133,29 @@ def test_small_per_phase_error_can_hide_larger_total():
         meter_w=s.evidence.meter_w + 60,
     )
     assert s.balance.issue(1, 9000, e) == "grid-disagreement"
+
+
+def test_ac_in_feedback_cannot_authorize_an_ac_out_limit():
+    from ess_feedback import Feedback
+
+    model = PowerLimitModel(
+        source_policy=True, dongle_guard=True, check_inputs=True, check_balance=True
+    )
+    model.step(supply=site(0, 12000))
+    assert model.request(6000)
+    observation = site(1, 12000)
+    feedback = Feedback(
+        1, 2, 2, 12000, 12000, observation.evidence.phases, 0, 50, True, True
+    )
+    model.step(supply=replace(observation, feedback=feedback))
+    assert model.paths[DIAG + "Evidence"] == "position-disagreement"
+    assert model.paths[DIAG + "CommandWatts"] == 0
+    assert not model.request(12000)
+
+
+def test_ac_out_feedback_alone_cannot_substitute_for_missing_meter_evidence():
+    from ess_feedback import Feedback
+
+    feedback = Feedback(1, 1, 1, 12000, 12000, (0, 0, 0), 0, 50, True, True)
+    sample = Supply(1, 1, 1, True, grid_w=12000, feedback=feedback)
+    assert sample.feedback_issue(1) == "missing-evidence"

@@ -9,6 +9,7 @@ from typing import TYPE_CHECKING, Any
 
 from . import (
     config,
+    gx_events,
     meter_indicators,
     power_panel,
     power_readiness,
@@ -113,7 +114,7 @@ class Diagnostics:
         self.indicators: meter_indicators.MeterIndicators | None = None
         self.shadow: ShadowCoordinator | None = None
         self._shadow_enabled = settings.get("shadow_mode") == 1
-        self.reader = None
+        self.reader: VictronReader | None = None
         self.probe = None
         read_range = getattr(data_connector, "read_diagnostic", None)
         if settings.get("power_probe") == 1:
@@ -136,25 +137,29 @@ class Diagnostics:
                     gettextcallback=_format_smart_meter,
                 )
         if self._shadow_enabled:
-            state = "waiting" if self.meter is not None else "meter-disabled"
-            for name, value in power_shadow.empty(state).items():
-                self._dbusservice.add_path(
-                    power_shadow.ROOT + name, value, writeable=False
-                )
-            for name, value in victron_shadow.empty(state).items():
-                self._dbusservice.add_path(
-                    victron_shadow.ROOT + name, value, writeable=False
-                )
-            if self.meter is not None:
-                bus = getattr(settings, "dbus_conn", None)
-                if bus is not None and hasattr(bus, "call_async"):
-                    self.reader = VictronReader(bus)
-                self.shadow = ShadowCoordinator(
-                    self._dbusservice,
-                    self.reader,
-                    lambda: settings.get("position"),
-                    lambda data: self.refresh_panel(gx=data),
-                )
+            self._add_shadow()
+
+    def _add_shadow(self) -> None:
+        settings = self._settings
+        for key, status in gx_events.diagnostics(frozenset()).items():
+            self._dbusservice.add_path(gx_events.ROOT + key, status, writeable=False)
+        state = "waiting" if self.meter is not None else "meter-disabled"
+        for name, value in power_shadow.empty(state).items():
+            self._dbusservice.add_path(power_shadow.ROOT + name, value, writeable=False)
+        for name, value in victron_shadow.empty(state).items():
+            self._dbusservice.add_path(
+                victron_shadow.ROOT + name, value, writeable=False
+            )
+        if self.meter is not None:
+            bus = getattr(settings, "dbus_conn", None)
+            if bus is not None and hasattr(bus, "call_async"):
+                self.reader = VictronReader(bus)
+            self.shadow = ShadowCoordinator(
+                self._dbusservice,
+                self.reader,
+                lambda: settings.get("position"),
+                lambda data: self.refresh_panel(gx=data),
+            )
 
     def _add_panel(self, meter_mode: int | None) -> str | None:
         settings = self._settings
