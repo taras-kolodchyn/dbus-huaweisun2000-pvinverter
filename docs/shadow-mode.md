@@ -58,7 +58,7 @@ The journal at `/run/dbus-huaweisun2000-pvinverter-recovery.json` is local to th
 
 An unreadable journal pauses discovery. If the driver cannot save the journal on shutdown, it waits and retries every minute. Check the service log, runtime storage and configured device. For a planned hardware or firmware replacement, stop the service, verify the new identity independently and archive any existing recovery journal before restarting. This file is separate from the update rollback journal and energy history.
 
-The 300-second deadline never extends measurement validity. Recovery requires a responsive GLib loop and a supervisor. It issues no physical inverter commands.
+The 300-second deadline never extends measurement validity. This check requires a responsive GLib loop and a supervisor. The [optional process watchdog](development.md#optional-process-watchdog) can also recover a blocked main loop. In this mode the driver saves the device identity before registering the service so forced termination can preserve the binding. Neither watchdog issues physical inverter commands.
 
 ## Victron source and battery diagnostics
 
@@ -66,7 +66,25 @@ With both Shadow Mode and meter monitoring enabled, the driver also reads [GX D-
 
 For each poll the driver selects GX services and resolves their unique D-Bus owners. It reads values from those owners, then verifies the selections, charger set and owners again. If a source changes during the poll, the driver discards the batch. A different owner between consecutive polls also clears the previous estimate. A replacement poll withdraws any pending estimate from an expired batch. The final check also re-reads the [control fields](../src/dbus_huaweisun2000_pvinverter/gx_schema.py) from the pinned owners, including both charge limits, BMS control, SOC, source, input, ESS settings and device connection states. A mismatch withdraws the estimate and its charge budget. These checks add local D-Bus traffic only.
 
-A charge-limit change signalled by the selected BMS or VE.Bus service also invalidates an in-flight poll or a held estimate immediately. Both `PropertiesChanged` and `ItemsChanged` are supported. Signals never establish a new limit. The two reads still run if subscriptions are unavailable. D-Bus reads are asynchronous and cannot detect an unreported change that reverses between reads.
+The reader groups fields under `/Dc/Battery`, `/DynamicEss`, `/Settings/SystemSetup`, `/Settings/CGwacs`, VE.Bus `/Ac` and each charger's `/Dc/0`. A branch with one required field uses the individual path. The driver never requests the entire service. It falls back to individual reads on the same unique owner if the tree method or object is unsupported. A malformed or incomplete dictionary invalidates the current observation and selects individual reads for that branch on the next poll. Timeouts invalidate the batch. The driver remembers only branch availability and field counts for pinned owners. When the last reply contained more than four fields per requested value, the reader uses individual paths for that pass. This keeps sparse verification reads small on large service trees.
+
+The driver listens for `PropertiesChanged` and `ItemsChanged` from the selected services. A charge-limit change, disconnection, change of active BMS or VE.Bus, new AC source or input, or change in charger identity withdraws the held Victron estimate and charge budget when GLib handles the signal. This also invalidates pending replies. `NameOwnerChanged` covers the selected services and changes to the solar charger set. Repeated identical values and notifications from standby batteries leave the estimate alone. Both reads also check state of charge (SOC).
+
+A signal from the selected system service that crosses the 100% SOC boundary in either direction or reports invalid SOC immediately withdraws the estimate. This applies even if the BMS and VE.Bus current limits stay constant. Ordinary changes below 100% and repeated 100% notifications leave a qualified estimate alone. The next verified full-battery sample has zero charge budget. Grid and island estimates require two fresh synchronized observations to resume. The generator policy still targets zero on a verified generator input.
+
+The driver registers each of 22 signal subscriptions independently. Two cover `NameOwnerChanged` and `ItemsChanged`. The other 20 watch `PropertiesChanged` on individual paths. Inspect the read-only fields under `/Diagnostics/GXSignals/` when Shadow Mode is enabled.
+
+| Field | Meaning |
+| --- | --- |
+| `Expected`, `Active`, `Complete` | Required and registered counts. Only a complete set produces `Complete = 1`. |
+| `NameOwnerChanged`, `ItemsChanged` | Each reports 1 for a registered receiver or 0 for a missing receiver. |
+| `PropertiesChanged/Info/MaxChargeCurrent`, `PropertiesChanged/Dc/Battery/Soc` and the other watched paths | Per-path registration status, shared by all selected services that use that path. |
+
+If a subscription fails, the reader still checks values twice. The Victron estimate withholds `Target`, `Limit` and `ChargeBudget` while any receiver is missing. Look for `Reason = signal-coverage` when PV data is available. The independent meter-only estimates continue. The driver retries only missing subscriptions on the first eligible poll after 2, 4, 8, 16 and then 30 seconds between attempts. Disconnecting the bus revokes pending reads and clears registration state. Reconnecting a real system bus may require a service restart. A complete set confirms registration only. It cannot prove that a device emitted every change or GLib handled it on time.
+
+If D-Bus rejects a subscription after installing the local callback, the driver disables that callback and tries to remove it. A failed removal leaves one inactive receiver for that rule. At the next retry the driver must finish cleanup before adding another receiver. The same rule applies to failed removal during a disconnect. An old callback cannot revoke the estimate of a later session. A rule with unresolved cleanup continues to report 0. If cleanup never succeeds, the affected estimate stays unavailable until the connection is replaced or the service restarts.
+
+A signal can only withdraw an estimate. In a simulated 300 ms BMS disconnection between GX polls, the first event cleared the 11,950 W estimate and 13,000 W charge budget. Reconnection alone left the limit empty. Two fresh synchronized observations were required. A change that reverses between reads without a delivered signal can go undetected.
 
 Grid and island estimates resume after two fresh, synchronized observations. A GX reply alone cannot qualify a Huawei sample taken during the interruption. In the private D-Bus test a transfer from a 320 A BMS limit to 0 A clears the simulated 11,950 W limit before the new 8,950 W estimate appears. These values depend on the synthetic load and generation.
 

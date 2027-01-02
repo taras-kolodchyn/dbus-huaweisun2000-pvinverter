@@ -14,7 +14,8 @@ from contextlib import contextmanager
 from typing import TYPE_CHECKING
 
 from ess_watchdog import TIMER_MODES as TIMER_MODES
-from simulate_venus_ess import DEVICE_TIMERS as DEVICE_TIMERS, SimulatedInverter
+from ess_watchdog import DEVICE_TIMERS as DEVICE_TIMERS
+from ess_inverter import SimulatedInverter
 
 if TYPE_CHECKING:
     from collections.abc import Iterator

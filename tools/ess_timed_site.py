@@ -6,7 +6,8 @@ from typing import TYPE_CHECKING
 
 from ess_dongle import TimedDongle, MAX_SAMPLE_AGE
 from ess_ownership import Ownership
-from simulate_dbus_power_limit import DIAG, LIMIT, PHASE_POWERS, RATING
+from ess_lab_paths import DIAG, LIMIT, pv_sample
+from ess_supply import RATING
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -77,18 +78,7 @@ class TimedModel:
         self.new_sample = self.second == 0 or self.last_stamp != stamp
         self.last_stamp = stamp
         assert stamp is None or lab.power is not None
-        self.pv = (
-            None
-            if stamp is None or lab.power is None
-            else {
-                "/Ac/Power": lab.power,
-                "/Ac/MaxPower": RATING,
-                "/Ac/NumberOfPhases": 3,
-                "/Diagnostics/DeviceStatus": 512,
-                "/StatusCode": 7,
-                **dict.fromkeys(PHASE_POWERS, lab.power / 3),
-            }
-        )
+        self.pv = pv_sample(lab.power if stamp is not None else None)
         self.paths[LIMIT] = lab.observed
         self.paths[DIAG + "State"] = lab.state
         self.paths[DIAG + "RequestWatts"] = request

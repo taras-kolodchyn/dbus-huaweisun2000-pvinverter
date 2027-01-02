@@ -25,6 +25,7 @@ run_venus_test tests/integration/check_smart_dongle.py
 run_venus_test tests/integration/check_venus_ess.py
 run_venus_test -I tests/integration/check_history_lifecycle.py
 run_venus_test -I tests/integration/check_service_cycles.py
+run_venus_test -I tests/integration/check_bus_cycles.py
 run_venus_test -I tests/integration/check_monitoring_stack.py
 ```
 
@@ -43,6 +44,19 @@ Each `--request SECOND WATTS` sends one `SetValue` call before that simulated se
 - `GetValue` reports simulated readback. The path is invalid before the first sample, during outages and recovery, and after a confirmation failure. Read-only `/Diagnostics/PowerLimit/` paths expose `RequestWatts`, `TargetWatts`, `CommandWatts`, `ReadbackWatts` and `State`. Commands only affect the model in memory.
 - The shared model assumes one-second readback, a 30-second hold on increases, a 10-second device timer and a default 0.5%/s power ramp. The second example falls back to the independent 11,000 W ceiling. The timer and ramp are assumptions. This check does not run the Venus 3.90 ESS controller or establish Huawei firmware behavior.
 - With `--retained-limit` the model ignores timer expiry. The third example confirms 11,000 W at second 64. Adding `--release-margin 0` delays confirmation to second 67, one second late.
+
+The [offline model configuration](../tools/ess_model_config.py) groups inverter settings in `PlantConfig`, command timing in `PlannerConfig` and recovery switches in `RecoveryPolicy`. Pass one immutable `ModelConfig` directly to `PowerLimitModel`. Existing callers may still pass individual keyword arguments. Mixing the two forms is rejected. Switches accept only Python booleans. The [policy matrix](../tests/test_ess_model_config.py) checks all 1,024 combinations of the ten recovery switches, including 70 valid combinations.
+
+```python
+from ess_model_config import ModelConfig, PlantConfig, RecoveryPolicy
+from ess_power_model import PowerLimitModel
+
+config = ModelConfig(
+    plant=PlantConfig(gradient=5, response_delay=2),
+    policy=RecoveryPolicy.checked(forecast=True),
+)
+model = PowerLimitModel(config)
+```
 
 The integration check covers D-Bus change signals, zero and repeated requests, invalid input, expiry, link loss, recovery and refusal. It also checks read-only Shadow Mode, capture and replay, GX language changes, the daily meter panel and slow polling. Expected warnings come from simulated polling failures.
 

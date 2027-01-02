@@ -69,6 +69,7 @@ def test_high_import_is_capped_and_does_not_predict_increased_generation():
     [
         ({"/Ac/Power": 0}, {}, "idle"),
         ({"/Ac/Power": -1}, {}, "invalid-power"),
+        ({"/Dc/Power": -(2**31)}, {}, "invalid-power"),
         ({"/Ac/MaxPower": 0}, {}, "invalid-power"),
         ({"/Ac/Power": float("nan")}, {}, "invalid-power"),
         ({"/Ac/NumberOfPhases": 1}, {}, "unsupported-topology"),
@@ -342,3 +343,9 @@ def test_battery_snapshot_subtracts_dc_solar_once(soc, bms, ve, solar, expected)
     limits = BatterySnapshot(soc, 50, bms, ve, solar)
     assert limits.bms_w == 4000
     assert limits.remaining() == expected
+
+
+def test_valid_dc_measurement_preserves_the_ac_generation():
+    model = PowerShadow()
+    row = model.update({**pv(), "/Dc/Power": 0}, 105, meter(105), 105)
+    assert row["State"] == "active" and row["Generation"] == pv()["/Ac/Power"]

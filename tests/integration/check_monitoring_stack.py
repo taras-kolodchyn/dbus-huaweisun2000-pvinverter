@@ -16,6 +16,7 @@ HERE = Path(__file__).resolve().parent
 sys.path[:0] = [str(HERE), str(HERE.parents[1] / "src")]
 from check_pymodbus import (  # noqa: E402
     RegisterServer,
+    REGISTERS,
     Sun2000,
     ModbusDataCollector2000Delux,
 )
@@ -24,8 +25,10 @@ from simulate_dbus_power_limit import (  # noqa: E402
     BUS_ITEM,
     LIMIT,
     SERVICE,
+    drain_private_bus,
     private_bus,
 )
+from private_dbus import unexport_service  # noqa: E402
 from ve_utils import unwrap_dbus_value  # noqa: E402
 from vedbus import VeDbusService  # noqa: E402
 from dbus_huaweisun2000_pvinverter.main import (  # noqa: E402
@@ -147,7 +150,7 @@ class MonitoringSettings(HuaweiSUN2000Settings):
         return "en"
 
 
-def monitoring(settings, bus, dev, worker, run, writer, energy):
+def monitoring(stack, settings, bus, dev, worker, run, writer, energy):
     first = True
 
     def post(cb):
@@ -157,15 +160,18 @@ def monitoring(settings, bus, dev, worker, run, writer, energy):
             return  # Drop exactly one completed operation.
         run.post(cb)
 
+    def export(name, bus=bus, **kwargs):
+        instance = VeDbusService(name, bus=bus, **kwargs)
+        stack.callback(unexport_service, instance)
+        return instance
+
     return DbusSun2000Service(
         SERVICE,
         settings,
         _build_dbus_paths(),
         dev,
         phase_type="Three-phase",
-        service_factory=lambda name, bus=bus, **kwargs: VeDbusService(
-            name, bus=bus, **kwargs
-        ),
+        service_factory=export,
         timeout_add=run.timer,
         post=post,
         read_executor=worker,
@@ -178,6 +184,7 @@ def monitoring(settings, bus, dev, worker, run, writer, energy):
 def lab(server, path):
     with ExitStack() as stack:
         address = stack.enter_context(private_bus())
+        stack.callback(drain_private_bus)
 
         def connection():
             bus = dbus.bus.BusConnection(address)
@@ -201,7 +208,11 @@ def lab(server, path):
             lambda: MeterEnergy(path, source=f"lab/7/{zone}", zone=zone, writer=writer)
         )
         energy = run.wait_for(history, "history restore")
-        service = monitoring(settings, server_bus, dev, worker, run, writer, energy)
+        service = monitoring(
+            stack, settings, server_bus, dev, worker, run, writer, energy
+        )
+        if service.diagnostics.reader is not None:
+            stack.callback(service.diagnostics.reader.close)
         stack.callback(server.release.set)
         stack.enter_context(running(run))
 
@@ -216,6 +227,19 @@ def lab(server, path):
         assert LIMIT.lstrip("/") not in read("/")
         assert writer.flush(2)
         yield site, service, read, writer
+
+
+def invalid_generation(server, read):
+    """Real FC03 and GLib. Publication recovers without reconnecting."""
+    for high, low in ((0x7FFF, 0xFFFF), (0x8000, 0)):
+        server.registers = {**REGISTERS, 32080: high, 32081: low}
+        wait_until(lambda: read("/Ac/Power") is None)
+        assert read("/Diagnostics/InvalidSampleCount") >= 1
+        assert read("/Connected") == 1
+        assert read("/Diagnostics/FailureCount") == 0
+        assert read("/Diagnostics/Shadow/Total/Limit") is None
+        server.registers = REGISTERS
+        wait_until(lambda: read("/Ac/Power") == 5800)
 
 
 def combined_outage(server, service, read):
@@ -268,6 +292,8 @@ def exercise(path, with_controller):
     ):
         with ExitStack() as stack:
             proc = attach_controller(stack, site) if with_controller else None
+            if not proc:
+                invalid_generation(server, read)
             combined_outage(server, service, read)
             if proc:
                 assert proc.poll() is None and not site.calls

@@ -2,12 +2,20 @@
 
 from __future__ import annotations
 
-import logging
 import time
 from collections.abc import Callable, Mapping
-from functools import partial
 from typing import TYPE_CHECKING
 
+from .gx_batch import Address, Receive, TreeRead, Widths, split_requests
+from .gx_events import (
+    BUS as _BUS,
+    BUS_PATH as _BUS_PATH,
+    ITEM as _ITEM,
+    Binding,
+    GXEvents,
+    SELECTORS,
+)
+from .gx_plan import GXPlan, Requests, request_paths as _requests
 from .telemetry import Row
 from .gx_schema import (
     CONTROL_FIELDS,
@@ -19,7 +27,7 @@ from .gx_schema import (
     VEBUS as VEBUS,
     MPPT as MPPT,
 )
-from .samples import GXSnapshot, number
+from .samples import GXSnapshot
 
 if TYPE_CHECKING:
     from dbus.bus import BusConnection
@@ -33,111 +41,55 @@ __all__ = [
     "VEBUS",
     "MPPT",
     "VictronReader",
+    "_requests",  # Older standalone Venus snapshot tools import this name.
 ]
 
-Requests = dict[str, tuple[str, str]]
-Completion = Callable[[Row | None, Row | None], None]
-_BUS = "org.freedesktop.DBus"
-_BUS_PATH = "/org/freedesktop/DBus"
-_ITEM = "com.victronenergy.BusItem"
-_LIMITS = {
-    BATTERY["ChargeCurrentLimit"]: "ChargeCurrentLimit",
-    VEBUS["VebusChargeCurrentLimit"]: "VebusChargeCurrentLimit",
-}
+Completion = Callable[[Row | None, Binding | None], None]
 _DISCOVERY = {
     "Names": (_BUS, _BUS_PATH),
-    "battery": (PREFIX + "system", "/ActiveBmsService"),
-    "vebus": (PREFIX + "system", "/VebusService"),
+    **{key: (PREFIX + "system", path) for path, key in SELECTORS.items()},
 }
 
 
-def _owner_queries(paths: Requests) -> Requests:
+def _owner_queries(paths: Mapping[str, tuple[str, str]]) -> Requests:
     # An empty path represents the bus daemon's GetNameOwner(name) call.
     return {name: (name, "") for name, _ in paths.values()}
-
-
-def _valid_names(services: Row) -> bool:
-    names = services.get("Names")
-    return isinstance(names, (list, tuple)) and all(isinstance(n, str) for n in names)
-
-
-def _requests(services: Row) -> Requests:
-    names = services.get("Names") or ()
-    groups = [(PREFIX + "system", SYSTEM), (PREFIX + "settings", SETTINGS)]
-    for family, paths in (("battery", BATTERY), ("vebus", VEBUS)):
-        name = services.get(family)
-        if (
-            isinstance(name, str)
-            and name.startswith(PREFIX + family + ".")
-            and name in names
-        ):
-            groups.append((name, paths))
-    chargers = sorted(n for n in names if n.startswith(PREFIX + "solarcharger."))
-    if len(chargers) == 2:
-        for index, name in enumerate(chargers, 1):
-            groups.append((name, {f"Mppt{index}/{k}": v for k, v in MPPT.items()}))
-    return {key: (name, path) for name, paths in groups for key, path in paths.items()}
 
 
 class VictronReader:
     """One poll at a time, no introspection, writes, or persistent device cache."""
 
     def __init__(
-        self, bus: BusConnection, clock: Callable[[], float] = time.monotonic
+        self,
+        bus: BusConnection,
+        clock: Callable[[], float] = time.monotonic,
+        *,
+        grouped: bool = True,
     ) -> None:
         self.bus = bus
+        self._grouped = grouped
+        self._widths: Widths = {}
         self.clock = clock
         self.started: float | None = None
         self.snapshot: GXSnapshot | None = None
         self._batch = 0
-        self._binding: Row | None = None
-        self._targets: Requests = {}
+        self._binding: Binding | None = None
         self._notify: Callable[[], None] | None = None
-        self._watch_limits()
+        self._events = GXEvents(bus, self._revoke)
 
-    def _watch_limits(self) -> None:
-        # Signals also catch a cut followed by a return to the original value
-        # between reads. Poll verification still runs on buses without signals.
-        listen = getattr(self.bus, "add_signal_receiver", None)
-        if listen is None:
-            return
-        try:
-            for path in _LIMITS:
-                listen(
-                    partial(self._limit_changed, path),
-                    path=path,
-                    dbus_interface=_ITEM,
-                    signal_name="PropertiesChanged",
-                    sender_keyword="sender",
-                )
-            listen(
-                self._items_changed,
-                path="/",
-                dbus_interface=_ITEM,
-                signal_name="ItemsChanged",
-                sender_keyword="sender",
-            )
-        except Exception:
-            logging.getLogger(__name__).warning("GX limit signals unavailable")
+    @property
+    def signals(self) -> frozenset[str]:
+        return self._events.active
 
-    def _items_changed(self, changes: object, sender: str) -> None:
-        if isinstance(changes, Mapping):
-            for path in _LIMITS:
-                if path in changes:
-                    self._limit_changed(path, changes[path], sender)
+    def close(self) -> None:
+        self._notify = None
+        self._events.close()
+        self._revoke()
 
-    def _limit_changed(self, path: str, change: object, sender: str) -> None:
-        key = _LIMITS[path]
-        if self._targets.get(key) != (sender, path):
-            return
-        value = number(change.get("Value")) if isinstance(change, Mapping) else None
-        if self.snapshot and value == self.snapshot.values.get(key):
-            return
-        # Never use a signal as a new observation. Revoke the held decision
-        # and fence off all outstanding replies from the interrupted batch.
+    def _revoke(self) -> None:
+        self._events.binding = self._events.sample = None
         self._batch += 1
         self.started = self.snapshot = self._binding = None
-        self._targets = {}
         if self._notify is not None:
             self._notify()
 
@@ -145,6 +97,12 @@ class VictronReader:
         now = self.clock()
         if self.started is not None and now - self.started < 2:
             return
+        previous = self.signals
+        if not self._events.ensure(now):
+            return
+        if self.signals != previous:
+            # A sample taken in the gap cannot qualify after re-registration.
+            self.snapshot = self._binding = self._events.sample = None
         expired = self.started is not None and self.snapshot is not None
         self._batch += 1
         batch = self._batch
@@ -156,16 +114,18 @@ class VictronReader:
             self._binding = None
             on_result()
 
-        def finish(data: Row | None, owners: Row | None = None) -> None:
+        def finish(data: Row | None, binding: Binding | None = None) -> None:
             self.snapshot = None
             if data is not None and 0 <= self.clock() - now <= 2:
-                if self._binding is None or self._binding == owners:
+                if self._binding is None or self._binding == binding:
                     self.snapshot = GXSnapshot.capture(now, data)
-                self._binding = owners
+                self._binding = binding
             else:
                 self._binding = None
-                self._targets = {}
             self.started = None
+            self._events.sample = self.snapshot
+            if self.snapshot is None:
+                self._events.binding = None
             on_result()
 
         self._request(
@@ -178,11 +138,11 @@ class VictronReader:
         services: Row,
         finish: Completion,
     ) -> None:
-        if not _valid_names(services):
+        plan = GXPlan.capture(services)
+        if plan is None:
             finish(None, None)
             return
-        paths = _requests(services)
-        queries = _owner_queries(paths)
+        queries = _owner_queries(plan.paths)
 
         def pinned(owners: Row) -> None:
             if not all(
@@ -191,35 +151,36 @@ class VictronReader:
                 finish(None, None)
                 return
             # Never let D-Bus silently route a measurement to a replacement.
-            targets = {k: (owners[name], path) for k, (name, path) in paths.items()}
-            self._targets = targets
+            targets = plan.targets(owners)
+            self._widths = {
+                addr: width
+                for addr, width in self._widths.items()
+                if addr[0] in owners.values()
+            }
+            binding = Binding.pin(owners, targets, services)
+            self._events.binding = binding
+            controls = {k: v for k, v in targets.items() if k in CONTROL_FIELDS}
+            final = {**_DISCOVERY, **queries, **controls}
 
             def verify(data: Row) -> None:
-                self._verify(batch, services, owners, data, finish)
+                def checked(after: Row) -> None:
+                    valid = plan.stable(
+                        binding.owners, data, after
+                    ) and not self._left_full(data)
+                    finish(data if valid else None, binding)
+
+                self._request(batch, final, checked)
 
             self._request(batch, targets, verify)
 
         self._request(batch, queries, pinned)
 
-    def _verify(
-        self, batch: int, services: Row, owners: Row, data: Row, finish: Completion
-    ) -> None:
-        paths = _requests(services)
-        controls = {k: v for k, v in self._targets.items() if k in CONTROL_FIELDS}
-
-        def checked(after: Row) -> None:
-            stable = (
-                _valid_names(after)
-                and after["battery"] == services["battery"]
-                and after["vebus"] == services["vebus"]
-                and _requests(after) == paths
-                and all(after[k] == owner for k, owner in owners.items())
-                and all(number(data[k]) == number(after[k]) for k in controls)
-            )
-            finish(data if stable else None, owners)
-
-        self._request(
-            batch, {**_DISCOVERY, **_owner_queries(paths), **controls}, checked
+    def _left_full(self, data: Row) -> bool:
+        # A missed full -> charging signal must not release the previous hold.
+        return (
+            self.snapshot is not None
+            and self.snapshot.values["Soc"] == 100
+            and data["Soc"] != 100
         )
 
     def _request(
@@ -234,6 +195,29 @@ class VictronReader:
             if len(data) == len(paths):
                 done(data)
 
+        leaves, trees = (
+            split_requests(paths, self._widths) if self._grouped else (paths, {})
+        )
+        for address, members in trees.items():
+            self._tree(batch, address, members, received)
+            if self.started is None:
+                return  # Synchronous dispatch failure already revoked the batch.
+        self._leaves(leaves, received)
+
+    def _tree(
+        self, batch: int, address: Address, members: Requests, received: Receive
+    ) -> None:
+        TreeRead(
+            address,
+            members,
+            current=lambda: batch == self._batch and self.started is not None,
+            received=received,
+            widths=self._widths,
+            fallback=lambda: self._leaves(members, received),
+            reject=self._revoke,
+        ).start(self.bus)
+
+    def _leaves(self, paths: Requests, received: Receive) -> None:
         for key, (service, path) in paths.items():
             signature = ""
             args: tuple[str, ...] = ()

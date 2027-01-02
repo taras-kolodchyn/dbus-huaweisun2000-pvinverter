@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from concurrent.futures import Future
+import os
 import signal
 from time import monotonic
 from threading import Lock
@@ -11,6 +12,8 @@ from types import TracebackType
 from typing import Self, TypeVar
 
 from gi.repository import GLib
+
+from .process_watchdog import CHANNEL
 
 T = TypeVar("T")
 
@@ -20,6 +23,7 @@ class Lifecycle:
 
     def __init__(self) -> None:
         self.loop = GLib.MainLoop()
+        self.managed = CHANNEL in os.environ
         self.stopping = False
         self._startup_deadline = float("inf")
         self._error: Exception | None = None
@@ -30,10 +34,23 @@ class Lifecycle:
         try:
             for signum in (signal.SIGTERM, signal.SIGINT):
                 self._sources.add(GLib.unix_signal_add(0, signum, self._stop))
+            if self.managed:
+                fd = int(os.environ[CHANNEL])
+                os.set_blocking(fd, False)
+                self.timer(1000, lambda: self._pulse(fd))
         except Exception:
             self._clear()
             raise
         return self
+
+    def _pulse(self, fd: int) -> bool:
+        try:
+            os.write(fd, b".")
+            return True
+        except OSError:
+            self._error = ConnectionError("Watchdog heartbeat pipe lost")
+            self.request_stop()
+            return False
 
     def __exit__(
         self,

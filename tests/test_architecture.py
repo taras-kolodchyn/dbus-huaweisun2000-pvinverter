@@ -10,6 +10,8 @@ ROOT = Path(__file__).resolve().parents[1]
 PACKAGE = "dbus_huaweisun2000_pvinverter"
 CORE = {
     "gx_schema",
+    "gx_plan",
+    "settings_schema",
     "samples",
     "telemetry",
     "power_limiter",
@@ -48,6 +50,11 @@ def violations(name, dependencies, *, driver):
         if driver:
             if root == "tools" or (ROOT / "tools" / (root + ".py")).is_file():
                 yield dep
+            if name == "process_watchdog" and (
+                root in {"socket", "dbus", "gi", "vedbus", "pymodbus"}
+                or (local is not None and local != "history")
+            ):
+                yield dep
             if name in CORE and (
                 root
                 in {
@@ -66,7 +73,16 @@ def violations(name, dependencies, *, driver):
         elif (
             root == "pymodbus"
             or local
-            in {"connector_modbus", "block_reader", "sun2000_modbus", "__main__"}
+            in {
+                "connector_modbus",
+                "modbus_session",
+                "pv_reader",
+                "runtime",
+                "process_watchdog",
+                "block_reader",
+                "sun2000_modbus",
+                "__main__",
+            }
             or (
                 local == "main"
                 and not (
@@ -132,3 +148,20 @@ def test_test_process_blocks_external_addresses_without_contacting_them(event):
             sys.audit(event, None, (host, 502))
     for address in (("127.0.0.1", 0), ("::1", 5000), "/tmp/private-bus"):
         sys.audit(event, None, address)
+
+
+@pytest.mark.parametrize(
+    "dependency",
+    [
+        "dbus.bus",
+        "gi.repository",
+        "socket",
+        "pymodbus",
+        PACKAGE + ".main",
+        PACKAGE + ".connector_modbus",
+    ],
+)
+def test_process_watchdog_does_not_own_the_communication_stack(dependency):
+    assert list(violations("process_watchdog", [dependency], driver=True)) == [
+        dependency
+    ]

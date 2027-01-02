@@ -41,6 +41,7 @@ def test_worker_delivers_meter_failure_on_main_loop_then_resumes(monkeypatch):
     settings.dbus_conn = types.SimpleNamespace(call_async=lambda: None)
 
     class Reader:
+        signals = frozenset()
         snapshot = (1, {})
 
         def __init__(self, bus):
@@ -109,6 +110,7 @@ def test_reentered_timeout_cannot_queue_a_second_poll_before_probe_finishes(
     settings.values.update(smart_meter=1, power_probe=1)
     connector = FakeConnectorForService()
     connector.getData = lambda: {
+        "/Ac/Power": 1800,
         "/Diagnostics/DeviceStatus": 512,
         "/Ac/MaxPower": 30000,
     }
@@ -192,6 +194,7 @@ def test_main_loop_failure_releases_worker_and_logs_the_original_error(
     monkeypatch.setattr(m, "HuaweiSUN2000Settings", lambda: settings)
     lifecycle = MagicMock()
     lifecycle.return_value.__enter__.return_value.stopping = False
+    lifecycle.return_value.__enter__.return_value.managed = False
     monkeypatch.setattr(m.lifecycle, "Lifecycle", lifecycle)
     monkeypatch.setattr(
         m.bootstrap,

@@ -233,7 +233,7 @@ def calibration_trace(
     stuck: bool = False,
 ) -> list[Row]:
     """Generate independent steps for offline verification with the hidden plant."""
-    from simulate_venus_ess import SimulatedInverter
+    from ess_inverter import SimulatedInverter
 
     plant = SimulatedInverter(
         30000,

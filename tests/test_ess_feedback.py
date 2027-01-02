@@ -371,3 +371,13 @@ def test_emergency_cut_at_rise_boundary_cancels_the_old_request(cut):
     assert plan.command_watts <= cut and plan.state == "tighten"
     for t in range(6, 14):
         assert p.tick(t, cut, feedback=sample(t, cut), power=cut).target_watts <= cut
+
+
+def test_fixed_hold_cannot_be_shortened_by_adaptive_feedback():
+    planner = VenusPlanner(30000, 10000, rise_hold=30)
+    planner.tick(0, 10000)
+    assert planner.request(4000)
+    assert planner.tick(1, 10000).command_watts == 4000
+    for t in range(2, 32):
+        assert offer(planner, t, battery=-3000).target_watts == 4000
+    assert offer(planner, 32, battery=-3000).command_watts == 8000

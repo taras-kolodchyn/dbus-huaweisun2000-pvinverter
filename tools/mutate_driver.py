@@ -27,6 +27,8 @@ PLAN: Plan = {
     ),
     "polling.py": ("test_service*.py", ("idle_sample", "mode")),
     "main.py": ("test_service*.py", ("_handlechangedvalue",)),
+    "settings_schema.py": ("test_service*.py", ("position",)),
+    "process_watchdog.py": ("test_process_budget.py", ("_recent", "remaining")),
     "poll_watchdog.py": (
         "test_poll_watchdog.py",
         ("expired", "begin", "failed", "check", "stalled"),
@@ -79,8 +81,32 @@ PLAN: Plan = {
         ),
     ),
     "victron_reader.py": (
-        "test_victron_shadow.py",
-        ("_requests", "poll", "_request", "_collect", "_verify", "_limit_changed"),
+        "test_victron_shadow*.py",
+        ("poll", "_request", "_collect", "_left_full"),
+    ),
+    "gx_batch.py": (
+        "test_victron_shadow*.py",
+        ("split_requests", "_unpack", "_claim", "_reply", "_error"),
+    ),
+    "gx_plan.py": ("test_victron_shadow.py", ("request_paths", "stable", "capture")),
+    "gx_events.py": (
+        "test_gx_*.py",
+        (
+            "changed",
+            "owner_changed",
+            "_soc_boundary",
+            "ensure",
+            "_subscribe",
+            "_cleanup",
+            "_register",
+            "_rule",
+            "disconnected",
+            "__call__",
+            "remove",
+            "_release",
+            "_lost",
+            "close",
+        ),
     ),
     "device_identity.py": (
         "test_connector_session.py",
@@ -100,7 +126,7 @@ PLAN: Plan = {
     ),
     "samples.py": (
         "test_power_shadow.py",
-        ("is_power", "pv_output", "parse", "remaining", "bms_w"),
+        ("is_power", "measured_generation", "pv_output", "parse", "remaining", "bms_w"),
     ),
     "power_shadow.py": ("test_power_shadow.py", ("_fresh", "_pair", "_estimate")),
     "power_readiness.py": ("test_power_readiness.py", ("read_register", "verdict")),
@@ -170,6 +196,33 @@ class Mutant:
     source: str
 
 
+# Omit one standalone side effect, never a call whose result is consumed.
+# These actions implement the GX lifecycle even when no comparison is involved.
+_OMIT = {
+    "ensure": {"self._lost", "self._register"},
+    "_subscribe": {"self._cleanup"},
+    "_register": {"self._subscribe"},
+    "_cleanup": {"receiver.remove"},
+    "remove": {"self.match.remove", "bus.remove_signal_receiver"},
+    "_release": {"self._pending.update", "self._matches.clear", "self._cleanup"},
+    "_lost": {"self._release", "self.revoke"},
+    "close": {"self._release"},
+}
+
+
+def _candidates(fn: ast.FunctionDef) -> Iterator[tuple[ast.expr, ast.expr]]:
+    actions = _OMIT.get(fn.name)
+    for node in ast.walk(fn):
+        if isinstance(node, ast.expr):
+            for replacement in _variants(node):
+                yield node, replacement
+        elif (
+            actions and isinstance(node, ast.Expr) and isinstance(node.value, ast.Call)
+        ):
+            if ast.unparse(node.value.func) in actions:
+                yield node.value, ast.Constant(value=None)
+
+
 def mutations(source: str, functions: tuple[str, ...]) -> Iterator[Mutant]:
     """Replace one operator at a time. AST offsets are UTF-8 byte offsets."""
     lines = source.encode().splitlines(keepends=True)
@@ -185,24 +238,23 @@ def mutations(source: str, functions: tuple[str, ...]) -> Iterator[Mutant]:
             if isinstance(statement, (ast.Assert, ast.Raise))
             for child in ast.walk(statement)
         }
-        for node in ast.walk(fn):
-            if node in excluded or not isinstance(node, ast.expr):
+        for node, altered in _candidates(fn):
+            if node in excluded:
                 continue
-            for altered in _variants(node):
-                if node.end_lineno is None or node.end_col_offset is None:
-                    raise ValueError(f"Missing end position in {fn.name}")
-                pending.discard(fn.name)
-                before = ast.unparse(node)
-                after = ast.unparse(altered)
-                left = (
-                    b"".join(lines[: node.lineno - 1])
-                    + lines[node.lineno - 1][: node.col_offset]
-                )
-                right = lines[node.end_lineno - 1][node.end_col_offset :] + b"".join(
-                    lines[node.end_lineno :]
-                )
-                changed = left.decode() + "(" + after + ")" + right.decode()
-                yield Mutant(fn.name, node.lineno, before, after, changed)
+            if node.end_lineno is None or node.end_col_offset is None:
+                raise ValueError(f"Missing end position in {fn.name}")
+            pending.discard(fn.name)
+            before = ast.unparse(node)
+            after = ast.unparse(altered)
+            left = (
+                b"".join(lines[: node.lineno - 1])
+                + lines[node.lineno - 1][: node.col_offset]
+            )
+            right = lines[node.end_lineno - 1][node.end_col_offset :] + b"".join(
+                lines[node.end_lineno :]
+            )
+            changed = left.decode() + "(" + after + ")" + right.decode()
+            yield Mutant(fn.name, node.lineno, before, after, changed)
     if pending:
         raise ValueError(f"No mutations for {sorted(pending)}")
 

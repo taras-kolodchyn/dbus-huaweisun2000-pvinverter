@@ -10,7 +10,7 @@ from dbus_huaweisun2000_pvinverter.power_limiter import Decision
 if TYPE_CHECKING:
     from dbus.bus import BusConnection
     from ess_timed_site import TimedModel
-    from simulate_dbus_power_limit import PowerLimitModel
+    from ess_power_model import PowerLimitModel
 
 # Rows come from JSON and dynamic Venus paths. Physical inputs are typed separately.
 Row = dict[str, Any]

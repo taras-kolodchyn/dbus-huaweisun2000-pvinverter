@@ -6,4 +6,7 @@ PYTHONPATH="$PROJECT_DIR/src${PYTHONPATH:+:$PYTHONPATH}"
 export PYTHONPATH
 
 exec 2>&1
+if [ "${DBUS_HUAWEISUN2000_PROCESS_WATCHDOG:-0}" = 1 ]; then
+    exec python3 -u -m dbus_huaweisun2000_pvinverter.process_watchdog
+fi
 exec python3 -u -m dbus_huaweisun2000_pvinverter

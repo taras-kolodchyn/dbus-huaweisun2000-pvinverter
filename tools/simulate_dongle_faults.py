@@ -14,6 +14,7 @@ if TYPE_CHECKING:
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
+from ess_model_config import ModelConfig, PlantConfig, RecoveryPolicy  # noqa: E402
 from simulate_dbus_power_limit import DIAG, PowerLimitModel, Supply  # noqa: E402
 from simulate_venus_ess import DEVICE_TIMERS  # noqa: E402
 
@@ -66,12 +67,15 @@ def simulate(
 ) -> Row:
     case = CASES[name]
     model = PowerLimitModel(
-        source_policy=True,
-        dongle_guard=guarded,
-        gradient=gradient,
-        device_ttl=ttl,
-        readback_delay=case.delay,
-        retained_limit=case.retained,
+        ModelConfig(
+            plant=PlantConfig(
+                gradient=gradient,
+                retained_limit=case.retained,
+                device_ttl=ttl,
+                readback_delay=case.delay,
+            ),
+            policy=RecoveryPolicy(source_policy=True, dongle_guard=guarded),
+        )
     )
     rows = []
     with model.loopback() as dongle:

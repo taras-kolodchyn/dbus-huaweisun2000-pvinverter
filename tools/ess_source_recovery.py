@@ -7,7 +7,7 @@ from typing import TYPE_CHECKING
 
 from ess_response import TIMEOUT, TOLERANCE
 from ess_watchdog import Plan, Recovery
-from simulate_venus_ess import VenusPlanner
+from ess_planner import VenusPlanner
 
 if TYPE_CHECKING:
     from ess_feedback import Feedback

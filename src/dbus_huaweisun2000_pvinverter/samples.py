@@ -24,6 +24,9 @@ def number(value: object) -> float | None:
     """Unwrap D-Bus scalar subclasses. Invalid arrays and booleans are not zero."""
     if isinstance(value, bool) or not isinstance(value, (float, int)):
         return None
+    # dbus.Boolean subclasses int. Keep offline replay independent of dbus-python.
+    if type(value).__module__ == "dbus" and type(value).__name__ == "Boolean":
+        return None
     if not -float_info.max <= value <= float_info.max:
         return None
     return int(value) if isinstance(value, int) else float(value)
@@ -34,19 +37,44 @@ def is_power(value: object) -> TypeGuard[float]:
     return (type(value) is int or type(value) is float) and -(2**31) < value < 2**31 - 1
 
 
+def measured_generation(pv: Fields) -> Watts | None:
+    """DC may be absent in a replay. If reported, it must also be valid."""
+    generation = pv.get("/Ac/Power")
+    if not is_power(generation):
+        return None
+    if "/Dc/Power" in pv and not is_power(pv["/Dc/Power"]):
+        return None
+    return Watts(generation)
+
+
+def scaled_measurement(
+    value: object, bits: int, gain: float, *, signed: bool
+) -> float | None:
+    """Check the scaled value against the wire endpoints without rounding it."""
+    reading = number(value)
+    if reading is None:
+        return None
+    if signed and bits == 32 and gain == 1:
+        return reading if is_power(reading) else None
+    if signed:
+        limit = 1 << (bits - 1)
+        return reading if -limit / gain < reading < (limit - 1) / gain else None
+    return reading if 0 <= reading < ((1 << bits) - 1) / gain else None
+
+
 def pv_output(pv: Fields) -> tuple[Watts, int] | None:
     """Zero is valid under a simulated limit. The live adapter also checks idle."""
-    generation = pv.get("/Ac/Power")
+    generation = measured_generation(pv)
     maximum = pv.get("/Ac/MaxPower")
     if not (
-        is_power(generation)
+        generation is not None
         and is_power(maximum)
         and 0 <= generation <= maximum
         and maximum >= 1
         and int(maximum) == maximum
     ):
         return None
-    return Watts(generation), int(maximum)
+    return generation, int(maximum)
 
 
 @dataclass(frozen=True, slots=True)

@@ -15,7 +15,8 @@ from typing import Any
 from gi.repository import GLib
 from dbus.mainloop.glib import DBusGMainLoop
 
-from . import bootstrap, config, lifecycle, pv_diagnostics, recovery
+from . import config, lifecycle, pv_diagnostics, runtime, settings_schema
+from . import bootstrap, recovery  # noqa: F401 - compatibility for service adapters
 from .connector_modbus import ModbusDataCollector2000Delux
 from .diagnostics import Diagnostics, load_meter
 from .meter_energy import MeterEnergy
@@ -30,7 +31,6 @@ from .formatters import FORMATTERS  # noqa: F401 - retained for service clients
 from .telemetry import Row as Sample
 from .polling import PollState
 from .poll_cycle import PollCoordinator
-from .poll_watchdog import ModbusStall
 from .publication import PVPublisher
 from .settings import HuaweiSUN2000Settings
 
@@ -129,7 +129,7 @@ class DbusSun2000Service:
             probe=diag.probe,
             monitor=monitor,
             schedule=self._schedule_next_update,
-            on_pv=lambda watts: diag.refresh_panel(watts=watts),
+            on_pv=diag.pv_result,
             on_meter=diag.meter_result,
             on_probe=diag.probe_result,
             on_expire=diag.expire,
@@ -161,18 +161,9 @@ class DbusSun2000Service:
 
     def _handlechangedvalue(self, path: str, value: Any) -> bool:
         if path == "/Position":
-            try:
-                position = int(value)
-                if isinstance(value, bool) or (
-                    not isinstance(value, str) and value != position
-                ):
-                    return False
-            except (TypeError, ValueError, OverflowError):
+            position = settings_schema.position(value)
+            if position is None:
                 LOG.warning("Rejecting invalid position value: %r", value)
-                return False
-
-            if position < 0 or position > 2:
-                LOG.warning("Rejecting out-of-range position value: %r", value)
                 return False
 
             self._settings.set("position", position)
@@ -212,27 +203,7 @@ def main() -> None:
             settings = HuaweiSUN2000Settings()
             stack.callback(settings.dbus_conn.close)
             run = stack.enter_context(lifecycle.Lifecycle())
-            settings.request_restart = run.request_stop
-            guard = recovery.reserve(run)
-            if run.stopping:
-                return
-            if guard is not None:
-                guard.check_endpoint(settings)
-            writer = stack.enter_context(HistoryWriter())
-            found = bootstrap.discover(settings, run, stack)
-            if found is None:
-                return
-            modbus, staticdata, reads = found
-            if guard is not None:
-                guard.verify(modbus.identity)
-            try:
-                _serve(settings, modbus, staticdata, reads, run, writer)
-            except ModbusStall:
-                stack.close()
-                recovery.arm(modbus.identity, guard)
-                raise
-            if guard is not None and modbus.power_sample_valid:
-                recovery.STATE.unlink(missing_ok=True)
+            runtime.run_driver(stack, settings, run, _serve)
     except Exception:
         LOG.exception("Error in main loop")
         raise SystemExit(1) from None
@@ -267,7 +238,7 @@ def _serve(
     monitor, energy = histories
     logging.info("Starting up")
     dbuspath = _build_dbus_paths()
-    DbusSun2000Service(
+    driver = DbusSun2000Service(
         servicename="com.victronenergy.pvinverter.sun2000",
         settings=settings,
         paths=dbuspath,
@@ -298,7 +269,11 @@ def _serve(
         except ValueError:
             timeout_ms = settings.get("update_time_ms") * 2
         LOG.info("Oneshot mode active, stopping main loop after %d ms", timeout_ms)
-    run.run(timeout_ms)
+    try:
+        run.run(timeout_ms)
+    finally:
+        if driver.diagnostics.reader is not None:
+            driver.diagnostics.reader.close()
 
 
 if __name__ == "__main__":

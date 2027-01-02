@@ -221,6 +221,7 @@ m.DBusGMainLoop=Mock()
 m.HuaweiSUN2000Settings=Mock()
 m.lifecycle.Lifecycle=MagicMock()
 m.lifecycle.Lifecycle.return_value.__enter__.return_value.stopping=False
+m.lifecycle.Lifecycle.return_value.__enter__.return_value.managed=False
 m.bootstrap.discover=lambda *a: (Mock(),{},Mock())
 def crash(*args):
     raise RuntimeError('simulated main loop outage')
@@ -291,9 +292,12 @@ def test_discovery_and_file_io_run_off_glib(loop, monkeypatch, tmp_path):
         assert current_thread() is main_thread
         assert kwargs["energy"] is not None
         settings.request_restart()
+        return driver
 
+    driver = Mock()
     monkeypatch.setattr(m, "DbusSun2000Service", start)
     m.main()
+    driver.diagnostics.reader.close.assert_called_once()
     assert len(seen) == 2 and seen[0] is seen[1] and main_thread not in seen
     assert not loop.callbacks
     device.invSun2000.disconnect.assert_called_once()
@@ -447,3 +451,49 @@ def test_recovery_does_not_connect_to_changed_endpoint(loop, monkeypatch, tmp_pa
     factory.assert_not_called()
     device.getStaticData.assert_not_called()
     assert recovery.STATE.exists()
+
+
+def test_heartbeat_is_owned_by_glib_and_parent_loss_stops_driver(loop, monkeypatch):
+    import os
+
+    read, write = os.pipe()
+    monkeypatch.setenv("HUAWEI_WATCHDOG_FD", str(write))
+    with os.fdopen(write, "wb"), m.lifecycle.Lifecycle() as run:
+        with os.fdopen(read, "rb"):
+            os.set_blocking(read, False)
+            assert run.managed
+            pulse = loop.callbacks[max(loop.callbacks)]
+            assert pulse()
+            assert os.read(read, 1) == b"."
+        assert not pulse()
+        assert run.stopping
+
+
+def test_process_guard_persists_before_serve_and_survives_crash(
+    loop, monkeypatch, tmp_path
+):
+    import os
+    from dbus_huaweisun2000_pvinverter.device_identity import DeviceIdentity
+
+    monkeypatch.setattr(m.recovery, "STATE", tmp_path / "guard")
+    settings, _, device = fake_device(monkeypatch, "lab.invalid")
+    device.identity = DeviceIdentity(("lab.invalid", 502, 7), "A01", "M3", "v1")
+    device.getStaticData.return_value = dict(SN="A01", Model="M3")
+
+    def immediate(worker, action):
+        f = Future()
+        f.set_result(action())
+        return f
+
+    monkeypatch.setattr(m.bootstrap.DeviceWorker, "submit", immediate)
+
+    def fail(*args):
+        assert m.recovery._load().expected == device.identity
+        raise RuntimeError("GLib failed")
+
+    monkeypatch.setattr(m, "_serve", fail)
+    read, write = os.pipe()
+    monkeypatch.setenv("HUAWEI_WATCHDOG_FD", str(write))
+    with os.fdopen(write, "wb"), os.fdopen(read, "rb"), pytest.raises(SystemExit):
+        m.main()
+    assert m.recovery._load().expected == device.identity

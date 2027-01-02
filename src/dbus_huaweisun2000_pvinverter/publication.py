@@ -56,6 +56,30 @@ class PVPublisher:
             self._write_diagnostics(paths, pending)
         return pending
 
+    def publish_invalid(self, sample: Sample) -> PollState:
+        pending = self.state.invalid_sample()
+        # Device status is independent of generation and can explain a bad read.
+        status = sample.get("/StatusCode")
+        with self.bus as paths:
+            self._write_sample(
+                paths,
+                {
+                    "/StatusCode": status,
+                    "/Ac/StatusCode": status,
+                    "/Diagnostics/DeviceStatus": sample.get(
+                        "/Diagnostics/DeviceStatus"
+                    ),
+                },
+            )
+            paths["/Connected"] = 1
+            paths["/Status"] = (
+                "Invalid PV power measurement"
+                if "/Ac/Power" in sample
+                else sample.get("status_message") or "Missing PV power measurement"
+            )
+            self._write_diagnostics(paths, pending)
+        return pending
+
     def publish_offline(self, state: PollState, reason: str) -> None:
         """Retry an interrupted offline batch without counting another failure."""
         with self.bus as paths:

@@ -1,4 +1,5 @@
 from pathlib import Path
+from types import SimpleNamespace
 import sys
 
 import pytest
@@ -232,6 +233,22 @@ class FakeBus:
             }
             if path == "/Hub":
                 error(Exception())
+            elif path in (
+                "/Dc/Battery",
+                "/DynamicEss",
+                "/Settings/CGwacs",
+                "/Settings/SystemSetup",
+                "/Ac",
+                "/Dc/0",
+            ):
+                ok(
+                    {
+                        leaf[len(path) + 1 :]: values.get(leaf, 1)
+                        for fields in (gx.SYSTEM, gx.SETTINGS, gx.VEBUS, gx.MPPT)
+                        for leaf in fields.values()
+                        if leaf.startswith(path + "/")
+                    }
+                )
             else:
                 ok(values.get(path, 1))
             ok(777)  # A duplicate completion must be ignored.
@@ -603,6 +620,14 @@ class SwitchingBus:
             gx.MPPT,
             gx.MPPT,
         )[index]
+        if path not in group.values():
+            tree = {
+                leaf[len(path) + 1 :]: self.answer(service, leaf, method, args)
+                for leaf in group.values()
+                if leaf.startswith(path + "/")
+            }
+            assert tree
+            return tree
         key = next(k for k, p in group.items() if p == path)
         if index >= 6:
             key = f"Mppt{index-5}/" + key
@@ -775,7 +800,9 @@ class SignallingBus(ChangingControls):
         self.listeners = []
 
     def add_signal_receiver(self, callback, **options):
-        self.listeners.append((callback, options))
+        entry = (callback, options)
+        self.listeners.append(entry)
+        return SimpleNamespace(remove=lambda: self.listeners.remove(entry))
 
     def signal(self, owner, path, value, grouped):
         member = "ItemsChanged" if grouped else "PropertiesChanged"
