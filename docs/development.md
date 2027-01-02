@@ -7,7 +7,7 @@ Run commands from the repository root. See the [Wiki](https://github.com/taras-k
 - `src/dbus_huaweisun2000_pvinverter/` - packaged Python source
 - `tests/` - self-contained unit tests with lightweight stubs
 - `service/` - run scripts used by the Venus OS init system
-- `img/` - screenshots bundled with releases
+- `docs/` - technical guides for this version of the driver
 
 ## Local workflow
 

@@ -88,6 +88,6 @@ tail -n 20 /var/log/dbus-huaweisun2000/current | tai64nlocal
 - **Developers** · [Technical guides](docs/) · [Contributing](CONTRIBUTING.md).
   The playground pins the simulator to Modbus unit `1`.
 - **Community** · [Discussions](https://github.com/taras-kolodchyn/dbus-huaweisun2000-pvinverter/discussions) · [Report an issue](https://github.com/taras-kolodchyn/dbus-huaweisun2000-pvinverter/issues)
-- **Support** · [Buy Me a Coffee](https://buymeacoffee.com/taras.kolodchyn) · [PrivatBank](https://www.privat24.ua/send/h21hq)
+- **Support** · [PrivatBank](https://www.privat24.ua/send/h21hq)
 
 [MIT license](LICENSE)
