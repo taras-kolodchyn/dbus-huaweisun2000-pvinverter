@@ -1,12 +1,20 @@
 """Offline evidence checks for the three-attempt 90 s SUN2000 trial."""
 
+from __future__ import annotations
+
 import argparse
 import hashlib
-from html import escape
 import json
 import math
-from pathlib import Path
 import sys
+from html import escape
+from pathlib import Path
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from collections.abc import Sequence
+    from analyze_ess_trial import Trial
+    from simulation_types import Row
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from analyze_ess_trial import (  # noqa: E402
@@ -25,7 +33,7 @@ SETUP = {"T.plan", "T.42014", "T.42019", "T.restored"}
 SKIPS = {"preflight skip": 12, "weather restored": 13}
 
 
-def log_rows(folder, issues):
+def log_rows(folder: Path, issues: list[str]) -> list[Row]:
     rows = read_events(folder / "controller.log", issues)
     if (
         not rows
@@ -36,7 +44,9 @@ def log_rows(folder, issues):
     return rows
 
 
-def weather(folder, leg, plan, marker, rows, summary):
+def weather(
+    folder: Path, leg: str, plan: Row, marker: Row, rows: list[Row], summary: Row
+) -> None:
     proof = read_object(folder / "T.retry", [])
     digests = {
         f[2:]: hashlib.sha256((folder / f).read_bytes()).hexdigest() for f in SETUP
@@ -111,7 +121,7 @@ def weather(folder, leg, plan, marker, rows, summary):
     )
 
 
-def stable(values):
+def stable(values: Sequence[float]) -> bool:
     require(len(values) == 7 and all(number(w) for w in values), "Incomplete preflight")
     return (
         1000 <= min(values)
@@ -120,7 +130,7 @@ def stable(values):
     )
 
 
-def verify_trigger(row, leg):
+def verify_trigger(row: Row, leg: str) -> None:
     stamps, values = zip(*row["values"])
     require(
         row.get("stable") == leg
@@ -132,7 +142,9 @@ def verify_trigger(row, leg):
     )
 
 
-def inspect_attempt(folder, leg, rows, summary):
+def inspect_attempt(
+    folder: Path, leg: str, rows: list[Row], summary: Row
+) -> tuple[str, str | None]:
     files = {f.name for f in folder.glob("T.*")}
     state = summary["state"]
     require(
@@ -201,8 +213,10 @@ def inspect_attempt(folder, leg, rows, summary):
     return "measured", plan["serial"]
 
 
-def validate_day(root, events, summary, report):
-    issues = report["issues"]
+def validate_day(
+    root: Path, events: list[Row], summary: Row, report: Row
+) -> Trial | None:
+    issues: list[str] = report["issues"]
     folders = sorted(root.glob("attempt-*"))
     legs = LEGS[: len(folders)]
     require(
@@ -223,10 +237,10 @@ def validate_day(root, events, summary, report):
     restored = []
     measured = None
     identity = None
-    owned = set()
+    owned: set[int] = set()
     last_close = None
     for index, (folder, leg, start) in enumerate(zip(folders, legs, starts)):
-        entry = dict(leg=leg, reason="unverified", registers_restored=None)
+        entry: Row = dict(leg=leg, reason="unverified", registers_restored=None)
         report["attempts"].append(entry)
         try:
             rows = log_rows(folder, issues)
@@ -316,7 +330,7 @@ def validate_day(root, events, summary, report):
     return measured
 
 
-def measurement(trial, report, blocks):
+def measurement(trial: Trial, report: Row, blocks: bool) -> None:
     stats = trial.report["legs"]["T"]
     result = trial.results["T"]
     writes = [r for r in trial.events if "written" in r]
@@ -347,8 +361,8 @@ def measurement(trial, report, blocks):
     )
 
 
-def analyze(root):
-    issues = []
+def analyze(root: Path) -> Row:
+    issues: list[str] = []
     events = log_rows(root, issues)
     summary = read_object(root / "summary.json", issues)
     nested = "attempts" in summary or any(root.glob("attempt-*"))
@@ -412,12 +426,12 @@ def analyze(root):
     return report
 
 
-def chart(report):
+def chart(report: Row) -> str:
     """Measured watts and command events on the same dispatch-relative time axis."""
     text = escape(
         json.dumps({k: v for k, v in report.items() if k != "timeline"}, indent=2)
     )
-    page = (
+    page: str = (
         '<!doctype html><html lang="en"><meta charset="utf-8">'
         "<title>42019 trial</title>"
         "<style>body{font:16px system-ui;max-width:1040px;margin:auto;padding:20px}"
@@ -428,14 +442,14 @@ def chart(report):
         return page + "<pre>" + text + "</pre></html>"
     timeline = report["timeline"]
     commands = timeline["commands"]
-    lo = min(t for t, _, _ in commands) - 3
-    hi = max(t for t, _, _ in commands) + 3
+    lo: float = min(t for t, _, _ in commands) - 3
+    hi: float = max(t for t, _, _ in commands) + 3
     top = max([30000] + [w for _, w in timeline["power"]])
 
-    def x(t):
+    def x(t: float) -> float:
         return 68 + 880 * (t - lo) / (hi - lo)
 
-    def y(w):
+    def y(w: float) -> float:
         return 270 - 240 * w / top
 
     timer = report["statistics"]["timer_s"]
@@ -452,8 +466,8 @@ def chart(report):
         page += f'<text x="0" y="{y(w)}">{w} W</text>'
     for t in range(0, int(hi), 15):
         page += f'<text x="{x(t)}" y="290">{t}s</text>'
-    t = x(report["statistics"]["timer_s"])
-    page += f'<path d="M{t} 25v245" stroke="gray" stroke-dasharray="4 4"/>'
+    timer_x = x(report["statistics"]["timer_s"])
+    page += f'<path d="M{timer_x} 25v245" stroke="gray" stroke-dasharray="4 4"/>'
     for key, color in (("limits", "#ba540c"), ("power", "#0069ab")):
         if key == "limits":
             for t, w in timeline[key]:
@@ -475,7 +489,7 @@ def chart(report):
     return page + "</svg><pre>" + text + "</pre></html>"
 
 
-def main():
+def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("directory", type=Path)
     parser.add_argument("--html", action="store_true")

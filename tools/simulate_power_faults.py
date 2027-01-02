@@ -1,9 +1,15 @@
 """Offline failures of a GX, its link, inverter and AC-Out power balance."""
 
+from __future__ import annotations
+
 import argparse
 import json
-from pathlib import Path
 import sys
+from pathlib import Path
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from simulation_types import Row
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from simulate_ac_coupling import Case, simulate  # noqa: E402
@@ -21,7 +27,9 @@ LINK_FAULTS = ("cerbo-power-loss", "ethernet-loss", "inverter-reboot")
 SITE_FAULTS = ("bms-loss", "charge-stop", "heat-pump-stop", "generator")
 
 
-def link_fault(kind, ttl=10, retained=False, cutoff=20):
+def link_fault(
+    kind: str, ttl: int = 10, retained: bool = False, cutoff: int = 20
+) -> Row:
     """One ESS request at t=0. Power loss also removes the GX watchdog."""
     if (
         kind not in LINK_FAULTS
@@ -79,7 +87,7 @@ def link_fault(kind, ttl=10, retained=False, cutoff=20):
     )
 
 
-def sweep():
+def sweep() -> list[Row]:
     rows = []
     for ttl in DEVICE_TIMERS:
         for retained in (False, True):
@@ -98,7 +106,7 @@ def sweep():
     return rows
 
 
-def site_fault(kind, gradient=0.5, delay=2):
+def site_fault(kind: str, gradient: float = 0.5, delay: int = 2) -> Row:
     if kind not in SITE_FAULTS:
         raise ValueError("Unknown site fault")
     # 14 kW PV on AC-Out. A 6 kW balanced pump is included only in its test.
@@ -106,7 +114,7 @@ def site_fault(kind, gradient=0.5, delay=2):
     base_load = 8000 if full else 3000
     model = VictronShadow()
 
-    def point(t, fail):
+    def point(t: int, fail: bool) -> Row:
         load = base_load + (6000 if full and not fail else 0)
         gen = fail and kind == "generator"
         gx = gx_sample(
@@ -155,7 +163,7 @@ def site_fault(kind, gradient=0.5, delay=2):
     return result
 
 
-def main():
+def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--device-ttl", type=int, choices=DEVICE_TIMERS, default=10)
     parser.add_argument("--retained-limit", action="store_true")

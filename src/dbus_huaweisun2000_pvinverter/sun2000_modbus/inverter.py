@@ -1,29 +1,46 @@
+from __future__ import annotations
+
 import logging
 import struct
 import time
+from typing import Protocol, TYPE_CHECKING
+
+from .registers import InverterEquipmentRegister
 
 try:
     from pymodbus.client import ModbusTcpClient
 except ImportError:  # pragma: no cover - legacy pymodbus 2.x
     from pymodbus.client.sync import ModbusTcpClient
 
-try:
-    from pymodbus.exceptions import ModbusIOException, ConnectionException
-except ImportError:  # pragma: no cover - legacy pymodbus 2.x names
-    from pymodbus.exceptions import ModbusIOException  # type: ignore
+from pymodbus.exceptions import ModbusIOException
 
-    class ConnectionException(ModbusIOException):
-        pass
+try:
+    from pymodbus.exceptions import ConnectionException
+except ImportError:  # pragma: no cover - legacy pymodbus 2.x names
+
+    if not TYPE_CHECKING:
+
+        class ConnectionException(ModbusIOException):
+            pass
 
 
 from .. import config
 from . import datatypes
 
+Value = datatypes.Value
+Retry = tuple[int, float]
+
+
+class Response(Protocol):
+    def encode(self) -> bytes: ...
+    def isError(self) -> bool: ...
+
+
 LOG = logging.getLogger(__name__)
 
 
 class ModbusResponseError(ModbusIOException):
-    def __init__(self, address, quantity, response):
+    def __init__(self, address: int, quantity: int, response: object) -> None:
         end_address = address + quantity - 1
         self.address = address
         self.quantity = quantity
@@ -49,7 +66,9 @@ class InvalidResponseError(ModbusIOException):
     """The reply cannot be attributed to the requested holding registers."""
 
 
-def _checked_payload(response, address, quantity, *, tid, unit):
+def _checked_payload(
+    response: Response, address: int, quantity: int, *, tid: int | None, unit: int
+) -> bytes:
     if isinstance(response, ModbusIOException):
         raise response
 
@@ -84,14 +103,14 @@ def _checked_payload(response, address, quantity, *, tid, unit):
 class Sun2000:
     def __init__(
         self,
-        host,
-        port=config.DEFAULT_MODBUS_PORT,
-        timeout=5,
-        wait=2,
-        modbus_unit=config.DEFAULT_MODBUS_UNIT,
-        retries=3,
-        retry_delay=1,
-    ):
+        host: str,
+        port: int = config.DEFAULT_MODBUS_PORT,
+        timeout: float = 5,
+        wait: float = 2,
+        modbus_unit: int = config.DEFAULT_MODBUS_UNIT,
+        retries: int = 3,
+        retry_delay: float = 1,
+    ) -> None:
         # 'retries' - number of attempts to read a register in case of errors
         # 'retry_delay' - delay in seconds between retry attempts
         self._connect_timeout = max(wait, 0)
@@ -109,7 +128,7 @@ class Sun2000:
         self._port = port
 
     @staticmethod
-    def _is_fast_retry_error(error):
+    def _is_fast_retry_error(error: object) -> bool:
         message = str(error)
         return (
             "Connection unexpectedly closed" in message
@@ -117,7 +136,7 @@ class Sun2000:
             or "Unable to decode response" in message
         )
 
-    def connect(self, post_connect_delay=None):
+    def connect(self, post_connect_delay: float | None = None) -> bool:
         if self.isConnected():
             return True
 
@@ -145,7 +164,7 @@ class Sun2000:
         )
         return False
 
-    def disconnect(self):
+    def disconnect(self) -> None:
         """Close the underlying tcp socket"""
         # Some Sun2000 models with the SDongle WLAN-FE
         # require the TCP connection to be closed
@@ -155,16 +174,18 @@ class Sun2000:
         # updates to be delayed or even paused.
         self.inverter.close()
 
-    def isConnected(self):
+    def isConnected(self) -> bool:
         """Check if underlying tcp socket is open"""
         return self.inverter.is_socket_open()
 
-    def _resolve_retry_policy(self, retries=None, retry_delay=None):
+    def _resolve_retry_policy(
+        self, retries: int | None = None, retry_delay: float | None = None
+    ) -> Retry:
         effective_retries = self.retries if retries is None else retries
         effective_retry_delay = self.retry_delay if retry_delay is None else retry_delay
         return max(int(effective_retries), 1), max(float(effective_retry_delay), 0.0)
 
-    def _reconnect_for_retry(self, *, fast=False):
+    def _reconnect_for_retry(self, *, fast: bool = False) -> None:
         try:
             self.disconnect()
         except Exception as disconnect_ex:
@@ -174,7 +195,12 @@ class Sun2000:
         except Exception as connect_ex:
             LOG.warning("Error while reconnecting: %s", connect_ex)
 
-    def read_raw_value(self, register, retries=None, retry_delay=None):
+    def read_raw_value(
+        self,
+        register: InverterEquipmentRegister,
+        retries: int | None = None,
+        retry_delay: float | None = None,
+    ) -> datatypes.RawValue:
         data = self.read_range(
             register.value.address,
             quantity=register.value.quantity,
@@ -183,7 +209,7 @@ class Sun2000:
         )
         return datatypes.decode(data, register.value.data_type)
 
-    def _read_block(self, address, quantity):
+    def _read_block(self, address: int, quantity: int) -> bytes:
         try:
             response = self.inverter.read_holding_registers(
                 address, quantity, unit=self.modbus_unit
@@ -199,19 +225,26 @@ class Sun2000:
             # A truncated PDU can fail inside PyModbus before we get a response.
             raise InvalidResponseError(f"Malformed response for {address}") from exc
 
-    def read(self, register, retries=None, retry_delay=None):
+    def read(
+        self,
+        register: InverterEquipmentRegister,
+        retries: int | None = None,
+        retry_delay: float | None = None,
+    ) -> Value:
         raw_value = self.read_raw_value(
             register,
             retries=retries,
             retry_delay=retry_delay,
         )
 
-        if register.value.gain is None:
-            return raw_value
-        else:
-            return raw_value / register.value.gain
+        return datatypes.apply_gain(raw_value, register.value.gain)
 
-    def read_formatted(self, register, retries=None, retry_delay=None):
+    def read_formatted(
+        self,
+        register: InverterEquipmentRegister,
+        retries: int | None = None,
+        retry_delay: float | None = None,
+    ) -> Value:
         value = self.read(
             register,
             retries=retries,
@@ -219,21 +252,30 @@ class Sun2000:
         )
 
         if register.value.unit is not None:
-            return f"{value} {register.value.unit}"
+            return f"{value!s} {register.value.unit}"
         elif register.value.mapping is not None:
-            return register.value.mapping.get(value, "undefined")
+            if isinstance(value, float) and value.is_integer():
+                value = int(value)
+            return (
+                register.value.mapping.get(value, "undefined")
+                if isinstance(value, int)
+                else "undefined"
+            )
         else:
             return value
 
     def read_range(
         self,
-        start_address,
-        quantity=0,
-        end_address=0,
-        retries=None,
-        retry_delay=None,
-    ):
-        # Try to read a range of registers with retries
+        start_address: int,
+        quantity: int = 0,
+        end_address: int = 0,
+        retries: int | None = None,
+        retry_delay: float | None = None,
+    ) -> bytes:
+        quantity = self._range_size(start_address, quantity, end_address)
+        return self._read_with_retries(start_address, quantity, retries, retry_delay)
+
+    def _range_size(self, start_address: int, quantity: int, end_address: int) -> int:
         if quantity == 0 and end_address == 0:
             raise ValueError(
                 "Either parameter quantity or end_address is required and must be "
@@ -252,12 +294,21 @@ class Sun2000:
         if end_address != 0:
             quantity = end_address - start_address + 1
 
+        return quantity
+
+    def _read_with_retries(
+        self,
+        start_address: int,
+        quantity: int,
+        retries: int | None,
+        retry_delay: float | None,
+    ) -> bytes:
         effective_retries, effective_retry_delay = self._resolve_retry_policy(
             retries=retries,
             retry_delay=retry_delay,
         )
         attempt = 0
-        while attempt < effective_retries:
+        while True:
             try:
                 return self._read_block(start_address, quantity)
             except UnsupportedRegisterError:

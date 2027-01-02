@@ -1,6 +1,11 @@
 """Read-only Power Control preview. No settings, commands or transport."""
 
-from .meter_indicators import gui_language
+from __future__ import annotations
+
+from collections.abc import Iterator
+
+from .telemetry import Row
+from .meter_indicators import gui_language as gui_language
 
 ROOT = "/Diagnostics/PowerControl/"
 POSITIONS = {0: "AC-In 1", 1: "AC-Out", 2: "AC-In 2"}
@@ -84,16 +89,21 @@ MESSAGES = {
 }
 
 
-def message(code, language):
+def message(code: str, language: str) -> str:
     return MESSAGES[code][int(language == "uk")]
 
 
-def rating(value):
-    if type(value) in (float, int) and 1 <= value < 2**31 - 1 and int(value) == value:
+def rating(value: object) -> int | None:
+    if (
+        (type(value) is float or type(value) is int)
+        and 1 <= value < 2**31 - 1
+        and int(value) == value
+    ):
         return int(value)
+    return None
 
 
-def _gx_reasons(gx, mode, position):
+def _gx_reasons(gx: Row, mode: str, position: int | None) -> Iterator[str]:
     state = gx.get("State")
     detail = gx.get("Reason")
     if gx.get("Position", position) != position:
@@ -132,7 +142,7 @@ def _gx_reasons(gx, mode, position):
         yield "gx-unavailable"
 
 
-def _probe_reasons(probe):
+def _probe_reasons(probe: Row | None) -> Iterator[str]:
     if probe is None:
         yield "probe-off"
         return
@@ -151,7 +161,15 @@ def _probe_reasons(probe):
             yield "probe-incomplete"
 
 
-def view(*, shadow, position, watts=None, language=None, gx=None, probe=None):
+def view(
+    *,
+    shadow: bool,
+    position: int | None,
+    watts: object = None,
+    language: str | None = None,
+    gx: Row | None = None,
+    probe: Row | None = None,
+) -> Row:
     """Report observed inputs separately from the fixed driver capabilities."""
     language = gui_language(language)
     maximum = rating(watts)

@@ -1,9 +1,17 @@
 """Replay one-second ESS limit events entirely offline, without D-Bus or Modbus."""
 
+from __future__ import annotations
+
 import argparse
 import csv
-from pathlib import Path
 import sys
+from pathlib import Path
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from collections.abc import Iterable, Iterator
+    from typing import Any
+    from simulation_types import Event, Tick
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
@@ -21,7 +29,7 @@ DEMO = (
 )
 
 
-def events(source):
+def events(source: Iterable[str]) -> Iterator[Event]:
     rows = csv.reader(source)
     if tuple(next(rows, ())) != FIELDS:
         raise ValueError(f"Expected CSV header {','.join(FIELDS)}")
@@ -31,13 +39,15 @@ def events(source):
         )
 
 
-def simulate(trace, *, max_watts, timeout_seconds, **options):
+def simulate(
+    trace: Iterable[Event], *, max_watts: int, timeout_seconds: int, **options: Any
+) -> Iterator[Tick]:
     limiter = PowerLimiter(max_watts, timeout_seconds=timeout_seconds, **options)
     previous = -1
-    ceiling = max_watts
+    ceiling: float = max_watts
     deadline = -1
 
-    def advance(until):
+    def advance(until: int) -> Iterator[Tick]:
         # The model cannot change again in silence after the fallback.
         for tick in range(previous + 1, min(until, deadline) + 1):
             decision = limiter.update(tick)
@@ -62,7 +72,7 @@ def simulate(trace, *, max_watts, timeout_seconds, **options):
     yield from advance(deadline)
 
 
-def main():
+def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
         "trace", type=Path, nargs="?", help="CSV file (default: 30 kW demo)"
@@ -76,7 +86,7 @@ def main():
     path = args.pop("trace")
     writer = csv.writer(sys.stdout, lineterminator="\n")
 
-    def replay(trace):
+    def replay(trace: Iterable[Event]) -> None:
         writer.writerow((*FIELDS, "limit_watts", "reason", "changed"))
         for second, request, ceiling, result in simulate(trace, **args):
             writer.writerow(

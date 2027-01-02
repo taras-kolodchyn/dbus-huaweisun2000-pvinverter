@@ -1,11 +1,17 @@
 """Offline 42019 trial. No inverter, network, GX services or wall-clock waits."""
 
+from __future__ import annotations
+
 import argparse
 import json
 import os
-from pathlib import Path
 import sys
+from pathlib import Path
 from tempfile import TemporaryDirectory
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from simulation_types import Row
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
@@ -21,7 +27,7 @@ SCENARIOS = ("observe", "hang", "reboot", "restart", "conflict")
 DEVICE = "synthetic-sun2000"
 
 
-def save(path, record):
+def save(path: Path, record: str) -> None:
     """Publish a complete simulated intent before carrying out its action."""
     staging = path.with_suffix(".new")
     with staging.open("w", encoding="ascii") as f:
@@ -31,7 +37,9 @@ def save(path, record):
     staging.replace(path)
 
 
-def simulate(*, device_ttl=90, scenario="observe", retained_limit=False):
+def simulate(
+    *, device_ttl: int = 90, scenario: str = "observe", retained_limit: bool = False
+) -> Row:
     if scenario not in SCENARIOS:
         raise ValueError("Unknown scenario")
     end = observation_seconds(device_ttl)
@@ -41,15 +49,15 @@ def simulate(*, device_ttl=90, scenario="observe", retained_limit=False):
         )
 
 
-def run(journal, timer, end, scenario, retained):
+def run(journal: Path, timer: int, end: int, scenario: str, retained: bool) -> Row:
     # One 10% cut from 6 kW. The simulation begins at dispatch, after setup.
     cap = 5400
     save(journal, Recovery.checkpoint(DEVICE, 30000, cap, 0, timer, trial=True))
     values = {**TRIAL_ORIGINAL, "40126": cap, "42014": 1, "42019": timer}
-    watch = Watchdog()
+    watch: Watchdog | None = Watchdog()
     worker = start = device_release = verified = None
     restarts = 0
-    actions = []
+    actions: list[Row] = []
     state = "observing"
     for now in range(end + 16):
         if now == timer and not retained and values["40126"] == cap:
@@ -88,6 +96,7 @@ def run(journal, timer, end, scenario, retained):
         if state == "conflict":
             break
         if worker.action:
+            assert worker.record is not None
             save(journal, worker.record)
             key, value = worker.action
             actions.append(dict(second=now, address=int(key), value=value))
@@ -111,7 +120,7 @@ def run(journal, timer, end, scenario, retained):
     )
 
 
-def main():
+def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--device-ttl", type=int, choices=DEVICE_TIMERS, default=90)
     parser.add_argument("--scenario", choices=SCENARIOS, default="observe")

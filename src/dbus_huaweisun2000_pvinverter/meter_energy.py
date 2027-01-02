@@ -1,13 +1,17 @@
 """Calendar totals from paired Huawei import/export counters, in 0.01 kWh."""
 
+from __future__ import annotations
+
 import json
 import logging
 import math
 import os
-from datetime import date, datetime, timedelta
+from datetime import date, datetime, timedelta, tzinfo
 from pathlib import Path
 from tempfile import NamedTemporaryFile
-from typing import NamedTuple
+from typing import NamedTuple, Protocol, TypeGuard
+
+from .telemetry import Row
 
 LOG = logging.getLogger(__name__)
 STATE_FILE = Path("/data/dbus-huaweisun2000-meter.json")
@@ -23,7 +27,7 @@ class Reading(NamedTuple):
     partial: bool = False
 
     @property
-    def balance(self):
+    def balance(self) -> float | None:
         if self.imported is None or self.exported is None:
             return None
         return round(self.imported - self.exported, 2)
@@ -43,41 +47,52 @@ class Point(NamedTuple):
     imported: int
     exported: int
 
-    def decreased(self, previous):
+    def decreased(self, previous: Point) -> bool:
         return self.imported < previous.imported or self.exported < previous.exported
 
 
-def valid_period(value):
+def valid_period(value: object) -> TypeGuard[float]:
     # GUI and MQTT clients can send an integral double as well as an integer.
     return type(value) in (int, float) and value in range(len(PERIODS))
+
+
+class LocalTime(Protocol):
+    def fromtimestamp(self, stamp: int) -> datetime: ...
 
 
 class MeterEnergy:
     """Keep one opening reading per local date. Never integrate instantaneous W."""
 
-    def __init__(self, path=None, *, source="", zone=None):
+    def __init__(
+        self,
+        path: Path | None = None,
+        *,
+        source: str = "",
+        zone: tzinfo | LocalTime | None = None,
+    ) -> None:
         self.period = 0
         self._path = path
         self._source = source
         self._zone = zone
-        self._days = {}
-        self._last = None
-        self._current = None
-        self._possible_reset = None
+        self._days: dict[date, Point] = {}
+        self._last: Point | None = None
+        self._current: Point | None = None
+        self._possible_reset: Point | None = None
         if path is not None:
             self._load()
 
-    def _local(self, point):
-        if hasattr(self._zone, "fromtimestamp"):
+    def _local(self, point: Point) -> datetime:
+        if self._zone is not None and hasattr(self._zone, "fromtimestamp"):
             return self._zone.fromtimestamp(point.timestamp)
         return datetime.fromtimestamp(point.timestamp, self._zone)
 
-    def _late(self, point):
+    def _late(self, point: Point) -> bool:
         local = self._local(point)
         return local.hour * 3600 + local.minute * 60 + local.second > MIDNIGHT_GRACE
 
-    def _load(self):
+    def _load(self) -> None:
         try:
+            assert self._path is not None
             data = json.loads(self._path.read_text())
             if data["version"] != 1 or data["source"] != self._source:
                 return
@@ -100,7 +115,7 @@ class MeterEnergy:
         except (OSError, KeyError, TypeError, ValueError, OverflowError) as exc:
             LOG.warning("Ignoring unreadable Smart Meter history: %s", exc)
 
-    def _save(self):
+    def _save(self) -> None:
         if self._path is None:
             return
         data = {
@@ -122,7 +137,7 @@ class MeterEnergy:
         except OSError as exc:
             LOG.warning("Smart Meter history is only in memory: %s", exc)
 
-    def select(self, value):
+    def select(self, value: object) -> bool:
         if not valid_period(value):
             return False
         if value != self.period:
@@ -130,7 +145,7 @@ class MeterEnergy:
             self._save()
         return True
 
-    def observe(self, snapshot):
+    def observe(self, snapshot: Row) -> None:
         self._current = None
         if snapshot["State"] not in ("online", "partial"):
             return
@@ -164,10 +179,10 @@ class MeterEnergy:
             self._days = {d: p for d, p in self._days.items() if d > cutoff}
             self._save()
 
-    def reading(self):
+    def reading(self) -> Reading:
         return self.summary().reading
 
-    def summary(self):
+    def summary(self) -> PeriodSummary:
         end = self._current
         if end is None:
             return PeriodSummary(Reading())

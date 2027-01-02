@@ -1,16 +1,28 @@
 """Source-specific recovery experiment for the in-memory AC fault model only."""
 
+from __future__ import annotations
+
 import json
+from typing import TYPE_CHECKING
 
 from ess_response import TIMEOUT, TOLERANCE
 from ess_watchdog import Plan, Recovery
 from simulate_venus_ess import VenusPlanner
 
+if TYPE_CHECKING:
+    from ess_feedback import Feedback
+    from ess_forecast import PowerForecast
+
 
 class OutputMonitor:
     """Count observed samples, never elapsed outage time or inferred AC power."""
 
-    def __init__(self):
+    progress: tuple[int, float] | None
+    rise: tuple[int, int] | None
+    last_output: tuple[int, float, int] | None
+    best: float | None
+
+    def __init__(self) -> None:
         self.best = None
         self.stalled = 0
         self.last_output = None
@@ -18,14 +30,16 @@ class OutputMonitor:
         self.rise = None
         self.progress = None
 
-    def cancel_rise(self):
+    def cancel_rise(self) -> None:
         self.rise = self.progress = None
 
-    def track_rise(self, old, new):
+    def track_rise(self, old: int, new: int) -> None:
         self.rise = (old, new) if new > old else None
         self.progress = None
 
-    def stalled_rise(self, now, readback, power, available):
+    def stalled_rise(
+        self, now: int, readback: int, power: float, available: float | None
+    ) -> int | None:
         """Return the previous cap after a confirmed but unresponsive rise."""
         if not self.rise:
             return None
@@ -42,7 +56,7 @@ class OutputMonitor:
             return old
         return None
 
-    def rising_above_limit(self, now, power, limit):
+    def rising_above_limit(self, now: int, power: float, limit: int) -> bool:
         last = self.last_output
         self.last_output = (now, power, limit)
         if (
@@ -56,7 +70,7 @@ class OutputMonitor:
             self.rises = 0
         return self.rises >= 2
 
-    def stalled_above_limit(self, power, limit):
+    def stalled_above_limit(self, power: float, limit: int) -> bool:
         if power <= limit + TOLERANCE:
             self.best = None
             self.stalled = 0
@@ -75,20 +89,27 @@ class SourceRecovery:
     revokes that privilege. After an outage only the intent journal survives.
     """
 
+    record: str | None
+    last: int | None
+    planner: VenusPlanner | None
+    samples: list[int]
+    last_proposal: int | None
+    previous: tuple[int, int] | None
+
     GRID_SAMPLES = 3
     CONFIRM_S = 3
 
     def __init__(
         self,
-        device,
-        ceiling,
-        ttl,
+        device: str,
+        ceiling: int,
+        ttl: int,
         *,
-        proposal_gap=1,
-        grid_hold="placement",
-        dongle_guard=False,
-        forecast=None,
-    ):
+        proposal_gap: int = 1,
+        grid_hold: int | str = "placement",
+        dongle_guard: bool = False,
+        forecast: PowerForecast | None = None,
+    ) -> None:
         if type(proposal_gap) is not int or not 1 <= proposal_gap <= 6:
             raise ValueError("Expected 1..6 seconds between fresh proposals")
         self.proposal_gap = proposal_gap
@@ -106,7 +127,7 @@ class SourceRecovery:
         self._start(0, ceiling)
         self.grid = True
 
-    def _disconnect(self):
+    def _disconnect(self) -> None:
         if self.monitor:
             self.monitor.cancel_rise()
         self.planner = None
@@ -115,7 +136,7 @@ class SourceRecovery:
         self.last_proposal = None
         self.previous = None
 
-    def _start(self, now, readback):
+    def _start(self, now: int, readback: int) -> None:
         self.planner = VenusPlanner(
             self.ceiling,
             self.ceiling,
@@ -127,14 +148,14 @@ class SourceRecovery:
         self.planner.guard.forecast = self.forecast
         self.planner.tick(now, readback)
 
-    def _block(self, reason=None):
+    def _block(self, reason: str | None = None) -> Plan:
         if reason:
             self.block_reason = reason
         self.record = json.dumps({"blocked": True})
         self._disconnect()
         return Plan(None, None, self.block_reason)
 
-    def check_write(self, result, command, readback):
+    def check_write(self, result: str, command: int, readback: int) -> Plan | None:
         if self.monitor is None:
             return None
         if result == "refused":
@@ -144,7 +165,7 @@ class SourceRecovery:
             return self._block("unknown-renewal")
         return None
 
-    def _recover(self, now, readback):
+    def _recover(self, now: int, readback: int) -> Plan | None:
         # Use the existing journal schema and age bounds, but never ask the
         # generic recovery routine to release a cap to establish ownership.
         self.bound = self.ceiling
@@ -183,21 +204,22 @@ class SourceRecovery:
         if (not self.ttl or self.monitor is not None) and readback < self.ceiling:
             # A reconnect is not a fresh command. Keep the actual send time
             # for renewal scheduling, after checking journal and readback.
+            assert self.planner is not None
             self.planner.last_command = (entry["sent"], readback)
         return None
 
     def tick(
         self,
-        now,
-        request,
-        readback,
+        now: int,
+        request: int | None,
+        readback: int | None,
         *,
-        source,
-        recovering=False,
-        power=None,
-        identity_ok=True,
-        feedback=None,
-    ):
+        source: str | None,
+        recovering: bool = False,
+        power: float | None = None,
+        identity_ok: bool = True,
+        feedback: Feedback | None = None,
+    ) -> Plan:
         if identity_ok is not True:
             return self._block("identity-mismatch")
         if (
@@ -222,7 +244,9 @@ class SourceRecovery:
             return self._block()
 
         if self.monitor is not None:
-            if type(power) not in (float, int) or not 0 <= power <= self.ceiling:
+            if (
+                type(power) is not float and type(power) is not int
+            ) or not 0 <= power <= self.ceiling:
                 return self._block()
             if readback == self.bound and self.monitor.rising_above_limit(
                 now, power, readback
@@ -242,6 +266,7 @@ class SourceRecovery:
                 request = min(rollback, request if request is not None else rollback)
                 source = "rise-stalled"
         request, reason = self._demand(now, source, request, readback, recovering)
+        assert self.planner is not None
         if request is not None and not self.planner.request(request):
             # A 60 s ESS lease defers cuts while awaiting confirmation. A
             # matching sample here already confirms the preceding command.
@@ -267,7 +292,14 @@ class SourceRecovery:
         self._remember(now, readback, plan)
         return plan._replace(state=reason) if reason else plan
 
-    def _demand(self, now, source, request, readback, recovering):
+    def _demand(
+        self,
+        now: int,
+        source: str | None,
+        request: int | None,
+        readback: int,
+        recovering: bool,
+    ) -> tuple[int | None, str | None]:
         if type(request) is not int or not 0 <= request <= self.ceiling:
             request = None
         reason = None
@@ -294,6 +326,7 @@ class SourceRecovery:
                 reason = "grid-handoff"
 
         if not self.grid:
+            target: int | None
             if source == "generator":
                 target, reason = 0, "generator-zero"
             elif source in ("charge-cut", "rise-stalled"):
@@ -314,7 +347,7 @@ class SourceRecovery:
             )
         return request, reason
 
-    def _remember(self, now, readback, plan):
+    def _remember(self, now: int, readback: int, plan: Plan) -> None:
         cmd = plan.command_watts
         if cmd is not None and cmd < self.ceiling:
             self.record = Recovery.checkpoint(

@@ -15,6 +15,7 @@ things smooth.
    ```bash
    black --check .
    flake8 .
+   python3.12 -m mypy
    python3.12 tests/integration/check_pymodbus.py
    pytest --maxfail=1 --disable-warnings -q
    ```
@@ -23,6 +24,11 @@ things smooth.
    docker compose -f docker-compose.dev.yml up --build
    docker compose -f docker-compose.dev.yml down --volumes --remove-orphans
    ```
+
+Run the [offline checks](README.md#driver-coverage-and-mutation-tests) when
+changing register decoding, freshness rules or Shadow Mode. Compare simulated
+decisions and energy totals against the same inputs before and after a refactor.
+Keep hardware and optional Venus imports out of offline calculation modules.
 
 ## Coding guidelines
 

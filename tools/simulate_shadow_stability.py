@@ -1,10 +1,18 @@
 """Synthetic load steps for the offline Shadow Mode controller and PV model."""
 
+from __future__ import annotations
+
 import argparse
 import csv
 import json
-from pathlib import Path
 import sys
+from pathlib import Path
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from collections.abc import Iterator, Sequence
+    from shadow_dynamics import Dynamics
+    from simulation_types import Row
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
@@ -19,7 +27,7 @@ from simulate_victron_shadow import gx_sample  # noqa: E402
 SCENARIOS = ("heat-pump", "clouds", "imbalance", "dual-mppt")
 
 
-def site(scenario, second):
+def site(scenario: str, second: int) -> tuple[int, tuple[int, ...], tuple[int, int]]:
     """Return available PV, gross phase consumption and two DC charger currents."""
     if scenario == "heat-pump":
         # A 9 kW balanced load stops and restarts before the slow ramp settles.
@@ -37,7 +45,7 @@ def site(scenario, second):
     raise ValueError("Unknown site scenario")
 
 
-def records(scenario, seconds=300):
+def records(scenario: str, seconds: int = 300) -> Iterator[Row]:
     """Grid on AC-In 2, 30 kW PV on AC-Out, 5 s meter and 2 s GX polling."""
     for second in range(seconds):
         now = 1000 + second
@@ -92,7 +100,9 @@ def records(scenario, seconds=300):
         )
 
 
-def compare(config, ttl, scenarios=SCENARIOS):
+def compare(
+    config: Dynamics, ttl: int, scenarios: Sequence[str] = SCENARIOS
+) -> Iterator[Row]:
     for scenario in scenarios:
         result = replay(map(json.dumps, records(scenario)), ttl=ttl, dynamics=config)
         for mode, runs in result["dynamics"]["grid"].items():
@@ -100,7 +110,7 @@ def compare(config, ttl, scenarios=SCENARIOS):
                 yield dict(scenario=scenario, mode=mode, **case)
 
 
-def main():
+def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--scenario", choices=SCENARIOS)
     parser.add_argument("--device-ttl", type=int, choices=DEVICE_TIMERS, default=10)

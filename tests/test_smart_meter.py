@@ -534,3 +534,11 @@ def test_truncated_meter_block_reports_expected_and_received_byte_counts():
     with pytest.raises(ValueError) as caught:
         decode_meter(meter_block()[:-1])
     assert "78" in str(caught.value) and "77" in str(caught.value)
+
+
+def test_malformed_meter_value_cannot_be_published_as_a_valid_reading(monkeypatch):
+    from dbus_huaweisun2000_pvinverter.smart_meter import datatypes
+
+    monkeypatch.setattr(datatypes, "decode", lambda *_: "1")
+    with pytest.raises(ValueError, match="numeric meter register"):
+        decode_meter(meter_block())

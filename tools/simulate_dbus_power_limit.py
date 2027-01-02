@@ -1,15 +1,29 @@
 """Exercise Venus /Ac/PowerLimit on a disposable private bus with synthetic PV."""
 
+from __future__ import annotations
+
 import argparse
-from concurrent.futures import Future
-from contextlib import contextmanager, nullcontext
-from dataclasses import dataclass, replace
 import csv
-from pathlib import Path
 import subprocess
 import sys
 import threading
+from concurrent.futures import Future
+from contextlib import contextmanager, nullcontext
+from dataclasses import dataclass, replace
+from pathlib import Path
 from types import SimpleNamespace
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from collections.abc import Callable, Iterator
+    from typing import Any, TypeGuard
+    from dbus.bus import BusConnection
+    from vedbus import VeDbusService
+    from dbus_huaweisun2000_pvinverter.main import DbusSun2000Service
+    from ess_dongle import TimedDongle
+    from ess_timed_site import TimedModel
+    from simulate_smart_dongle import _Client
+    from simulation_types import LabSite, Row
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 sys.path.insert(0, "/opt/victronenergy/dbus-systemcalc-py/ext/velib_python")
@@ -49,11 +63,13 @@ class Supply:
     feedback: Feedback | None = None
     balance: Balance | None = None
 
-    def feedback_issue(self, now):
+    def feedback_issue(self, now: int) -> str | None:
         """On AC-Out the grid meter and VE.Bus see the same three inputs."""
         f = self.feedback
         if not isinstance(f, Feedback) or f.position != 1 or f.second != now:
             return None
+        if self.evidence is None:
+            return "missing-evidence"
         ve = f.ve
         if not isinstance(ve, VEBus) or ve.second != now or ve.active_input != 1:
             return None
@@ -81,7 +97,7 @@ class Supply:
             return "dc-disagreement"
         return None
 
-    def mode(self, now):
+    def mode(self, now: int) -> str:
         if (
             any(type(v) is not int for v in (self.tick, self.source, self.active))
             or self.tick != now
@@ -101,58 +117,60 @@ class Supply:
 class PowerLimitModel:
     """A request received before tick N belongs to simulated second N."""
 
+    supervisor: SourceRecovery | Supervisor
+    options: Row
+    _dongle: _Client | None
+    pending: float | None
+    return_start: int | None
+    supply: str | None
+    last_charge: float | None
+    pv: Row | None
+    paths: Row
+
     SETTLED_TICKS = 5
     RECOVERY_SECONDS = 180
 
     def __init__(
         self,
         *,
-        ceiling=RATING,
-        available=12000,
-        gradient=0.5,
-        retained_limit=False,
-        readback_delay=1,
-        confirmation_seconds=3,
-        device_ttl=10,
-        release_margin=None,
-        min_interval=3,
-        rise_hold=30,
-        response_delay=0,
-        source_policy=False,
-        dongle_guard=False,
-        check_inputs=False,
-        check_balance=False,
-        forecast=False,
-        adaptive=False,
-        continuous_feedback=False,
-        responsive=False,
-        anticipate=False,
-        guard_owner=False,
-    ):
+        ceiling: int = RATING,
+        available: float = 12000,
+        gradient: float = 0.5,
+        retained_limit: bool = False,
+        readback_delay: int = 1,
+        confirmation_seconds: int = 3,
+        device_ttl: int = 10,
+        release_margin: int | None = None,
+        min_interval: int = 3,
+        rise_hold: int | str = 30,
+        response_delay: int = 0,
+        source_policy: bool = False,
+        dongle_guard: bool = False,
+        check_inputs: bool = False,
+        check_balance: bool = False,
+        forecast: bool = False,
+        adaptive: bool = False,
+        continuous_feedback: bool = False,
+        responsive: bool = False,
+        anticipate: bool = False,
+        guard_owner: bool = False,
+    ) -> None:
         if type(guard_owner) is not bool:
             raise ValueError("Expected a boolean ownership guard")
         self.ownership = (
             Ownership(ceiling, confirmation_seconds) if guard_owner else None
         )
-        if type(check_balance) is not bool or (check_balance and not check_inputs):
-            raise ValueError("Balance checks require checked source recovery")
+        self._validate_policy(
+            check_balance,
+            check_inputs,
+            dongle_guard,
+            forecast,
+            adaptive,
+            continuous_feedback,
+            responsive,
+            anticipate,
+        )
         self.check_balance = check_balance
-        if check_inputs and not dongle_guard:
-            raise ValueError("Input checks require guarded source recovery")
-        if type(forecast) is not bool or (forecast and not check_inputs):
-            raise ValueError("Forecast requires checked source recovery")
-        if type(adaptive) is not bool or (adaptive and not check_inputs):
-            raise ValueError("Adaptive recovery requires checked source recovery")
-        if type(continuous_feedback) is not bool or (
-            continuous_feedback and not check_inputs
-        ):
-            raise ValueError(
-                "Continuous meter feedback requires checked source recovery"
-            )
-        if type(responsive) is not bool or (responsive and not adaptive):
-            raise ValueError("Responsive reserve requires adaptive recovery")
-        if type(anticipate) is not bool or (anticipate and not responsive):
-            raise ValueError("Load drop prediction requires responsive reserve")
         self.continuous_feedback = continuous_feedback
         self.adaptive = None
         if adaptive:
@@ -173,22 +191,20 @@ class PowerLimitModel:
         self.settled_ticks = 0
         self.last_charge = None
         self.dongle_guard = dongle_guard
-        if dongle_guard and not source_policy:
-            raise ValueError("Dongle guard requires source recovery")
-        if type(readback_delay) is not int or not 1 <= readback_delay <= 60:
-            raise ValueError("Expected a readback delay of 1 to 60 seconds")
+        self._validate_transport(
+            dongle_guard,
+            source_policy,
+            readback_delay,
+            ceiling,
+            device_ttl,
+            confirmation_seconds,
+            release_margin,
+            min_interval,
+            rise_hold,
+        )
         self.source_policy = source_policy
         self.pending = self.supply = None
         if source_policy:
-            if ceiling != RATING or not device_ttl:
-                raise ValueError("Source lab requires the rated ceiling and a timer")
-            if (confirmation_seconds, release_margin, min_interval, rise_hold) != (
-                3,
-                None,
-                3,
-                30,
-            ):
-                raise ValueError("Source mode uses its own fixed planner settings")
             self.supervisor = SourceRecovery(
                 "synthetic-sun2000",
                 ceiling,
@@ -223,7 +239,10 @@ class PowerLimitModel:
         self._dongle = None
         self.second = -1
         self.pv = None
-        self.paths = {
+        self.paths = self._initial_paths()
+
+    def _initial_paths(self) -> Row:
+        paths: Row = {
             LIMIT: None,
             DIAG + "State": "waiting",
             DIAG + "RequestWatts": None,
@@ -238,21 +257,79 @@ class PowerLimitModel:
             DIAG + "Result": "none",
         }
         if self.ownership:
-            self.paths[DIAG + "Ownership"] = self.ownership.state
+            paths[DIAG + "Ownership"] = self.ownership.state
+        if self.source_policy:
+            paths[DIAG + "Supply"] = "unknown"
+        if self.check_inputs:
+            paths[DIAG + "Evidence"] = "waiting"
+            paths[DIAG + "RecoveryCapWatts"] = None
+            paths[DIAG + "Recovering"] = False
+        if self.adaptive:
+            paths[DIAG + "ReserveWatts"] = None
+            paths[DIAG + "ForecastReason"] = "waiting"
+        if self.forecast:
+            paths[DIAG + "ForecastStepWatts"] = None
+        return paths
+
+    @staticmethod
+    def _validate_policy(
+        check_balance: bool,
+        check_inputs: bool,
+        dongle_guard: bool,
+        forecast: bool,
+        adaptive: bool,
+        continuous_feedback: bool,
+        responsive: bool,
+        anticipate: bool,
+    ) -> None:
+        if type(check_balance) is not bool or (check_balance and not check_inputs):
+            raise ValueError("Balance checks require checked source recovery")
+        if check_inputs and not dongle_guard:
+            raise ValueError("Input checks require guarded source recovery")
+        if type(forecast) is not bool or (forecast and not check_inputs):
+            raise ValueError("Forecast requires checked source recovery")
+        if type(adaptive) is not bool or (adaptive and not check_inputs):
+            raise ValueError("Adaptive recovery requires checked source recovery")
+        if type(continuous_feedback) is not bool or (
+            continuous_feedback and not check_inputs
+        ):
+            raise ValueError(
+                "Continuous meter feedback requires checked source recovery"
+            )
+        if type(responsive) is not bool or (responsive and not adaptive):
+            raise ValueError("Responsive reserve requires adaptive recovery")
+        if type(anticipate) is not bool or (anticipate and not responsive):
+            raise ValueError("Load drop prediction requires responsive reserve")
+
+    @staticmethod
+    def _validate_transport(
+        dongle_guard: bool,
+        source_policy: bool,
+        readback_delay: int,
+        ceiling: int,
+        device_ttl: int,
+        confirmation_seconds: int,
+        release_margin: int | None,
+        min_interval: int,
+        rise_hold: int | str,
+    ) -> None:
+        if dongle_guard and not source_policy:
+            raise ValueError("Dongle guard requires source recovery")
+        if type(readback_delay) is not int or not 1 <= readback_delay <= 60:
+            raise ValueError("Expected a readback delay of 1 to 60 seconds")
         if source_policy:
-            self.paths[DIAG + "Supply"] = "unknown"
-        if check_inputs:
-            self.paths[DIAG + "Evidence"] = "waiting"
-            self.paths[DIAG + "RecoveryCapWatts"] = None
-            self.paths[DIAG + "Recovering"] = False
-        if adaptive:
-            self.paths[DIAG + "ReserveWatts"] = None
-            self.paths[DIAG + "ForecastReason"] = "waiting"
-        if forecast:
-            self.paths[DIAG + "ForecastStepWatts"] = None
+            if ceiling != RATING or not device_ttl:
+                raise ValueError("Source lab requires the rated ceiling and a timer")
+            if (confirmation_seconds, release_margin, min_interval, rise_hold) != (
+                3,
+                None,
+                3,
+                30,
+            ):
+                raise ValueError("Source mode uses its own fixed planner settings")
 
     @contextmanager
-    def loopback(self):
+    def loopback(self) -> Iterator[_Client]:
         """Attach only the paired test server, never a configured Modbus host."""
         if self.second != -1 or self._dongle is not None:
             raise RuntimeError("Choose a transport before the first sample")
@@ -266,7 +343,7 @@ class PowerLimitModel:
             finally:
                 self._dongle = None
 
-    def request(self, watts, *, sender=None):
+    def request(self, watts: float, *, sender: str | None = None) -> bool:
         if self.ownership and not self.ownership.authorize(sender):
             return False
         # The offline supervisor starts seeded with the assumed ceiling. Wait
@@ -284,7 +361,13 @@ class PowerLimitModel:
             return True
         return self.second >= 0 and planner is not None and planner.request(watts)
 
-    def recovery_window(self, f, evidence, power, readback):
+    def recovery_window(
+        self,
+        f: Feedback | None,
+        evidence: Evidence | None,
+        power: float | None,
+        readback: int | None,
+    ) -> None:
         """End the extra allowance on five settled samples or a hard timeout."""
         if self.supply != "grid":
             self.grid_recovery = True
@@ -294,7 +377,8 @@ class PowerLimitModel:
             if self.return_start is None:
                 self.return_start = self.second
             settled = (
-                self.supervisor.grid
+                isinstance(self.supervisor, SourceRecovery)
+                and self.supervisor.grid
                 and self.supervisor.bound == readback == power
                 and isinstance(f, Feedback)
                 and f.valid(self.second, RATING)
@@ -303,6 +387,7 @@ class PowerLimitModel:
                 and f.battery >= 0
                 and isinstance(f.ve, VEBus)
                 and f.ve.active_input == 1
+                and evidence is not None
                 and f.ve.charge_limit == evidence.charge_w
                 and placement_room(f, 0, RATING, mppt_used=evidence.mppt_used) == 0
             )
@@ -314,7 +399,9 @@ class PowerLimitModel:
                 self.grid_recovery = False
         self.paths[DIAG + "Recovering"] = self.grid_recovery
 
-    def checked_feedback(self, f, evidence, power):
+    def checked_feedback(
+        self, f: Feedback | None, evidence: Evidence, power: float | None
+    ) -> TypeGuard[Feedback]:
         return (
             isinstance(f, Feedback)
             and isinstance(f.ve, VEBus)
@@ -326,9 +413,12 @@ class PowerLimitModel:
             and f.grid == evidence.phases
         )
 
-    def grid_demand(self, snapshot, request, power, readback):
+    def grid_demand(
+        self, snapshot: Supply, request: int | None, power: float, readback: int
+    ) -> tuple[int, int | None, Feedback | None]:
         evidence, f = snapshot.evidence, snapshot.feedback
         sup = self.supervisor
+        assert evidence is not None and isinstance(sup, SourceRecovery)
         # Never allocate the same charging budget to AC and DC solar.
         free = evidence.charge_w - evidence.mppt_reserve
         cap = min(RATING, evidence.load_cap_w + int(free))
@@ -353,6 +443,7 @@ class PowerLimitModel:
             self.supply = "charge-cut"
         self.recovery_window(f, evidence, power, readback)
         grid_cap = snapshot.grid_w
+        assert grid_cap is not None
         feedback = None
         if (
             self.grid_recovery
@@ -377,8 +468,103 @@ class PowerLimitModel:
             request = cap
         return cap, request, feedback
 
-    def source_step(self, snapshot, readback, power, identity_ok):
+    def _evidence_issue(
+        self,
+        snapshot: Supply | None,
+        readback: int | None,
+        power: float | None,
+        identity_ok: bool,
+    ) -> str | None:
+        if not identity_ok:
+            return "identity-mismatch"
+        if readback is None:
+            return "offline"
+        if self.supply == "unknown":
+            return "invalid-source"
+        if (
+            not isinstance(snapshot, Supply)
+            or not isinstance(snapshot.evidence, Evidence)
+            or power is None
+        ):
+            return "missing-evidence"
+        evidence = snapshot.evidence
+        issue = evidence.issue(self.second, power, RATING, grid=self.supply == "grid")
+        if issue or self.supply != "grid":
+            return issue
+        issue = snapshot.feedback_issue(self.second)
+        if issue or not self.check_balance:
+            return issue
+        cross = snapshot.balance
+        if not isinstance(cross, Balance):
+            return "missing-balance"
+        if (
+            isinstance(snapshot.feedback, Feedback)
+            and snapshot.feedback.position != cross.position
+        ):
+            return "position-disagreement"
+        return cross.issue(self.second, power, evidence)
+
+    def _checked_demand(
+        self,
+        snapshot: Supply | None,
+        request: int | None,
+        readback: int | None,
+        power: float | None,
+        identity_ok: bool,
+    ) -> tuple[int | None, Feedback | None]:
+        """Validate electrical evidence before granting any recovery headroom."""
+        self.paths[DIAG + "RecoveryCapWatts"] = None
+        issue = self._evidence_issue(snapshot, readback, power, identity_ok)
+        self.paths[DIAG + "Evidence"] = issue or "valid"
+        if issue:
+            self.supply = "unknown"
+            self.recovery_window(None, None, power, readback)
+            return None, None
+
+        assert snapshot is not None and snapshot.evidence is not None
+        assert power is not None and readback is not None
+        evidence = snapshot.evidence
+        feedback = None
+        if self.supply == "grid":
+            cap, request, feedback = self.grid_demand(
+                snapshot, request, power, readback
+            )
+        else:
+            cap = min(RATING, evidence.load_cap_w + int(evidence.charge_w))
+            self.recovery_window(snapshot.feedback, evidence, power, readback)
+        if type(request) is int:
+            request = min(request, cap)
+        self.last_charge = evidence.charge_w
+        return request, feedback
+
+    def _planner_feedback(
+        self, snapshot: Supply | None, feedback: Feedback | None, power: float | None
+    ) -> Feedback | None:
+        # A day-long grid run needs ordinary meter-based rises outside the
+        # short recovery window. No extra discharge credit or forecast fit.
+        if self.continuous_feedback and self.supply == "grid" and feedback is None:
+            assert isinstance(snapshot, Supply) and snapshot.evidence is not None
+            f = snapshot.feedback
+            if self.checked_feedback(f, snapshot.evidence, power):
+                feedback = f
+        if (
+            feedback is not None
+            and self.adaptive
+            and self.adaptive.steady
+            and not self.grid_recovery
+        ):
+            feedback = replace(feedback, steady_load=True)
+        return feedback
+
+    def source_step(
+        self,
+        snapshot: Supply | None,
+        readback: int | None,
+        power: float | None,
+        identity_ok: bool,
+    ) -> Plan:
         sup = self.supervisor
+        assert isinstance(sup, SourceRecovery)
         pending, self.pending = self.pending, None
         self.supply = (
             snapshot.mode(self.second)
@@ -390,53 +576,15 @@ class PowerLimitModel:
         if self.supply == "grid" and pending is not None:
             request = min(int(pending), sup.ceiling)
             if not self.check_inputs:
+                assert snapshot is not None and snapshot.grid_w is not None
                 request = min(request, snapshot.grid_w)
         elif self.supply == "island":
+            assert snapshot is not None
             request = snapshot.island_w
         if self.check_inputs:
-            self.paths[DIAG + "RecoveryCapWatts"] = None
-            evidence = snapshot.evidence if isinstance(snapshot, Supply) else None
-            if not identity_ok:
-                issue = "identity-mismatch"
-            elif readback is None:
-                issue = "offline"
-            elif self.supply == "unknown":
-                issue = "invalid-source"
-            elif not isinstance(evidence, Evidence):
-                issue = "missing-evidence"
-            else:
-                issue = evidence.issue(
-                    self.second, power, RATING, grid=self.supply == "grid"
-                )
-                if not issue and self.supply == "grid":
-                    issue = snapshot.feedback_issue(self.second)
-                if not issue and self.supply == "grid" and self.check_balance:
-                    cross = snapshot.balance
-                    if not isinstance(cross, Balance):
-                        issue = "missing-balance"
-                    elif (
-                        isinstance(snapshot.feedback, Feedback)
-                        and snapshot.feedback.position != cross.position
-                    ):
-                        issue = "position-disagreement"
-                    else:
-                        issue = cross.issue(self.second, power, evidence)
-            self.paths[DIAG + "Evidence"] = issue or "valid"
-            if issue:
-                self.supply, request = "unknown", None
-                self.recovery_window(None, None, power, readback)
-            else:
-                f = snapshot.feedback
-                cap = min(RATING, evidence.load_cap_w + int(evidence.charge_w))
-                if self.supply == "grid":
-                    cap, request, feedback = self.grid_demand(
-                        snapshot, request, power, readback
-                    )
-                else:
-                    self.recovery_window(f, evidence, power, readback)
-                if type(request) is int:
-                    request = min(request, cap)
-                self.last_charge = evidence.charge_w
+            request, feedback = self._checked_demand(
+                snapshot, request, readback, power, identity_ok
+            )
         if self.adaptive:
             if self.supply not in ("grid", "charge-cut"):
                 self.adaptive.reset()
@@ -445,19 +593,7 @@ class PowerLimitModel:
         self.paths[DIAG + "RequestWatts"] = pending
         if self.forecast:
             self.forecast.observe(self.second, feedback, readback)
-        # A day-long grid run needs ordinary meter-based rises outside the
-        # short recovery window. No extra discharge credit or forecast fit.
-        if self.continuous_feedback and self.supply == "grid" and feedback is None:
-            f = snapshot.feedback
-            if self.checked_feedback(f, evidence, power):
-                feedback = f
-        if (
-            feedback is not None
-            and self.adaptive
-            and self.adaptive.steady
-            and not self.grid_recovery
-        ):
-            feedback = replace(feedback, steady_load=True)
+        feedback = self._planner_feedback(snapshot, feedback, power)
         plan = sup.tick(
             self.second,
             request,
@@ -473,15 +609,17 @@ class PowerLimitModel:
     def step(
         self,
         *,
-        online=True,
-        refuse=False,
-        lost_ack=False,
-        reboot=False,
-        sample_site=None,
-        available=None,
-        supply=None,
-        dongle_event=None,
-    ):
+        online: bool = True,
+        refuse: bool = False,
+        lost_ack: bool = False,
+        reboot: bool = False,
+        sample_site: (
+            Callable[[int, float, float], Supply | Feedback | None] | None
+        ) = None,
+        available: float | None = None,
+        supply: Supply | None = None,
+        dongle_event: tuple[str, int] | None = None,
+    ) -> None:
         if available is not None:
             if type(available) not in (int, float) or not 0 <= available <= RATING:
                 raise ValueError("Expected PV availability in watts")
@@ -498,6 +636,23 @@ class PowerLimitModel:
             self._dongle.inject(*dongle_event)
         if reboot:
             online = False
+        online, identity_ok, readback, power = self._observe(online)
+        if online and sample_site is not None:
+            assert power is not None
+            observed_site = sample_site(self.second, power, self.inverter.available)
+        else:
+            observed_site = supply if sample_site is None else None
+        plan = self._plan(observed_site, readback, power, identity_ok, reboot)
+        self._publish(plan, readback, power, online)
+        command = plan.command_watts
+        result = self._command(command, online, refuse, lost_ack, readback)
+        self._record_result(plan, readback, result)
+        if self._dongle is None:
+            self.inverter.advance(self.second, None if refuse else command)
+        else:
+            self._dongle.advance()
+
+    def _observe(self, online: bool) -> tuple[bool, bool, int | None, float | None]:
         identity_ok = True
         readback = power = None
         if self._dongle is None:
@@ -514,9 +669,16 @@ class PowerLimitModel:
             except OSError:
                 online = False
                 power = readback = None
-        feedback = None
-        if sample_site is not None and online:
-            feedback = sample_site(self.second, power, self.inverter.available)
+        return online, identity_ok, readback, power
+
+    def _plan(
+        self,
+        site: Supply | Feedback | None,
+        readback: int | None,
+        power: float | None,
+        identity_ok: bool,
+        reboot: bool,
+    ) -> Plan:
         guard = self.ownership
         if guard:
             guard.observe(self.second, readback)
@@ -527,9 +689,9 @@ class PowerLimitModel:
             self.paths[DIAG + "RequestWatts"] = None
             self.paths[DIAG + "FallbackState"] = "inhibited"
             plan = Plan(None, None, guard.state)
-        elif self.source_policy:
+        elif isinstance(self.supervisor, SourceRecovery):
             plan = self.source_step(
-                feedback if sample_site is not None else supply,
+                site if isinstance(site, Supply) else None,
                 readback,
                 power,
                 identity_ok,
@@ -540,13 +702,19 @@ class PowerLimitModel:
                 None,
                 readback,
                 failure="reboot" if reboot else None,
-                feedback=feedback,
+                feedback=site if isinstance(site, Feedback) else None,
                 power=power,
             )
             self.paths[DIAG + "RequestWatts"] = self.supervisor.accepted
             self.paths[DIAG + "DeadlineSecond"] = self.supervisor.deadline
             self.paths[DIAG + "ConfirmedSecond"] = self.supervisor.confirmed_at
             self.paths[DIAG + "FallbackState"] = self.supervisor.fallback_state
+        return plan
+
+    def _publish(
+        self, plan: Plan, readback: int | None, power: float | None, online: bool
+    ) -> None:
+        guard = self.ownership
         planner = self.supervisor.planner
         ready = planner is not None and planner.online and not planner.blocked
         self.paths[LIMIT] = (
@@ -558,6 +726,7 @@ class PowerLimitModel:
         self.paths[DIAG + "ReadbackWatts"] = readback
         self.pv = None
         if online:
+            assert power is not None
             self.pv = {
                 "/Ac/Power": power,
                 "/Ac/MaxPower": RATING,
@@ -566,8 +735,16 @@ class PowerLimitModel:
                 "/StatusCode": 7,
                 **dict.fromkeys(PHASE_POWERS, power / 3),
             }
+
+    def _command(
+        self,
+        command: int | None,
+        online: bool,
+        refuse: bool,
+        lost_ack: bool,
+        readback: int | None,
+    ) -> str:
         result = "none" if online else "offline"
-        command = plan.command_watts
         if command is not None:
             self.paths[DIAG + "CommandCount"] += 1
             result = "refused" if refuse else "lost-ack" if lost_ack else "ack"
@@ -580,12 +757,18 @@ class PowerLimitModel:
                     result = "lost-ack"
                 except OSError:
                     result = "refused"
-            if self.source_policy:
+            if isinstance(self.supervisor, SourceRecovery):
+                assert readback is not None
                 blocked = self.supervisor.check_write(result, command, readback)
                 if blocked:
                     self.paths[LIMIT] = None
                     self.paths[DIAG + "State"] = blocked.state
                     self.paths[DIAG + "FallbackState"] = "protected"
+        return result
+
+    def _record_result(self, plan: Plan, readback: int | None, result: str) -> None:
+        command = plan.command_watts
+        guard = self.ownership
         if guard:
             if command is not None:
                 guard.sent(self.second, command, result)
@@ -600,7 +783,9 @@ class PowerLimitModel:
             prediction = self.forecast.decision
             self.prediction = (
                 prediction
-                if prediction and command == readback + prediction["step_w"]
+                if prediction
+                and readback is not None
+                and command == readback + prediction["step_w"]
                 else None
             )
             self.paths[DIAG + "ForecastStepWatts"] = (
@@ -608,32 +793,34 @@ class PowerLimitModel:
             )
         if self.adaptive:
             self.adaptive.history.sent(command, result)
-            reason = self.forecast.reason if self.forecast else "reserve-only"
-            if self.supply not in ("grid", "charge-cut"):
-                reason = "not-grid"
-            elif result not in ("ack", "none"):
-                reason = result
-            elif command is not None and command < readback:
-                reason = "tighten"
-            elif self.prediction:
-                reason = "forecast"
-            elif plan.state == "grid-handoff":
-                reason = "handoff"
-            elif reason == "eligible":
-                reason = (
-                    "waiting-for-request"
-                    if self.paths[DIAG + "RequestWatts"] is None
-                    else "planner-hold"
-                )
-            self.paths[DIAG + "ForecastReason"] = reason
-        if self._dongle is None:
-            self.inverter.advance(self.second, None if refuse else command)
-        else:
-            self._dongle.advance()
+            self.paths[DIAG + "ForecastReason"] = self._forecast_reason(
+                plan, readback, result
+            )
+
+    def _forecast_reason(self, plan: Plan, readback: int | None, result: str) -> str:
+        command = plan.command_watts
+        reason = self.forecast.reason if self.forecast else "reserve-only"
+        if self.supply not in ("grid", "charge-cut"):
+            reason = "not-grid"
+        elif result not in ("ack", "none"):
+            reason = result
+        elif command is not None and readback is not None and command < readback:
+            reason = "tighten"
+        elif self.prediction:
+            reason = "forecast"
+        elif plan.state == "grid-handoff":
+            reason = "handoff"
+        elif reason == "eligible":
+            reason = (
+                "waiting-for-request"
+                if self.paths[DIAG + "RequestWatts"] is None
+                else "planner-hold"
+            )
+        return reason
 
 
 @contextmanager
-def private_bus():
+def private_bus() -> Iterator[str]:
     """Start our own daemon. Never take an address from the caller or environment."""
     from dbus.mainloop.glib import DBusGMainLoop
 
@@ -644,6 +831,7 @@ def private_bus():
         text=True,
     ) as daemon:
         try:
+            assert daemon.stdout is not None
             address = daemon.stdout.readline().strip()
             if not address.startswith("unix:"):
                 raise RuntimeError("Expected a private Unix D-Bus address")
@@ -652,128 +840,236 @@ def private_bus():
             daemon.terminate()
 
 
-@contextmanager
-def power_limit_lab(
-    *, modbus=False, position=1, expose_limit=True, site=None, timing=None, **options
-):
-    """Run the driver's PV service and an independent client on a private bus."""
-    import dbus
-    from gi.repository import GLib
-    from ve_utils import unwrap_dbus_value
-    from vedbus import VeDbusItemExport, VeDbusService
-    from dbus_huaweisun2000_pvinverter.main import DbusSun2000Service, _build_dbus_paths
+HUB_SERVICE = "com.victronenergy.hub4"
 
-    if options.get("source_policy") and (position != 1 or not expose_limit):
-        raise ValueError("Source recovery lab requires the AC-Out limit path")
-    if timing is None:
-        model = PowerLimitModel(**options)
-    else:
-        from ess_timed_site import TimedModel
 
-        if modbus or options or not expose_limit or site is None:
-            raise ValueError("Timed ESS uses its own private transport and site")
-        model = TimedModel(timing)
+@dataclass
+class _ControllerWriter:
+    """Keep the controller's second D-Bus connection bound for one session."""
 
-    hub = "com.victronenergy.hub4"
-    writer = None
+    guard: Ownership
+    writer: str | None = None
 
-    def check_owner():
-        if model.ownership:
+    def changed(self, name: str, old: str, new: str) -> None:
+        if name == HUB_SERVICE:
+            self.guard.update(new or None)
+        elif name == self.writer and name != self.guard.owner and not new:
+            self.guard.stop("writer-lost")
+
+    def authorize_sender(
+        self,
+        sender: str | None,
+        verify: Callable[[str | None, str | None], bool] | None,
+    ) -> str | None:
+        # Only the pinned Qt controller fixture can attest two connections.
+        # Without that attestation the model checks the original unique name.
+        if self.guard.blocked or verify is None:
+            return sender
+        if not verify(self.guard.owner, sender):
+            self.guard.stop("foreign-sender")
+        elif self.writer is not None and sender != self.writer:
+            self.guard.stop("writer-replaced")
+        else:
+            self.writer = sender
+            return self.guard.owner
+        return sender
+
+
+class _LabSession:
+    """Serialize requests and simulation ticks on the private GLib thread."""
+
+    def __init__(
+        self,
+        model: PowerLimitModel | TimedModel,
+        server: BusConnection,
+        site: LabSite | None,
+        expose_limit: bool,
+        modbus: bool,
+    ) -> None:
+        self.model = model
+        self.server = server
+        self.site = site
+        self.expose_limit = expose_limit
+        self.modbus = modbus
+        self.writer = _ControllerWriter(model.ownership) if model.ownership else None
+        if self.writer:
+            server.add_signal_receiver(
+                self.writer.changed,
+                signal_name="NameOwnerChanged",
+                dbus_interface="org.freedesktop.DBus",
+                bus_name="org.freedesktop.DBus",
+            )
+
+    def check_owner(self) -> None:
+        if self.writer is None:
+            return
+        import dbus
+
+        try:
+            owner = self.server.get_name_owner(HUB_SERVICE)
+        except dbus.DBusException:
+            owner = None
+        guard = self.writer.guard
+        guard.update(owner)
+        writer = self.writer.writer
+        if writer and not self.server.name_has_owner(writer):
+            guard.stop("writer-lost")
+        verify = getattr(self.site, "controller_sender", None)
+        if (
+            not guard.blocked
+            and verify is not None
+            and not verify(owner, writer or owner)
+        ):
+            guard.stop("unverified-controller")
+
+    def request(self, value: Any, sender: str | None) -> int:
+        from ve_utils import unwrap_dbus_value
+
+        self.check_owner()
+        if self.writer:
+            sender = self.writer.authorize_sender(
+                sender, getattr(self.site, "controller_sender", None)
+            )
+        accepted = self.model.request(unwrap_dbus_value(value), sender=sender)
+        if self.site is not None:
+            self.site.request(self.model.second, value, accepted)
+        return 0 if accepted else 2
+
+    def publish(self, driver: DbusSun2000Service) -> None:
+        model = self.model
+        if isinstance(model, PowerLimitModel) or model.new_sample:
+            driver._update()
+        with driver._dbusservice as service:
+            if self.expose_limit:
+                for path, value in model.paths.items():
+                    service[path] = value
+            if model.pv is None:
+                for path in ("/Ac/Power", *PHASE_POWERS):
+                    service[path] = None
+        if self.site is not None and (
+            not isinstance(model, PowerLimitModel) or model.pv is not None
+        ):
+            self.site.publish(model)
+
+    def poll(self, driver: DbusSun2000Service, **kwargs: Any) -> Row | None:
+        self.check_owner()
+        model = self.model
+        if isinstance(model, PowerLimitModel):
+            sample = self.site.sample if self.site is not None else None
+            model.step(sample_site=sample, **kwargs)
+        else:
+            if self.site is None:
+                raise RuntimeError("Missing site for timed simulation")
+            model.step(sample_site=self.site.sample, **kwargs)
+        self.publish(driver)
+        if not self.modbus:
+            return None
+        if not isinstance(model, PowerLimitModel) or model._dongle is None:
+            raise RuntimeError("Missing private loopback transport")
+        return model._dongle.snapshot()
+
+    def step(self, driver: DbusSun2000Service, **kwargs: Any) -> Row | None:
+        from gi.repository import GLib
+
+        done: Future[Row | None] = Future()
+
+        def poll() -> bool:
             try:
-                owner = server.get_name_owner(hub)
-            except dbus.DBusException:
-                owner = None
-            model.ownership.update(owner)
-            if writer and not server.name_has_owner(writer):
-                model.ownership.stop("writer-lost")
-            if (
-                not model.ownership.blocked
-                and hasattr(site, "controller_sender")
-                and not site.controller_sender(owner, writer or owner)
-            ):
-                model.ownership.stop("unverified-controller")
-
-    class LimitItem(VeDbusItemExport):
-        # The standard setter skips equal writes and echoes new ones immediately.
-        @dbus.service.method(
-            BUS_ITEM, in_signature="v", out_signature="i", sender_keyword="sender"
-        )
-        def SetValue(self, value, sender=None):
-            nonlocal writer
-            check_owner()
-            guard = model.ownership
-            if guard and not guard.blocked:
-                # The pinned Qt controller publishes hub4 and writes limits on
-                # separate connections. Only its test fixture can attest both.
-                if hasattr(site, "controller_sender"):
-                    if not site.controller_sender(guard.owner, sender):
-                        guard.stop("foreign-sender")
-                    elif writer is not None and sender != writer:
-                        guard.stop("writer-replaced")
-                    else:
-                        writer = sender
-                        sender = guard.owner
-            accepted = model.request(unwrap_dbus_value(value), sender=sender)
-            if site is not None:
-                site.request(model.second, value, accepted)
-            return 0 if accepted else 2
-
-    class SimulationService(VeDbusService):
-        def add_path(self, path, value, **kwargs):
-            kwargs["writeable"] = path == LIMIT
-            if path == LIMIT:
-                kwargs["itemtype"] = LimitItem
-                kwargs["gettextcallback"] = lambda _, w: (
-                    "---" if w is None else f"{w} W"
-                )
-            elif path == "/Mgmt/Connection":
-                value = "Simulation only"
-            elif path == "/Connected":
-                value = 0
-            elif path == "/Ac/MaxPower":
-                value = RATING
-            elif path == "/Ac/Power" or path in PHASE_POWERS:
-                value = None
-            return super().add_path(path, value, **kwargs)
-
-    def factory(name, *, register):
-        service = SimulationService(name, bus=server, register=register)
-        if expose_limit:
-            for path, value in model.paths.items():
-                service.add_path(path, value)
-        return service
-
-    def item(path):
-        return dbus.Interface(client.get_object(SERVICE, path), BUS_ITEM)
-
-    def step(**kwargs):
-        # Serialize each virtual tick with SetValue on the GLib thread.
-        done = Future()
-
-        def poll():
-            try:
-                check_owner()
-                model.step(
-                    sample_site=site.sample if site is not None else None, **kwargs
-                )
-                if timing is None or model.new_sample:
-                    driver._update()
-                with driver._dbusservice as service:
-                    if expose_limit:
-                        for path, value in model.paths.items():
-                            service[path] = value
-                    if model.pv is None:
-                        for path in ("/Ac/Power", *PHASE_POWERS):
-                            service[path] = None
-                if site is not None and (timing is not None or model.pv is not None):
-                    site.publish(model)
-                done.set_result(model._dongle.snapshot() if modbus else None)
+                done.set_result(self.poll(driver, **kwargs))
             except Exception as exc:
                 done.set_exception(exc)
             return False
 
         GLib.idle_add(poll)
         return done.result(timeout=5)
+
+
+def _initial_value(path: str, value: Any) -> Any:
+    if path == "/Mgmt/Connection":
+        return "Simulation only"
+    if path == "/Connected":
+        return 0
+    if path == "/Ac/MaxPower":
+        return RATING
+    if path == "/Ac/Power" or path in PHASE_POWERS:
+        return None
+    return value
+
+
+def _service_factory(session: _LabSession) -> Callable[..., VeDbusService]:
+    import dbus
+    from vedbus import VeDbusItemExport, VeDbusService
+
+    class LimitItem(VeDbusItemExport):
+        # The standard setter skips equal writes and echoes new ones immediately.
+        @dbus.service.method(
+            BUS_ITEM, in_signature="v", out_signature="i", sender_keyword="sender"
+        )
+        def SetValue(self, value: Any, sender: str | None = None) -> int:
+            return session.request(value, sender)
+
+    class SimulationService(VeDbusService):
+        def add_path(self, path: str, value: Any, **kwargs: Any) -> Any:
+            kwargs["writeable"] = path == LIMIT
+            if path == LIMIT:
+                kwargs["itemtype"] = LimitItem
+                kwargs["gettextcallback"] = lambda _, w: (
+                    "---" if w is None else f"{w} W"
+                )
+            value = _initial_value(path, value)
+            return super().add_path(path, value, **kwargs)
+
+    def factory(name: str, *, register: bool) -> SimulationService:
+        service = SimulationService(name, bus=session.server, register=register)
+        if session.expose_limit:
+            for path, value in session.model.paths.items():
+                service.add_path(path, value)
+        return service
+
+    return factory
+
+
+def _lab_model(
+    timing: TimedDongle | None,
+    site: LabSite | None,
+    modbus: bool,
+    position: int,
+    expose_limit: bool,
+    options: Row,
+) -> PowerLimitModel | TimedModel:
+    if options.get("source_policy") and (position != 1 or not expose_limit):
+        raise ValueError("Source recovery lab requires the AC-Out limit path")
+    if timing is None:
+        return PowerLimitModel(**options)
+    if modbus or options or not expose_limit or site is None:
+        raise ValueError("Timed ESS uses its own private transport and site")
+    from ess_timed_site import TimedModel as TimedSite
+
+    return TimedSite(timing)
+
+
+@contextmanager
+def power_limit_lab(
+    *,
+    modbus: bool = False,
+    position: int = 1,
+    expose_limit: bool = True,
+    site: LabSite | None = None,
+    timing: TimedDongle | None = None,
+    **options: Any,
+) -> Iterator[tuple[Callable[[str], Any], Callable[..., Row | None]]]:
+    """Run the driver's PV service and an independent client on a private bus."""
+    import dbus
+    from gi.repository import GLib
+    from dbus_huaweisun2000_pvinverter.main import DbusSun2000Service, _build_dbus_paths
+
+    model = _lab_model(timing, site, modbus, position, expose_limit, options)
+
+    def item(path: str) -> Any:
+        return dbus.Interface(client.get_object(SERVICE, path), BUS_ITEM)
+
+    def step(**kwargs: Any) -> Row | None:
+        return session.step(driver, **kwargs)
 
     settings = dict(
         smart_meter=0,
@@ -782,32 +1078,30 @@ def power_limit_lab(
         update_time_ms=1000,
         custom_name="SUN2000 simulation",
     )
-    with private_bus() as address, model.loopback() if modbus else nullcontext():
+    transport = (
+        model.loopback()
+        if modbus and isinstance(model, PowerLimitModel)
+        else nullcontext()
+    )
+    with private_bus() as address, transport:
         server = dbus.bus.BusConnection(address)
         client = dbus.bus.BusConnection(address)
-        if model.ownership:
-
-            def changed(name, old, new):
-                if name == hub:
-                    model.ownership.update(new or None)
-                elif name == writer and name != model.ownership.owner and not new:
-                    model.ownership.stop("writer-lost")
-
-            server.add_signal_receiver(
-                changed,
-                signal_name="NameOwnerChanged",
-                dbus_interface="org.freedesktop.DBus",
-                bus_name="org.freedesktop.DBus",
-            )
+        session = _LabSession(model, server, site, expose_limit, modbus)
         loop = GLib.MainLoop()
         worker = threading.Thread(target=loop.run, daemon=True)
         try:
+            # The private lab only implements the services exercised with all
+            # optional diagnostics disabled.
+            lab_settings: Any = SimpleNamespace(
+                get=settings.get, get_vrm_instance=lambda: 1
+            )
+            lab_pv: Any = SimpleNamespace(getData=lambda: model.pv)
             driver = DbusSun2000Service(
                 SERVICE,
-                SimpleNamespace(get=settings.get, get_vrm_instance=lambda: 1),
+                lab_settings,
                 _build_dbus_paths(),
-                SimpleNamespace(getData=lambda: model.pv),
-                service_factory=factory,
+                lab_pv,
+                service_factory=_service_factory(session),
                 timeout_add=lambda *_: None,
             )
             if site is not None:
@@ -824,7 +1118,7 @@ def power_limit_lab(
             server.close()
 
 
-def main():
+def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--ceiling-watts", type=int, default=RATING)
     parser.add_argument("--available-watts", type=int, default=12000)

@@ -1,13 +1,19 @@
 """Seeded, matched AC-Out stress runs. Synthetic requests, no device or socket."""
 
+from __future__ import annotations
+
 import argparse
+import json
+import random
+import sys
 from collections import Counter
 from concurrent.futures import ProcessPoolExecutor
 from dataclasses import asdict, dataclass, replace
-import json
 from pathlib import Path
-import random
-import sys
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from simulation_types import Row
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from ess_feedback import Feedback, VEBus, grid_import  # noqa: E402
@@ -36,7 +42,7 @@ FAULTS = (
 class Case:
     seed: int
     mode: int
-    loads: tuple
+    loads: tuple[int, ...]
     pump_w: int
     pump_start: int
     shed: int
@@ -49,15 +55,15 @@ class Case:
     up: int
     down: int
     lag: int
-    jitter: tuple
-    readback: tuple
+    jitter: tuple[int, ...]
+    readback: tuple[int, ...]
     fault: str
     fault_start: int
     duration: int
     cut: bool
 
 
-def scenario(seed):
+def scenario(seed: int) -> Case:
     rng = random.Random(seed)
     shed = rng.randint(32, 50)
     return Case(
@@ -88,15 +94,17 @@ def scenario(seed):
 class Plant(SimulatedInverter):
     """The controller only sees AC power and readback. Jitter belongs to wall time."""
 
-    def dispatch(self, second, command):
+    case: Case
+
+    def dispatch(self, second: float, command: int | None) -> None:
         if command is not None and command != self.limit:
             self.ramp = self.case.up if command > self.limit else self.case.down
-            self.response_delay = self.case.lag + self.case.jitter[second]
-            self.readback_delay = self.case.readback[second]
+            self.response_delay = self.case.lag + self.case.jitter[int(second)]
+            self.readback_delay = self.case.readback[int(second)]
         super().dispatch(second, command)
 
 
-def controller(strategy):
+def controller(strategy: str) -> PowerLimitModel:
     return PowerLimitModel(
         source_policy=True,
         dongle_guard=True,
@@ -108,7 +116,7 @@ def controller(strategy):
     )
 
 
-def violation(r):
+def violation(r: Row) -> str | None:
     cmd = r["command"]
     if cmd is None:
         return None
@@ -146,7 +154,7 @@ def violation(r):
     return None
 
 
-def trial(c, strategy, *, diagnostics=True):
+def trial(c: Case, strategy: str, *, diagnostics: bool = True) -> Row:
     if strategy not in STRATEGIES:
         raise ValueError("Unknown control policy")
     model = controller(strategy)
@@ -210,6 +218,7 @@ def trial(c, strategy, *, diagnostics=True):
             min(c.mppt, bank.charge_limit),
         )
         if fault == "stale-meter":
+            assert previous is not None
             e = replace(
                 e,
                 meter_tick=previous.meter_tick,
@@ -274,7 +283,7 @@ def trial(c, strategy, *, diagnostics=True):
     )
 
 
-def compare(seed, trace=False):
+def compare(seed: int, trace: bool = False) -> Row:
     c = scenario(seed)
     data = dict(seed=seed, mode=c.mode, fault=c.fault)
     if trace:
@@ -289,7 +298,7 @@ def compare(seed, trace=False):
     return data
 
 
-def summarize(pairs):
+def summarize(pairs: list[Row]) -> Row:
     strategies = {}
     worst = set()
     failures = []
@@ -333,7 +342,7 @@ def summarize(pairs):
             samples=samples,
             mae_w=round(error / samples, 3) if samples else None,
         )
-    comparisons = {}
+    comparisons: Row = {}
     for base in ("baseline", "forecast", "reserve"):
         comparisons[base] = {}
         for field in (
@@ -344,8 +353,9 @@ def summarize(pairs):
             "import_wh",
         ):
 
-            def delta(p):
-                return p["adaptive"][field] - p[base][field]
+            def delta(p: Row) -> float:
+                difference: float = p["adaptive"][field] - p[base][field]
+                return difference
 
             high = max(pairs, key=delta)
             if delta(high) > 0:
@@ -370,7 +380,7 @@ def summarize(pairs):
     )
 
 
-def main():
+def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--cases", type=int, default=10000)
     parser.add_argument("--seed", type=int, default=390000)

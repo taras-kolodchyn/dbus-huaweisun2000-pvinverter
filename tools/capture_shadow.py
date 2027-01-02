@@ -1,11 +1,19 @@
 """Stream paired CSV or extended Shadow Mode JSON lines from the GX D-Bus."""
 
+from __future__ import annotations
+
 import argparse
 import csv
 import json
 import math
 import sys
 import time
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from collections.abc import Callable, Iterator
+    from typing import Any
+    from simulation_types import Row
 
 SERVICE = "com.victronenergy.pvinverter.sun2000"
 COLUMNS = {
@@ -20,7 +28,7 @@ COLUMNS = {
 }
 
 
-def samples(get_value, count):
+def samples(get_value: Callable[..., Any], count: int) -> Iterator[list[Any]]:
     """Read the entire subtree in one call to avoid mixing different polls."""
     if count < 1:
         raise ValueError("Expected a positive sample count")
@@ -43,7 +51,7 @@ def samples(get_value, count):
             time.sleep(1)
 
 
-def main():
+def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--samples", type=int, default=1)
     parser.add_argument(
@@ -90,12 +98,14 @@ PV_KEYS = (
 )
 
 
-def extended_samples(get_value, count, bus_error=OSError):
+def extended_samples(
+    get_value: Callable[..., Any], count: int, bus_error: type[Exception] = OSError
+) -> Iterator[Row]:
     """Keep only PV inputs and the numeric/diagnostic Shadow subtree."""
     if count < 1:
         raise ValueError("Expected a positive sample count")
 
-    def scalar(value):
+    def scalar(value: object) -> float | str | None:
         if isinstance(value, float) and not math.isfinite(value):
             return None
         return value if isinstance(value, (str, int, float)) else None

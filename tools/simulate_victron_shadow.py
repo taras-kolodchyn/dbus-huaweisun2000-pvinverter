@@ -1,9 +1,17 @@
 """Synthetic GX source changes, with no D-Bus, Modbus or device dependencies."""
 
+from __future__ import annotations
+
 import argparse
 import csv
-from pathlib import Path
 import sys
+from pathlib import Path
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from collections.abc import Iterator
+    from typing import Any
+    from simulation_types import Row
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
@@ -11,10 +19,12 @@ from dbus_huaweisun2000_pvinverter.power_shadow import (  # noqa: E402
     PowerShadow,
     pv_problem,
 )
-from dbus_huaweisun2000_pvinverter.victron_shadow import VictronShadow  # noqa: E402
+from dbus_huaweisun2000_pvinverter.victron_shadow import (  # noqa: E402
+    VictronShadow as VictronShadow,
+)
 
 
-def gx_sample(**changes):
+def gx_sample(**changes: Any) -> Row:
     """Illustrative three-phase site, generator on AC-In 1, grid on AC-In 2."""
     row = dict(
         Hub=4,
@@ -51,7 +61,7 @@ def gx_sample(**changes):
     return row
 
 
-def scenario(position):
+def scenario(position: int) -> Iterator[Row]:
     meter_model = PowerShadow()
     model = VictronShadow()
     pv = {

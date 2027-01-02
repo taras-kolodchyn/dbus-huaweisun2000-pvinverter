@@ -1,13 +1,20 @@
 """Crash a synthetic ESS writer and inspect its disk journal without device I/O."""
 
+from __future__ import annotations
+
 import argparse
 import hashlib
 import json
 import multiprocessing
 import os
-from pathlib import Path
 import sys
 import tempfile
+from pathlib import Path
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from typing import Any
+    from simulation_types import Row
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from ess_source_recovery import SourceRecovery  # noqa: E402
@@ -18,15 +25,15 @@ RATING = 30000
 STAGES = ("intent", "ack", "confirmed")
 
 
-def line(payload, previous=b""):
+def line(payload: Row, previous: bytes = b"") -> bytes:
     # Detect torn, reordered and mixed records. This is not authentication.
     data = json.dumps(payload, sort_keys=True, allow_nan=False).encode()
     digest = hashlib.sha256(previous + data).hexdigest().encode()
     return digest + b" " + data + b"\n"
 
 
-def validate(intent):
-    entry = intent["entry"]
+def validate(intent: Row) -> Row:
+    entry: Row = intent["entry"]
     device = entry["device"]
     model = Recovery(json.dumps(entry), device, RATING, device_ttl=entry["ttl"])
     if not (
@@ -48,14 +55,14 @@ def validate(intent):
 class Journal:
     """One append-only transaction per file. Persist intent before dispatch."""
 
-    def __init__(self, path, record, boot, utc):
+    def __init__(self, path: Path, record: str, boot: str, utc: int) -> None:
         self.intent = dict(version=1, boot=boot, utc=utc, entry=json.loads(record))
         self.entry = validate(self.intent)
         self.path = Path(path)
         self.previous = b""
         self.index = 0
 
-    def __enter__(self):
+    def __enter__(self) -> Journal:
         fd = os.open(self.path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
         self.file = os.fdopen(fd, "wb")
         try:
@@ -70,10 +77,10 @@ class Journal:
             raise
         return self
 
-    def __exit__(self, *args):
+    def __exit__(self, *args: Any) -> None:
         self.file.close()
 
-    def _append(self, stage, **fields):
+    def _append(self, stage: str, **fields: Any) -> None:
         if self.index >= len(STAGES) or STAGES[self.index] != stage:
             raise ValueError("Unexpected journal transition")
         data = line(dict(stage=stage, **fields), self.previous)
@@ -83,15 +90,15 @@ class Journal:
         self.previous = data
         self.index += 1
 
-    def acknowledge(self):
+    def acknowledge(self) -> None:
         self._append("ack")
 
-    def confirm(self, second, watts):
+    def confirm(self, second: int, watts: int) -> None:
         verify_readback(self.entry, second, watts)
         self._append("confirmed", second=second, watts=watts)
 
 
-def verify_readback(entry, second, watts):
+def verify_readback(entry: Row, second: int, watts: int) -> None:
     if not (
         type(second) is int
         and 0 < second - entry["sent"] <= SourceRecovery.CONFIRM_S
@@ -101,7 +108,7 @@ def verify_readback(entry, second, watts):
         raise ValueError("Unconfirmed synthetic limit")
 
 
-def read(path):
+def read(path: Path) -> tuple[Row, Row]:
     path = Path(path)
     if path.is_symlink() or not path.is_file():
         raise ValueError("Missing journal")
@@ -124,10 +131,20 @@ def read(path):
     return intent, payload
 
 
-def inspect_restart(path, *, device, boot, uptime, utc, clock_synced, samples, source):
+def inspect_restart(
+    path: Path,
+    *,
+    device: str,
+    boot: str,
+    uptime: int,
+    utc: int,
+    clock_synced: bool,
+    samples: Any,
+    source: str,
+) -> Row:
     """Return evidence only. No journal state can resume the old lease."""
 
-    def result(state):
+    def result(state: str) -> Row:
         return dict(state=state, command_w=None, control_authorized=False)
 
     try:
@@ -142,7 +159,7 @@ def inspect_restart(path, *, device, boot, uptime, utc, clock_synced, samples, s
         RecursionError,
     ):
         return result("invalid-journal")
-    entry = intent["entry"]
+    entry: Row = intent["entry"]
     if device != entry["device"]:
         return result("device-mismatch")
     if not (
@@ -194,10 +211,11 @@ def inspect_restart(path, *, device, boot, uptime, utc, clock_synced, samples, s
     return result("requalify")
 
 
-def crash_writer(path, case, pipe):
+def crash_writer(path: Path, case: str, pipe: Any) -> None:
     """The parent simulates the inverter. Lose the writer at one exact boundary."""
     planner = SourceRecovery("lab", RATING, 90)
     plan = planner.tick(30, 9000, RATING, source="grid")
+    assert planner.record is not None
     with Journal(path, planner.record, "first", 1000) as journal:
         if case == "before-send":
             os._exit(42)
@@ -213,7 +231,7 @@ def crash_writer(path, case, pipe):
         os._exit(42)
 
 
-def interrupted(path, case):
+def interrupted(path: Path, case: str) -> tuple[tuple[int, int], tuple[int, int]]:
     ctx = multiprocessing.get_context("spawn")
     plant = SimulatedInverter(RATING, RATING, 12000, 0.5, device_ttl=90)
     parent, child = ctx.Pipe()
@@ -242,7 +260,7 @@ def interrupted(path, case):
     return ((2, plant.observe(39)), (3, plant.observe(40)))
 
 
-def simulate(directory):
+def simulate(directory: Path) -> Row:
     samples = {
         case: interrupted(directory / case, case)
         for case in ("before-send", "lost-ack", "ack", "external", "confirmed")

@@ -1,11 +1,18 @@
 """Explicit one-shot local GX inventory. Reads files and D-Bus only, never Modbus."""
 
+from __future__ import annotations
+
 import argparse
 import json
-from pathlib import Path
 import re
 import sys
 import time
+from pathlib import Path
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from typing import Any
+    from simulation_types import Row
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
@@ -23,7 +30,7 @@ from venus_backup import (  # noqa: E402
 PREFIX = "com.victronenergy."
 
 
-def boot(root, rc, link):
+def boot(root: Path, rc: Path, link: Path) -> tuple[bool, bool]:
     entry = root / "install.sh"
     active = False
     if rc.is_file() and rc.stat().st_mode & 0o111 and entry.is_file():
@@ -36,7 +43,7 @@ def boot(root, rc, link):
     return active, bool(linked and run.is_file() and run.stat().st_mode & 0o111)
 
 
-def package_version(paths):
+def package_version(paths: Any) -> str | None:
     for path in paths:
         if path.is_file():
             match = re.search(
@@ -47,7 +54,7 @@ def package_version(paths):
     return None
 
 
-def inventory(raw, devices):
+def inventory(raw: Row | None, devices: list[Row]) -> Row:
     matches = [
         d.get("Connected")
         for d in devices
@@ -61,11 +68,18 @@ def inventory(raw, devices):
     )
 
 
-def collect(bus, root, *, read_error, system_root=Path("/"), backup_dir=None):
+def collect(
+    bus: Any,
+    root: Path,
+    *,
+    read_error: type[Exception],
+    system_root: Path = Path("/"),
+    backup_dir: Path | None = None,
+) -> Row:
 
     names = set(bus.list_names())
 
-    def get(name, path):
+    def get(name: str | None, path: str) -> Any:
         if (
             not isinstance(name, str)
             or name not in names

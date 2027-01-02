@@ -1,10 +1,16 @@
 """Synthetic GX faults on the private Modbus pair. No D-Bus or physical I/O."""
 
+from __future__ import annotations
+
 import argparse
 import json
+import sys
 from dataclasses import replace
 from pathlib import Path
-import sys
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from simulation_types import Row
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from quattro_balance import balance  # noqa: E402
@@ -26,13 +32,14 @@ CASES = (
 )
 
 
-def sample(name, t, power, previous):
+def sample(name: str, t: int, power: float, previous: Evidence | None) -> Supply:
     # The synthetic house consumes 6 kW. A further 3 kW may charge the battery.
     charge = 0 if name == "bms-zero" and t >= 8 else 3000
     meter = 6000 + min(charge, max(0, power - 6000)) - power
     e = Evidence(t, (t,) * 3, (meter / 3,) * 3, meter, power, t, charge, 6000)
     if 8 <= t < 14:
         if name == "frozen-meter":
+            assert previous is not None
             e = replace(
                 e,
                 meter_tick=previous.meter_tick,
@@ -42,6 +49,7 @@ def sample(name, t, power, previous):
             )
         elif name.startswith("old-l"):
             phase = int(name[-1]) - 1
+            assert previous is not None
             stamps = [t] * 3
             values = list(e.phases)
             stamps[phase] = previous.phase_ticks[phase]
@@ -66,7 +74,9 @@ BALANCE_CASES = (
 )
 
 
-def balance_sample(name, t, power, previous, position, mode):
+def balance_sample(
+    name: str, t: int, power: float, previous: Evidence | None, position: int, mode: int
+) -> Supply:
     # Three independent load phases. Keep the converter demand fixed across
     # a load drop so the upstream grid reading must change at second eight.
     loads = (1500, 3000, 5500 if t < 8 else 2500)
@@ -79,6 +89,7 @@ def balance_sample(name, t, power, previous, position, mode):
     phases = flow.grid
     if 8 <= t < 14:
         if name == "fresh-frozen":
+            assert previous is not None
             phases = previous.phases
         elif name == "phase-swap":
             phases = (phases[1], phases[0], phases[2])
@@ -104,7 +115,9 @@ def balance_sample(name, t, power, previous, position, mode):
     return Supply(t, 1, 1, True, grid_w=9000, evidence=e, balance=cross)
 
 
-def run(name, gradient=5, *, position=None, mode=1):
+def run(
+    name: str, gradient: float = 5, *, position: int | None = None, mode: int = 1
+) -> Row:
     if name not in (BALANCE_CASES if position is not None else CASES):
         raise ValueError("Unknown scenario")
     m = PowerLimitModel(
@@ -118,7 +131,7 @@ def run(name, gradient=5, *, position=None, mode=1):
     rows = []
     previous = None
 
-    def observe(t, power, available):
+    def observe(t: int, power: float, available: float) -> Supply:
         nonlocal previous
         if position is None:
             supply = sample(name, t, power, previous)
@@ -159,7 +172,7 @@ def run(name, gradient=5, *, position=None, mode=1):
         )
 
 
-def balance_matrix():
+def balance_matrix() -> list[Row]:
     return [
         run(name, g, position=p, mode=m)
         for name in BALANCE_CASES

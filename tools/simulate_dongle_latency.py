@@ -1,22 +1,30 @@
 """Virtual millisecond clock for a single synthetic SUN2000 connection."""
 
+from __future__ import annotations
+
 import argparse
-from collections import Counter
-from contextlib import ExitStack
-from dataclasses import dataclass
 import heapq
 import io
 import json
 import math
-from pathlib import Path
 import random
 import struct
 import sys
+from collections import Counter
+from contextlib import ExitStack
+from dataclasses import dataclass
+from pathlib import Path
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
+    from typing import Any
+    from simulation_types import Events, Row
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from simulate_smart_dongle import (  # noqa: E402
-    LAB_SERIAL,
-    RATING,
+    LAB_SERIAL as LAB_SERIAL,
+    RATING as RATING,
     READ_BLOCKS,
     WORDS,
     _Registers,
@@ -64,7 +72,7 @@ BLOCK_READ = {
 }
 
 
-def latency(case, seed, kind, index):
+def latency(case: str, seed: int, kind: str, index: int) -> int:
     """Draw the same nth RTT per request type regardless of queue order."""
     if case == "jitter":
         rng = random.Random(f"{seed}/{kind}/{index}")
@@ -93,13 +101,13 @@ class Exchange:
     rtt: int
     watts: int | None = None
 
-    def read_range(self):
+    def read_range(self) -> tuple[int, int]:
         if self.kind in BLOCK_READ:
             return BLOCK_READ[self.kind]
         addr = READ[self.kind]
         return addr, WORDS[addr]
 
-    def request(self):
+    def request(self) -> bytes:
         if self.kind in WRITE:
             value = WRITE[self.kind] if self.watts is None else self.watts
             if type(value) is not int or not 0 <= value <= RATING:
@@ -107,7 +115,7 @@ class Exchange:
             return struct.pack(">BHHBI", 16, 40126, 2, 4, value)
         return struct.pack(">BHH", 3, *self.read_range())
 
-    def decode(self, pdu):
+    def decode(self, pdu: bytes) -> int | tuple[int, ...] | None:
         if self.kind in WRITE:
             if pdu != self.request()[:5]:
                 raise ValueError("Bad simulated FC16 acknowledgement")
@@ -125,7 +133,20 @@ class Exchange:
 class Device:
     """Keep the same plant across sessions. Only the fixture sees physical truth."""
 
-    def __init__(self, gradient, response_delay, loopback, *, ramp_mode="restart"):
+    accepted_ms: int | None
+    ramp_start_ms: int | None
+    writes: list[int]
+    zero_ms: int | None
+    energy_ws: float
+
+    def __init__(
+        self,
+        gradient: float,
+        response_delay: int,
+        loopback: bool,
+        *,
+        ramp_mode: str = "restart",
+    ) -> None:
         # Retain throughout the experiment. No assumption of 42019 release.
         self.registers = _Registers(
             RATING,
@@ -144,12 +165,12 @@ class Device:
         self.zero_ms = self.ramp_start_ms = self.accepted_ms = None
         self.writes = []
 
-    def connect(self):
+    def connect(self) -> None:
         self.channel.close()
         if self.loopback:
             self.client = self.channel.enter_context(_paired(self.registers))
 
-    def advance(self, now):
+    def advance(self, now: int) -> None:
         """Integrate the piecewise linear downward ramp exactly between events."""
         plant = self.registers.plant
         start = max(self.now, round(plant.ramp_start * 1000))
@@ -164,7 +185,7 @@ class Device:
             self.energy_ws -= plant.ramp * moving * (moving / 2 + tail) / 1e6
         self.move(now)
 
-    def move(self, now):
+    def move(self, now: int) -> None:
         """Advance AC output in either direction without the single-trip metrics."""
         plant = self.registers.plant
         start = max(self.now, round(plant.ramp_start * 1000))
@@ -176,7 +197,7 @@ class Device:
         self.registers.second = now / 1000
         plant.observe(now / 1000)
 
-    def exchange(self, op):
+    def exchange(self, op: Exchange) -> bytes:
         if self.loopback:
             reply = self.client._exchange(op.request())
         else:
@@ -200,7 +221,26 @@ class Device:
 class Bench:
     """One in-flight request. Old sessions never regain control of the queue."""
 
-    def __init__(self, device, case, seed, priority, timeout, trace):
+    pending: Exchange | None
+    ack_ms: int | None
+    confirmed_ms: int | None
+    events: Events
+    counts: Counter[str]
+    active: Exchange | None
+    queue: list[str]
+    trace: list[Row] | None
+    blocked: str | None
+    queue_ms: int | None
+
+    def __init__(
+        self,
+        device: Device,
+        case: str,
+        seed: int,
+        priority: bool,
+        timeout: int,
+        trace: bool,
+    ) -> None:
         self.device = device
         self.case = case
         self.seed = seed
@@ -218,22 +258,22 @@ class Bench:
         self.pending = self.active = self.blocked = None
         self.queue_ms = self.ack_ms = self.confirmed_ms = None
 
-    def at(self, when, callback, *args):
+    def at(self, when: int, callback: Callable[..., Any], *args: Any) -> None:
         self.seq += 1
         heapq.heappush(self.events, (when, self.seq, callback, args))
 
-    def log(self, event, op=None, **fields):
+    def log(self, event: str, op: Exchange | None = None, **fields: Any) -> None:
         if self.trace is not None:
             if op:
                 fields.update(kind=op.kind, epoch=op.epoch, tx=op.tx)
             self.trace.append(dict(ms=self.now, event=event, **fields))
 
-    def block(self, reason):
+    def block(self, reason: str) -> None:
         self.blocked = self.blocked or reason
         self.queue.clear()
         self.log("blocked", reason=self.blocked)
 
-    def enqueue(self, kind):
+    def enqueue(self, kind: str) -> None:
         self.log("enqueue", kind=kind)
         if kind == "urgent":
             self.tripped = True
@@ -251,7 +291,7 @@ class Bench:
         else:
             self.queue.append(kind)
 
-    def send(self):
+    def send(self) -> None:
         if self.blocked or not self.online or self.active or not self.queue:
             return
         kind = self.queue[0]
@@ -271,7 +311,7 @@ class Bench:
         self.at(self.now + delay // 2, self.deliver, op)
         self.at(self.now + self.timeout, self.expire, op)
 
-    def deliver(self, op):
+    def deliver(self, op: Exchange) -> None:
         if self.active != op:
             self.log("undelivered", op)
             return
@@ -279,13 +319,13 @@ class Bench:
         self.log("device", op)
         self.at(op.sent + op.rtt, self.receive, op, reply)
 
-    def expire(self, op):
+    def expire(self, op: Exchange) -> None:
         if self.active == op:
             self.log("timeout", op)
             self.timeouts += 1
             self.disconnect()
 
-    def disconnect(self):
+    def disconnect(self) -> None:
         self.log("disconnect", self.active)
         if self.pending or (self.active and self.active.kind in WRITE):
             self.block("ambiguous-write")
@@ -297,7 +337,7 @@ class Bench:
         self.queue = [k for k in self.queue if k == "urgent"]
         self.at(self.now + RECONNECT, self.reconnect, self.epoch)
 
-    def reconnect(self, epoch):
+    def reconnect(self, epoch: int) -> None:
         if self.epoch != epoch:
             return
         self.device.connect()
@@ -306,7 +346,7 @@ class Bench:
         self.log("reconnect", epoch=epoch)
         self.enqueue("identity")
 
-    def receive(self, op, frame):
+    def receive(self, op: Exchange, frame: bytes) -> None:
         tx, pdu = _receive(io.BytesIO(frame))
         if self.epoch != op.epoch or op != self.active or tx != op.tx:
             self.late += 1
@@ -340,7 +380,7 @@ class Bench:
                 if self.checks < 2:
                     self.enqueue("recheck")
         elif op.kind == "verify":
-            if value != WRITE[self.pending.kind]:
+            if self.pending is None or value != WRITE[self.pending.kind]:
                 self.block("foreign-limit")
             else:
                 self.expected = value
@@ -350,11 +390,11 @@ class Bench:
         elif op.kind == "limit" and value != self.expected and not self.pending:
             self.block("foreign-limit")
 
-    def deadline(self, op):
+    def deadline(self, op: Exchange) -> None:
         if self.pending == op and self.confirmed_ms is None:
             self.block("confirmation-timeout")
 
-    def run(self):
+    def run(self) -> Row:
         self.device.connect()
         if self.case in ("inflight", "drop-write"):
             self.at(0, self.enqueue, "normal")
@@ -411,16 +451,16 @@ class Bench:
 
 
 def simulate(
-    case="jitter",
+    case: str = "jitter",
     *,
-    seed=0,
-    priority=True,
-    timeout_ms=5000,
-    gradient=5,
-    response_delay=2,
-    trace=False,
-    loopback=False,
-):
+    seed: int = 0,
+    priority: bool = True,
+    timeout_ms: int = 5000,
+    gradient: float = 5,
+    response_delay: int = 2,
+    trace: bool = False,
+    loopback: bool = False,
+) -> Row:
     if not (
         case in CASES
         and type(seed) is int
@@ -442,11 +482,11 @@ def simulate(
         device.channel.close()
 
 
-def summarize(rows):
-    def distribution(key):
+def summarize(rows: list[Row]) -> Row:
+    def distribution(key: str) -> Row:
         values = sorted(r[key] for r in rows if r[key] is not None)
 
-        def percentile(p):
+        def percentile(p: int) -> float | None:
             return values[math.ceil(len(values) * p / 100) - 1] if values else None
 
         return dict(
@@ -477,13 +517,20 @@ def summarize(rows):
     )
 
 
-def compare(runs, *, seed=0, timeout_ms=5000, gradient=5, response_delay=2):
+def compare(
+    runs: int,
+    *,
+    seed: int = 0,
+    timeout_ms: int = 5000,
+    gradient: float = 5,
+    response_delay: int = 2,
+) -> Row:
     if type(runs) is not int or not 1 <= runs <= 10000 or type(seed) is not int:
         raise ValueError("Expected 1..10000 paired runs and integer seed")
-    options = dict(
+    options: Row = dict(
         timeout_ms=timeout_ms, gradient=gradient, response_delay=response_delay
     )
-    results = dict(
+    results: Row = dict(
         runs=runs,
         seed=seed,
         timeout_ms=timeout_ms,
@@ -509,7 +556,7 @@ def compare(runs, *, seed=0, timeout_ms=5000, gradient=5, response_delay=2):
     return dict(**results, paired_acceptance=paired)
 
 
-def main():
+def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     source = parser.add_mutually_exclusive_group()
     source.add_argument("--case", choices=CASES)

@@ -1,9 +1,18 @@
 """Synthetic grid returns with the AC-Out source guard. No equipment or I/O."""
 
+from __future__ import annotations
+
 import argparse
 import json
-from pathlib import Path
 import sys
+from pathlib import Path
+from typing import TYPE_CHECKING, cast
+
+if TYPE_CHECKING:
+    from collections.abc import Iterable
+    from ess_site import Point
+    from quattro_balance import Flow
+    from simulation_types import Row
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from ess_site import point, PROFILES  # noqa: E402
@@ -17,7 +26,7 @@ POLICIES = ("mppt", "ac", "adaptive")
 SOURCES = {"grid": (1, 1), "island": (240, 240), "generator": (2, 0)}
 
 
-def source(t):
+def source(t: int) -> str:
     if 5 <= t < 10:
         return "generator"
     if 20 <= t < 24 or 28 <= t < 32 or 125 <= t < 130:
@@ -25,11 +34,11 @@ def source(t):
     return "grid"
 
 
-def inputs(t):
+def inputs(t: int) -> Point:
     return point("return", t)
 
 
-def prepare(bank, t, x, pv, policy):
+def prepare(bank: QuattroBank, t: int, x: Point, pv: float, policy: str) -> None:
     if source(t) != "grid":
         bank.last_loss = t + 1
         bank.pending.clear()
@@ -42,7 +51,9 @@ def prepare(bank, t, x, pv, policy):
         bank.priority = policy
 
 
-def snapshot(t, bank, x, flow, f, policy):
+def snapshot(
+    t: int, bank: QuattroBank, x: Point, flow: Flow, f: Feedback, policy: str
+) -> Supply:
     # While AC ramps down, adaptive can shed DC, but still reserves the
     # available MPPT charging budget when setting the next Huawei ceiling.
     reserve = min(bank.charge_limit, x.mppt) if policy != "ac" else 0
@@ -54,7 +65,8 @@ def snapshot(t, bank, x, flow, f, policy):
         sum(x.loads) - sum(flow.output),
         t,
         bank.charge_limit,
-        sum(x.loads),
+        # Keep non-integer loads visible to Evidence rather than rounding them.
+        cast(int, sum(x.loads)),
         flow.mppt,
         reserve,
     )
@@ -70,7 +82,7 @@ def snapshot(t, bank, x, flow, f, policy):
     )
 
 
-def record(t, bank, flow, pv, paths):
+def record(t: int, bank: QuattroBank, flow: Flow, pv: float, paths: Row) -> Row:
     x = inputs(t)
     return dict(
         t=t,
@@ -96,10 +108,10 @@ def record(t, bank, flow, pv, paths):
     )
 
 
-def metrics(rows):
+def metrics(rows: list[Row]) -> Row:
     grid = [r for r in rows if r["source"] == "grid"]
 
-    def wh(values):
+    def wh(values: Iterable[float]) -> float:
         return round(sum(values) / 3600, 4)
 
     export = [max(0, -sum(r["grid_w"])) for r in grid]
@@ -118,7 +130,7 @@ def metrics(rows):
     )
 
 
-def report(rows, mode, rate, policy, soc):
+def report(rows: list[Row], mode: int, rate: float, policy: str, soc: float) -> Row:
     sections = {}
     events = PROFILES["return"]
     for i, (start, label, _) in enumerate(events):
@@ -135,7 +147,15 @@ def report(rows, mode, rate, policy, soc):
     )
 
 
-def run(mode, rate, policy, soc=85, *, forecast=False, adaptive=False):
+def run(
+    mode: int,
+    rate: float,
+    policy: str,
+    soc: float = 85,
+    *,
+    forecast: bool = False,
+    adaptive: bool = False,
+) -> Row:
     """Repeatable synthetic requests, distinct from the stock controller run."""
     m = PowerLimitModel(
         forecast=forecast,
@@ -151,7 +171,7 @@ def run(mode, rate, policy, soc=85, *, forecast=False, adaptive=False):
     bank = QuattroBank(soc)
     rows = []
 
-    def sample(t, pv, available):
+    def sample(t: int, pv: float, available: float) -> Supply:
         x = inputs(t)
         prepare(bank, t, x, pv, policy)
         if source(t) == "grid":
@@ -199,16 +219,17 @@ def run(mode, rate, policy, soc=85, *, forecast=False, adaptive=False):
         frames.append(flow)
         return snapshot(t, bank, x, flow, f, policy)
 
-    frames = []
+    frames: list[Flow] = []
     for t in range(SECONDS):
         x = inputs(t)
         if t % 5 == 1:
             m.request(14000)
         m.step(sample_site=sample, available=x.available)
+        assert m.pv is not None
         rows.append(record(t, bank, frames[-1], m.pv["/Ac/Power"], m.paths))
         if forecast:
             rows[-1]["forecast"] = m.prediction
-        if adaptive:
+        if adaptive and m.adaptive is not None:
             rows[-1].update(m.adaptive.diagnostics(m.paths[DIAG + "ForecastReason"]))
     result = report(rows, mode, rate, policy, soc)
     if forecast:
@@ -218,7 +239,7 @@ def run(mode, rate, policy, soc=85, *, forecast=False, adaptive=False):
     return result
 
 
-def full_shed(mode, rate):
+def full_shed(mode: int, rate: float) -> Row:
     """Matched 12 to 1 kW grid step. Full battery and pass-through converters."""
     model = PowerLimitModel(
         source_policy=True,
@@ -276,7 +297,7 @@ def full_shed(mode, rate):
     return dict(mode=mode, rate=rate, first_cut_w=rows[0]["command"], **metrics(rows))
 
 
-def main():
+def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--trace", action="store_true")
     parser.add_argument("--full-shed", action="store_true")

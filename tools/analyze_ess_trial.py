@@ -1,11 +1,19 @@
 """Read a local 30 kW A/B or single timer trial and emit a JSON report."""
 
+from __future__ import annotations
+
 import argparse
-from dataclasses import dataclass
 import json
 import math
-from pathlib import Path
 import sys
+from dataclasses import dataclass
+from pathlib import Path
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from collections.abc import Iterable, Sequence
+    from typing import Any, TypeGuard
+    from simulation_types import Row
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from ess_watchdog import TIMER_MODES  # noqa: E402
@@ -18,19 +26,19 @@ GRADIENT = {"A": 500, "B": 5000}
 class Trial:
     """Keep private inputs separate from the publishable analysis."""
 
-    report: dict
-    events: list
-    plans: dict
-    results: dict
-    markers: dict
-    summary: dict
+    report: Row
+    events: list[Row]
+    plans: Row
+    results: Row
+    markers: Row
+    summary: Row
 
 
-def number(value):
-    return type(value) in (int, float) and 0 <= value < math.inf
+def number(value: object) -> TypeGuard[float]:
+    return (type(value) is int or type(value) is float) and 0 <= value < math.inf
 
 
-def read_object(path, issues):
+def read_object(path: Path, issues: list[str]) -> Row:
     try:
         obj = json.loads(path.read_text(encoding="utf-8"))
         if isinstance(obj, dict):
@@ -41,7 +49,7 @@ def read_object(path, issues):
     return {}
 
 
-def read_events(path, issues):
+def read_events(path: Path, issues: list[str]) -> list[Row]:
     events = []
     try:
         with path.open(encoding="utf-8") as stream:
@@ -57,7 +65,7 @@ def read_events(path, issues):
     return events
 
 
-def restoration(plan, marker, result):
+def restoration(plan: Row, marker: Row, result: Row) -> Row:
     initial = plan.get("initial")
     verified = marker.get("verified")
     if not isinstance(initial, dict) or not isinstance(verified, dict):
@@ -84,11 +92,13 @@ def restoration(plan, marker, result):
     )
 
 
-def fit_delay(samples, initial, target, rate):
+def fit_delay(
+    samples: Sequence[Sequence[float]], initial: float, target: float, rate: float
+) -> tuple[float, float]:
     """Fit apparent delay at fixed nominal slope using sample completion times."""
 
-    def error(delay):
-        total = 0
+    def error(delay: float) -> float:
+        total: float = 0
         for _, end, power, _ in samples:
             predicted = max(target, initial - rate * max(0, end - delay))
             total += (power - predicted) ** 2
@@ -99,7 +109,7 @@ def fit_delay(samples, initial, target, rate):
     return delay, round(math.sqrt(error(delay)), 2)
 
 
-def measure(leg, plan, result, limits):
+def measure(leg: str, plan: Row, result: Row, limits: Sequence[Sequence[float]]) -> Row:
     baseline, initial, target = (
         result["baseline"],
         result["initial_W"],
@@ -188,7 +198,9 @@ def measure(leg, plan, result, limits):
     )
 
 
-def timer_restoration(plan, marker, result, events, summary):
+def timer_restoration(
+    plan: Row, marker: Row, result: Row, events: list[Row], summary: Row
+) -> Row:
     stats = restoration(plan, marker, result)
     checks = [r for r in events if "checked_originals" in r][-3:]
     stats["registers_restored"] = (
@@ -217,12 +229,12 @@ class EvidenceError(ValueError):
     """A controlled error without potentially private log contents."""
 
 
-def require(condition, message):
+def require(condition: object, message: str) -> None:
     if not condition:
         raise EvidenceError(message)
 
 
-def timer_command(plan, result, intents, events):
+def timer_command(plan: Row, result: Row, intents: Any, events: list[Row]) -> float:
     """Tie the one watt limit to the recorded setup, ownership and dispatch."""
     timer, baseline, target = plan["timer_s"], plan["baseline"], plan["target"]
     initial, ack = result["initial_W"], result["ack_s"]
@@ -275,10 +287,13 @@ def timer_command(plan, result, intents, events):
         and writes[1]["utc"] <= ready["utc"] <= intents[40126]["utc"],
         "Unverified timer before limit",
     )
-    return writes[2]["utc"] - ack
+    delay: float = writes[2]["utc"] - ack
+    return delay
 
 
-def timer_series(result, events, dispatch, stats):
+def timer_series(
+    result: Row, events: list[Row], dispatch: float, stats: Row
+) -> Sequence[Sequence[float]]:
     """Check both copies of each stream and bound gaps around the crossing."""
     timer, ack, target = result["timer_s"], result["ack_s"], result["target"]
     expected = {"42014": 1, "42019": timer, "42017": 500, "40125": 1000, "42000": 0}
@@ -323,11 +338,11 @@ def timer_series(result, events, dispatch, stats):
     )
     duration = samples[-1][1]
 
-    def max_gap(times):
+    def max_gap(times: Iterable[float]) -> float:
         stamps = [0, *times, duration]
         return round(max(b - a for a, b in zip(stamps, stamps[1:])), 4)
 
-    def median(lo, hi):
+    def median(lo: int, hi: int) -> float | None:
         vals = sorted(w for start, end, w, _ in samples if start >= lo and end <= hi)
         return vals[len(vals) // 2] if vals else None
 
@@ -375,7 +390,13 @@ def timer_series(result, events, dispatch, stats):
     return limits
 
 
-def timer_outcome(limits, events, result, marker, stats):
+def timer_outcome(
+    limits: Sequence[Sequence[float]],
+    events: list[Row],
+    result: Row,
+    marker: Row,
+    stats: Row,
+) -> tuple[str, str]:
     """Classify readback before any restoration. Output watts are contextual."""
     target, timer = result["target"], result["timer_s"]
     hits = [i for i, r in enumerate(limits) if r[2] == target]
@@ -435,7 +456,7 @@ def timer_outcome(limits, events, result, marker, stats):
     return "returned before rollback", alignment
 
 
-def _read_timer(directory, events, issues):
+def _read_timer(directory: Path, events: list[Row], issues: list[str]) -> Trial:
     if not all(number(e.get("utc")) for e in events) or any(
         a["utc"] > b["utc"] for a, b in zip(events, events[1:])
     ):
@@ -503,7 +524,7 @@ def _read_timer(directory, events, issues):
     return Trial(report, events, {"T": plan}, {"T": result}, {"T": marker}, summary)
 
 
-def timer_hypotheses(report):
+def timer_hypotheses(report: Row) -> Row:
     """Filter idealized clocks assuming uninterrupted FC03 and no other writer."""
     stats = report["legs"]["T"]
     alignment = stats["timer_alignment"]
@@ -542,9 +563,10 @@ def timer_hypotheses(report):
     )
 
 
-def read_trial(directory):
+def read_trial(directory: Path) -> Trial:
     """Validate and retain the same samples for offline model fitting."""
-    issues, plans, results, legs = [], {}, {}, {}
+    issues: list[str] = []
+    plans, results, legs = {}, {}, {}
     events = read_events(directory / "controller.log", issues)
     if (
         any(directory.glob("T.*"))
@@ -558,7 +580,7 @@ def read_trial(directory):
         return trial
     summary = read_object(directory / "summary.json", issues)
     markers = {}
-    limits = {"A": [], "B": []}
+    limits: dict[str, list[tuple[Any, int]]] = {"A": [], "B": []}
     for event in events:
         leg = event.get("leg")
         if leg in ("A", "B") and "limit" in event:
@@ -634,11 +656,11 @@ def read_trial(directory):
     return Trial(report, events, plans, results, markers, summary)
 
 
-def analyze(directory):
+def analyze(directory: Path) -> Row:
     return read_trial(directory).report
 
 
-def main():
+def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("directory", type=Path)
     args = parser.parse_args()

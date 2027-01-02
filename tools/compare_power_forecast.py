@@ -1,9 +1,15 @@
 """Matched AC-Out recovery trials using a synthetic ESS and no hardware."""
 
+from __future__ import annotations
+
 import argparse
 import json
-from pathlib import Path
 import sys
+from pathlib import Path
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from simulation_types import Row
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from ess_feedback import Feedback, VEBus, grid_import  # noqa: E402
@@ -14,7 +20,15 @@ from simulate_dbus_power_limit import PowerLimitModel, DIAG, Supply  # noqa: E40
 from simulate_grid_return import metrics  # noqa: E402
 
 
-def trial(mode, rate, delay, shed, forecast, *, adaptive=False):
+def trial(
+    mode: int,
+    rate: float,
+    delay: int,
+    shed: bool,
+    forecast: bool,
+    *,
+    adaptive: bool = False,
+) -> Row:
     """Match the proposal schedule even when the two plants diverge."""
     model = PowerLimitModel(
         forecast=forecast,
@@ -30,7 +44,7 @@ def trial(mode, rate, delay, shed, forecast, *, adaptive=False):
     rows = []
     targets = (225,) * 3
 
-    def sample(t, pv, available):
+    def sample(t: int, pv: float, available: float) -> Supply:
         loads = (300, 300, 400) if shed and t >= 45 else (2000, 3000, 4000)
         flow = balance(mode, 1, loads, pv, targets, 16320)
         ve = VEBus(t, 1, flow.active_in, flow.output, targets, 16320)
@@ -66,7 +80,7 @@ def trial(mode, rate, delay, shed, forecast, *, adaptive=False):
                 cap=model.paths[DIAG + "RecoveryCapWatts"],
                 forecast=model.prediction,
             )
-            if adaptive:
+            if adaptive and model.adaptive is not None:
                 rows[-1].update(
                     model.adaptive.diagnostics(model.paths[DIAG + "ForecastReason"])
                 )
@@ -78,7 +92,7 @@ def trial(mode, rate, delay, shed, forecast, *, adaptive=False):
     )
 
 
-def main():
+def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--trace", action="store_true")
     parser.add_argument(
@@ -97,7 +111,7 @@ def main():
         for rate in (0.5, 5):
             for delay in (1, 2, 4):
                 for shed in (False, True):
-                    pair = dict(mode=mode, rate=rate, delay_s=delay, shed=shed)
+                    pair: Row = dict(mode=mode, rate=rate, delay_s=delay, shed=shed)
                     for name in names:
                         result = trial(
                             mode,

@@ -1,8 +1,18 @@
 """Read-only Huawei Smart Meter indicators for the current GX day."""
 
+from __future__ import annotations
+
+from datetime import datetime
+from typing import TYPE_CHECKING
+
+from .telemetry import Row
 from . import __version__
 from .meter_energy import MeterEnergy
 
+if TYPE_CHECKING:
+    from vedbus import VeDbusService
+
+Label = str | list[str]
 SERVICE_NAME = "com.victronenergy.switch.huawei_smart_meter"
 GROUP = "Huawei Smart Meter"
 # Victron virtual switch product and ShowUIInput flags for local and remote UIs.
@@ -72,26 +82,26 @@ UKRAINIAN = {
 }
 
 
-def gui_language(code):
+def gui_language(code: object) -> str:
     if isinstance(code, str) and code.lower().replace("_", "-").split("-")[0] == "uk":
         return "uk"
     return "en"
 
 
-def _day(stamp, language):
+def _day(stamp: datetime, language: str) -> str:
     if language == "uk":
         return stamp.strftime("%d.%m")
     return f"{stamp.day} {MONTHS[stamp.month - 1]}"
 
 
-def _coverage(first, last, language):
+def _coverage(first: datetime, last: datetime, language: str) -> str:
     start = f"{_day(first, language)} {first:%H:%M}"
     if (last.hour, last.minute) <= (first.hour, first.minute):
         return f"З {start}" if language == "uk" else f"Since {start}"
     return f"{start}–{last:%H:%M}"
 
 
-def _input_value(index, value):
+def _input_value(index: int, value: float | None) -> float | None:
     # The VRM dashboard drops the entire channel on a null Value. Its name,
     # type and units won't be sent again on recovery. Keep a numeric
     # placeholder only on hidden, invalid VRM inputs. SIGNED is local-only.
@@ -101,12 +111,19 @@ def _input_value(index, value):
 
 
 class MeterIndicators:
-    def __init__(self, service, instance, energy=None, *, language=None):
+    def __init__(
+        self,
+        service: VeDbusService,
+        instance: int,
+        energy: MeterEnergy | None = None,
+        *,
+        language: str | None = None,
+    ) -> None:
         self._service = service
         self._energy = energy if energy is not None else MeterEnergy()
-        self._snapshot = {"State": "waiting"}
+        self._snapshot: Row = {"State": "waiting"}
         self._language = gui_language(language)
-        self._static_labels = {}
+        self._static_labels: dict[str, Label] = {}
         # Ignore a legacy selection without rewriting saved daily openings.
         self._energy.period = 0
         for path, value in {
@@ -139,26 +156,34 @@ class MeterIndicators:
         self._add_input(9, "Energy history", "Period", labels=HISTORY_LABELS)
         service.register()
 
-    def _translate(self, text):
+    def _translate(self, text: Label) -> Label:
         if self._language == "en":
             return text
         if isinstance(text, list):
             return [UKRAINIAN.get(label, label) for label in text]
         return UKRAINIAN.get(text, text)
 
-    def _add_label(self, path, text):
+    def _add_label(self, path: str, text: Label) -> None:
         self._static_labels[path] = text
         self._service.add_path(path, self._translate(text), writeable=False)
 
-    def set_language(self, code):
+    def set_language(self, code: str | None) -> None:
         language = gui_language(code)
         if language != self._language:
             self._language = language
             self._refresh(relabel=True)
 
     def _add_input(
-        self, index, name, label, value=None, *, unit=None, decimals=0, labels=None
-    ):
+        self,
+        index: int,
+        name: str,
+        label: str,
+        value: float | None = None,
+        *,
+        unit: str | None = None,
+        decimals: int | None = 0,
+        labels: list[str] | None = None,
+    ) -> None:
         if index in SIGNED:
             self._add_input(
                 index + REMOTE_OFFSET, name, label, unit=unit, decimals=decimals
@@ -186,7 +211,12 @@ class MeterIndicators:
             self._service.add_path(root + suffix, initial, writeable=False)
 
     @staticmethod
-    def _show(paths, index, value, visibility=LOCAL_AND_REMOTE):
+    def _show(
+        paths: VeDbusService,
+        index: int,
+        value: float | None,
+        visibility: int = LOCAL_AND_REMOTE,
+    ) -> None:
         root = f"/GenericInput/{index}/"
         if value is None:
             paths[root + "Settings/ShowUIInput"] = 0
@@ -195,9 +225,13 @@ class MeterIndicators:
         if value is not None:
             paths[root + "Settings/ShowUIInput"] = visibility
 
-    def _measurement(self, paths, index, label, value):
+    def _measurement(
+        self, paths: VeDbusService, index: int, label: str, value: float | None
+    ) -> None:
         # GUI-v2 and VRM render labels differently. Keep numeric values identical.
-        label = self._translate(label)
+        translated = self._translate(label)
+        assert isinstance(translated, str)
+        label = translated
         if index in SIGNED:
             remote = index + REMOTE_OFFSET
             exporting = value is not None and value < 0
@@ -214,7 +248,7 @@ class MeterIndicators:
             self._show(paths, index, value)
         paths[f"/GenericInput/{index}/Settings/PrimaryLabel"] = label
 
-    def _publish_energy(self, paths):
+    def _publish_energy(self, paths: VeDbusService) -> None:
         summary = self._energy.summary()
         reading = summary.reading
         label = "Today"
@@ -228,18 +262,19 @@ class MeterIndicators:
         history = None
         if reading.partial:
             history = 1
+            assert summary.first is not None and summary.last is not None
             label = _coverage(summary.first, summary.last, self._language)
         elif reading.balance is None and online:
             history = 0
         paths["/GenericInput/9/Settings/PrimaryLabel"] = self._translate(label)
         self._show(paths, 9, history)
 
-    def publish(self, snapshot):
+    def publish(self, snapshot: Row) -> None:
         self._snapshot = snapshot
         self._energy.observe(snapshot)
         self._refresh()
 
-    def _refresh(self, *, relabel=False):
+    def _refresh(self, *, relabel: bool = False) -> None:
         snapshot = self._snapshot
         state = snapshot["State"]
         available = state in ("online", "partial")

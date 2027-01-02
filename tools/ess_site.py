@@ -1,15 +1,21 @@
 """Deterministic one-second inputs for the isolated hub4control lab."""
 
+from __future__ import annotations
+
 from dataclasses import dataclass, replace
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from simulation_types import Phases, Row
 
 
 @dataclass(frozen=True)
 class Point:
-    loads: tuple = (2000, 3000, 4000)
+    loads: Phases = (2000, 3000, 4000)
     available: int = 12000
     ccl: float = 0
     dcl: float = 320
-    mppt: int = 0
+    mppt: float = 0
     connected: bool = True
 
 
@@ -64,7 +70,7 @@ PROFILES = {
 }
 
 
-def point(name, second):
+def point(name: str, second: int) -> Point:
     current = Point()
     for t, _, changes in PROFILES[name]:
         if t > second:
@@ -73,9 +79,9 @@ def point(name, second):
     return current
 
 
-def events(name, rows):
+def events(name: str, rows: list[Row]) -> list[Row]:
     """Attribute each second once, including the first sample after a change."""
-    result = []
+    result: list[Row] = []
     for start, label, _ in PROFILES[name]:
         if start >= len(rows):
             break

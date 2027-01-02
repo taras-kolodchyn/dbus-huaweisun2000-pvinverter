@@ -224,3 +224,13 @@ def test_phase_mismatch_tolerance_and_direction(total, delta):
     sample["Power"] += 1
     assert meter_only(sample)["State"] == "meter-mismatch"
     assert meter_only(meter(100, (-300, 0, 50)))["GridPower"] == 250
+
+
+@pytest.mark.parametrize("total", [None, True, "0", float("nan"), 2**31 - 1])
+def test_invalid_total_clears_both_estimates_even_with_valid_phases(total):
+    model = PowerShadow()
+    assert model.update(pv(), 100, meter(100), 100)["State"] == "active"
+    bad = dict(meter(105), Power=total)
+    row = model.update(pv(), 105, bad, 105)
+    assert row["State"] == "invalid-meter"
+    assert row["PerPhase/Limit"] is row["Total/Limit"] is None

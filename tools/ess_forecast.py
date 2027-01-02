@@ -1,10 +1,18 @@
 """Causal, AC-Out recovery experiment for the synthetic plant only."""
 
+from __future__ import annotations
+
 from collections import deque
 from math import ceil
+from typing import TYPE_CHECKING
 
 from ess_feedback import grid_import, placement_room
 from ess_response import identify, TOLERANCE
+
+if TYPE_CHECKING:
+    from ess_adaptive import AdaptiveRecovery
+    from ess_feedback import Feedback
+    from simulation_types import Row
 
 # Experimental horizons in one-second observations.
 MAX_AGE = 60
@@ -15,19 +23,23 @@ HORIZON = 6
 class PowerForecast:
     """Fit an acknowledged rise, then forecast the next step from current data."""
 
-    def __init__(self, rating, adaptive=None):
+    trace: deque[Row]
+    samples: deque[Feedback]
+    context: tuple[object, ...] | None
+
+    def __init__(self, rating: int, adaptive: AdaptiveRecovery | None = None) -> None:
         self.adaptive = adaptive
         self.reason = "waiting"
         self.rating = rating
         self.reset()
 
-    def reset(self):
+    def reset(self) -> None:
         self.context = self.fit = self.decision = None
         self.pending = None
         self.trace = deque(maxlen=MAX_AGE + 2)
         self.samples = deque(maxlen=LOOKBACK)
 
-    def observe(self, now, f, readback):
+    def observe(self, now: int, f: Feedback | None, readback: int | None) -> None:
         # The caller supplies only the coherent samples accepted by grid_demand.
         self.decision = None
         self.reason = "no-recovery-feedback"
@@ -35,6 +47,7 @@ class PowerForecast:
             self.reset()
             return
         ve = f.ve
+        assert ve is not None
         context = (
             f.mode,
             f.position,
@@ -93,7 +106,7 @@ class PowerForecast:
         self.fit = step
         self.reason = "eligible"
 
-    def matches(self, now, pv, readback):
+    def matches(self, now: int, pv: float, readback: int) -> bool:
         # Even a short rise that cannot identify a new rate can falsify one.
         if not self.pending:
             return True
@@ -105,7 +118,7 @@ class PowerForecast:
         register = target if age >= self.fit["readback_s"] else base
         return readback == register and abs(pv - expected) <= TOLERANCE
 
-    def sent(self, cmd, result):
+    def sent(self, cmd: int | None, result: str) -> None:
         if cmd is None or not self.trace:
             return
         row = self.trace[-1]
@@ -116,7 +129,7 @@ class PowerForecast:
             if self.fit:
                 self.pending = (row["t"], row["pv_w"], cmd)
 
-    def suggest(self, request, limit):
+    def suggest(self, request: int, limit: int) -> int | None:
         if not self.fit or len(self.samples) < 3:
             return None
         self.reason = "not-settled"
@@ -197,6 +210,7 @@ class PowerForecast:
         if not step:
             return 0
         ve = f.ve
+        assert ve is not None
         trajectory = []
         for t in range(1, horizon + 1):
             watts = limit + min(step, max(0, t - delay) * rate)
@@ -232,7 +246,7 @@ class PowerForecast:
         return step
 
 
-def evaluate(rows):
+def evaluate(rows: list[Row]) -> Row:
     """Score saved one-second predictions without crossing a gap or a new command."""
     scheduled = excluded = 0
     errors = []
@@ -263,7 +277,7 @@ def evaluate(rows):
     )
 
 
-def recovery_time(rows):
+def recovery_time(rows: list[Row]) -> int | None:
     """Seconds to sustained discharge cessation in a contiguous one-second window."""
     end = max((i + 1 for i, r in enumerate(rows) if r["battery_w"] < -1), default=0)
     return end if len(rows) - end >= 5 else None

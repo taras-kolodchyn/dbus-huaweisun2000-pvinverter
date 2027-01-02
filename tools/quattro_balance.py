@@ -1,9 +1,16 @@
 """One-second grid-connected VE.Bus model for the private ESS controller lab."""
 
-from dataclasses import dataclass
-import math
+from __future__ import annotations
 
-from simulate_home_day import CAPACITY_WS, CHARGER_A, converters
+import math
+from dataclasses import dataclass
+from typing import TYPE_CHECKING
+
+from simulate_home_day import CAPACITY_WS as CAPACITY_WS, CHARGER_A, converters
+
+if TYPE_CHECKING:
+    from collections.abc import Sequence
+    from simulation_types import Phases, Row
 
 DC_V = 51.0
 DISCHARGE_A = 320.0
@@ -14,10 +21,10 @@ ZERO = (0.0, 0.0, 0.0)
 
 @dataclass(frozen=True)
 class Flow:
-    grid: tuple
-    active_in: tuple
-    output: tuple
-    converter: tuple
+    grid: Phases
+    active_in: Phases
+    output: Phases
+    converter: Phases
     battery: float
     loss: float
     transfer: float
@@ -26,18 +33,18 @@ class Flow:
 
 
 def balance(
-    mode,
-    position,
-    loads,
-    pv,
-    targets=None,
-    discharge=DC_V * DISCHARGE_A,
+    mode: int,
+    position: int,
+    loads: Phases,
+    pv: float,
+    targets: Phases | None = None,
+    discharge: float = DC_V * DISCHARGE_A,
     *,
-    charge=0,
-    mppt=0,
-    priority="mppt",
-    eta=ETA,
-):
+    charge: float = 0,
+    mppt: float = 0,
+    priority: str = "mppt",
+    eta: float = ETA,
+) -> Flow:
     """AC input targets are positive for import. DC limits are in watts."""
     if type(eta) not in (float, int) or not 0.8 <= eta <= 1:
         raise ValueError("Expected model efficiency between 0.8 and 1")
@@ -49,7 +56,7 @@ def balance(
     ):
         raise ValueError("Expected three loads, generation and discharge limit in W")
     output = tuple(w - (pv / 3 if position == 1 else 0) for w in loads)
-    requested = ZERO
+    requested: Phases = ZERO
     if targets is not None:
         if len(targets) != 3 or not all(map(math.isfinite, targets)):
             raise ValueError("Expected three finite AC input setpoints")
@@ -72,7 +79,11 @@ def balance(
 class QuattroBank:
     """Hold the most recent complete set until the lab's five-second timeout."""
 
-    def __init__(self, soc=100, priority="mppt"):
+    commands: list[tuple[int, Phases]]
+    pending: dict[str, tuple[int, float]]
+    charge_limit: float
+
+    def __init__(self, soc: float = 100, priority: str = "mppt") -> None:
         if type(soc) not in (int, float) or not 20 <= soc <= 100:
             raise ValueError("Expected initial SOC from 20 to 100%")
         if priority not in ("mppt", "ac"):
@@ -88,10 +99,10 @@ class QuattroBank:
         self.active = False
 
     @property
-    def soc(self):
+    def soc(self) -> float:
         return self.energy_ws * 100 / CAPACITY_WS
 
-    def receive(self, tick, path, value):
+    def receive(self, tick: int, path: str, value: float) -> None:
         self.counts[path] += 1
         if not self.connected:
             return
@@ -104,20 +115,22 @@ class QuattroBank:
 
     def step(
         self,
-        tick,
-        mode,
-        position,
-        loads,
-        pv,
+        tick: int,
+        mode: int,
+        position: int,
+        loads: Phases,
+        pv: float,
         *,
-        ccl=0,
-        dcl=DISCHARGE_A,
-        mppt=0,
-        connected=True,
-        eta=ETA,
-    ):
+        ccl: float | None = 0,
+        dcl: float | None = DISCHARGE_A,
+        mppt: float | None = 0,
+        connected: bool = True,
+        eta: float = ETA,
+    ) -> Flow:
         if type(connected) is not bool or any(
-            type(w) not in (int, float) or not math.isfinite(w) or w < 0
+            (type(w) is not int and type(w) is not float)
+            or not math.isfinite(w)
+            or w < 0
             for w in (ccl, dcl, mppt)
         ):
             raise ValueError("Invalid BMS or MPPT input")
@@ -135,9 +148,11 @@ class QuattroBank:
         if self.active:
             targets = self.commands[-1][1]
             self.active_ticks += 1
+        assert dcl is not None
         self.discharge_limit = min(
             DC_V * min(dcl, DISCHARGE_A), max(0, self.energy_ws - 0.2 * CAPACITY_WS)
         )
+        assert ccl is not None and mppt is not None
         self.charge_limit = min(DC_V * ccl, max(0, CAPACITY_WS - self.energy_ws))
         flow = balance(
             mode,
@@ -155,7 +170,7 @@ class QuattroBank:
         return flow
 
 
-def summarize(frames):
+def summarize(frames: Sequence[Flow]) -> Row:
     """Integrate one second per frame, keeping net and individual exports separate."""
     return {
         "net_export_wh": round(sum(max(-sum(f.grid), 0) for f in frames) / 3600, 4),

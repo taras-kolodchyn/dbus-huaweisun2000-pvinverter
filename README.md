@@ -1542,7 +1542,7 @@ This procedure is specific to the site above. The [offline report](tools/venus_u
 
 ### Driver coverage and mutation tests
 
-See the [validation history](docs/validation-history.md) for earlier results through `d690eb9`.
+See the [validation history](docs/validation-history.md) for earlier results through `c509772`.
 
 Run these checks from the checkout with the development dependencies installed. The full suite uses loopback sockets for the Smart Dongle emulator. No GX login, inverter address, trial log or Shadow Mode recording is needed.
 
@@ -1561,14 +1561,15 @@ The coverage report combines statements and branches. For separate rates, use `c
 
 The [mutation plan](tools/mutate_driver.py) targets selected comparisons, boundary conditions, signs and multiplications in the driver. It checks each original test module before changing one operator at a time in a temporary copy. A failing test names the detected change in `killed_by`. A broken baseline, collection failure, skip or timeout invalidates the run. Unreviewed survivors cause a nonzero exit. Reviewed equivalents remain in the raw survivor count. The score describes only the selected mutations and cannot establish device safety.
 
-For an optional type check, install `mypy` in the development environment and run the following in Bash. The check permits missing platform bindings on machines without Venus OS.
+### Strict type checks
+
+Run the type checker from the repository root with the development dependencies installed.
 
 ```bash
-python3.12 -m mypy --python-version 3.12 --ignore-missing-imports \
-  --follow-imports=silent --disallow-untyped-defs \
-  src/dbus_huaweisun2000_pvinverter/{main,formatters,polling,pv_metrics,connector_modbus}.py \
-  tools/mutate_driver.py
+python3.12 -m mypy
 ```
+
+The [mypy configuration](pyproject.toml) checks the driver in `src/` and offline utilities in `tools/` in strict mode for Python 3.12. The [local stubs](typings/) describe the subset of PyModbus, D-Bus, GLib and Victron APIs used here. They are for static analysis only and stay outside the driver package. Keep runtime validation for dynamic D-Bus values and recorded JSON. Run the private Venus integration checks when changing the platform bindings.
 
 ### Docker playground
 

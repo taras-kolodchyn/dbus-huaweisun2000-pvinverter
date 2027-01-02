@@ -1,16 +1,24 @@
 """Offline SOC trajectory and cost accounting for the one-second house model."""
 
-from dataclasses import dataclass
+from __future__ import annotations
+
 import json
+from dataclasses import dataclass
 from math import isfinite
+from typing import TYPE_CHECKING
 
 from quattro_balance import CAPACITY_WS, ETA
+
+if TYPE_CHECKING:
+    from pathlib import Path
+    from house_profile import Point
+    from simulation_types import Phases, Row
 
 DAY = 86400
 WEAR = 1.19
 
 
-def number(value):
+def number(value: float) -> bool:
     return type(value) in (int, float) and isfinite(value)
 
 
@@ -25,7 +33,7 @@ class Slot:
 class Schedule:
     """Daily end targets. Times are seconds since synthetic or UTC midnight."""
 
-    def __init__(self, rows, floor):
+    def __init__(self, rows: list[Row] | None, floor: int) -> None:
         if not isinstance(rows, list) or not rows:
             raise ValueError("Expected a nonempty array of dispatch slots")
         self.slots = []
@@ -48,17 +56,26 @@ class Schedule:
             raise ValueError("Dispatch schedule must cover 86400 seconds")
 
     @classmethod
-    def read(cls, path, floor):
+    def read(cls, path: Path, floor: int) -> Schedule:
         return cls(json.loads(path.read_text(encoding="utf-8")), floor)
 
-    def at(self, time):
+    def at(self, time: float) -> tuple[Slot, int]:
         second = int(time) % DAY
         for slot in self.slots:
             if second < slot.end_s:
                 return slot, slot.end_s - second
+        raise ValueError("Schedule does not cover the requested time")
 
 
-def dispatch(x, ws, slot, remaining, pv, charge, discharge):
+def dispatch(
+    x: Point,
+    ws: float,
+    slot: Slot,
+    remaining: int,
+    pv: float,
+    charge: float,
+    discharge: float,
+) -> tuple[float, Phases, float]:
     """Pace towards an end SOC. No battery sales. Surplus solar may overshoot."""
     dc = (CAPACITY_WS * slot.target_soc / 100 - ws) / remaining
     dc = max(-discharge, min(dc, charge))
@@ -71,12 +88,24 @@ def dispatch(x, ws, slot, remaining, pv, charge, discharge):
 
 
 class Bill:
-    def __init__(self):
+    ends: list[Row]
+    topup_wh: float
+    topup: float
+
+    def __init__(self) -> None:
         self.buy = self.sell = self.wear = self.topup = self.topup_wh = 0
         self.error_ws = 0
         self.ends = []
 
-    def tick(self, x, slot, remaining, watts, soc, goal):
+    def tick(
+        self,
+        x: Point,
+        slot: Slot,
+        remaining: int,
+        watts: Row,
+        soc: float,
+        goal: float | None,
+    ) -> None:
         self.buy += watts["grid_import"] * slot.buy / 3600000
         self.sell += watts["export"] * slot.sell / 3600000
         self.wear += watts["discharge"] * WEAR / 3600000
@@ -85,13 +114,13 @@ class Bill:
         if remaining == 1:
             self.ends.append(dict(time=x.time, target_soc=slot.target_soc, soc=soc))
 
-    def match(self, gap_ws, price):
+    def match(self, gap_ws: float, price: float) -> None:
         # Accounting adjustment only. No fictitious power in the energy ledger.
         ac_wh = max(0, gap_ws) / (3600 * ETA)
         self.topup_wh += ac_wh
         self.topup += ac_wh * price / 1000
 
-    def report(self):
+    def report(self) -> Row:
         cost = self.buy - self.sell + self.wear
         return dict(
             import_uah=self.buy,

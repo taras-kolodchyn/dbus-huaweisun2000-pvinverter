@@ -1,14 +1,24 @@
 """Reconstruct common one-second AC-Out inputs from local GX observations."""
 
+from __future__ import annotations
+
+import json
 from collections import Counter
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
-import json
+from typing import TYPE_CHECKING
 
+from energy_totals import Totals  # noqa: E402
 from replay_victron_shadow import Strategy, inputs, number
 from shadow_daily import overlaps_trial
-from simulate_home_day import Config, DAY, PV_RATING_W, profile
+from simulate_home_day import Config, DAY as DAY, PV_RATING_W as PV_RATING_W, profile
 from dbus_huaweisun2000_pvinverter.power_shadow import MAX_AGE, MAX_SKEW
+
+if TYPE_CHECKING:
+    from collections.abc import Iterable, Iterator
+    from typing import Any
+    from ess_site import Point as SitePoint
+    from simulation_types import Phases, Row, ShadowSample, Windows
 
 CHARGE_W = 14000
 DISCHARGE_W = 16000
@@ -23,7 +33,7 @@ class GridReference:
     pv_start: float
     gx_time: float
     seen: float
-    active_in: tuple
+    active_in: Phases
     upstream_w: float
     grid_w: float
 
@@ -31,7 +41,7 @@ class GridReference:
 @dataclass(frozen=True)
 class Point:
     time: float
-    loads: tuple
+    loads: Phases
     pv: float
     mppt: float
     soc: float
@@ -39,21 +49,21 @@ class Point:
     start: bool = False
     grid: bool = True
     position: int = 1
-    outside: tuple = (0, 0, 0)
+    outside: Phases = (0, 0, 0)
     target: int = 50
     measured_grid: float | None = None
     measured_battery: float | None = None
     pair_time: float | None = None
     bms_charge_w: float | None = None
     gx_time: float | None = None
-    ac_flow: tuple | None = None
+    ac_flow: Phases | None = None
     dess_active: int | None = None
     hub_mode: int | None = None
     battery_life: int | None = None
     reference: GridReference | None = None
 
 
-def synthetic(*, start_soc=87):
+def synthetic(*, start_soc: float = 87) -> Iterator[Point]:
     config = Config(
         start_soc=start_soc,
         peak_w=PEAK_W,
@@ -74,7 +84,7 @@ def synthetic(*, start_soc=87):
         )
 
 
-def _read_site(now, sample, row):
+def _read_site(now: float, sample: ShadowSample, row: Row) -> Point | None:
     """Read both signed sides before deciding whether loads can be simulated."""
     pair_time, pv, pair, gx_time, gx, position = sample
     if (
@@ -133,13 +143,18 @@ def _read_site(now, sample, row):
 class GridHistory:
     """Keep the best aligned observation from the preceding distinct poll."""
 
-    def __init__(self):
+    reference: GridReference | None
+    context: tuple[object, ...] | None
+    epoch: tuple[float, float] | None
+    candidate: GridReference | None
+
+    def __init__(self) -> None:
         self.reset()
 
-    def reset(self):
+    def reset(self) -> None:
         self.context = self.epoch = self.candidate = self.reference = None
 
-    def observe(self, point, sample):
+    def observe(self, point: Point, sample: ShadowSample) -> GridReference | None:
         start, _, pair, gx_time, gx, position = sample
         meter = pair["LastUpdateTimestamp"]
         context = (
@@ -177,6 +192,7 @@ class GridHistory:
             incoming = tuple(gx[f"L{i}/InputPower"] for i in (1, 2, 3))
             # Use the signed total. The three phase readings can differ
             # slightly from the meter total due to independent rounding.
+            assert point.measured_grid is not None
             upstream = (
                 point.measured_grid - sum(incoming) + (point.pv if position == 2 else 0)
             )
@@ -192,7 +208,9 @@ class GridHistory:
         return self.reference
 
 
-def reconstruct(now, sample, row, *, history=None):
+def reconstruct(
+    now: float, sample: ShadowSample, row: Row, *, history: Any = None
+) -> Point | None:
     """Record upstream observations separately from accepted load intervals."""
     p = _read_site(now, sample, row)
     if p is None:
@@ -210,20 +228,28 @@ def reconstruct(now, sample, row, *, history=None):
 class Capture:
     """Stream eligible, adjacent intervals without filling missing time."""
 
-    def __init__(self, lines, windows=()):
+    excluded: Totals
+    states: Counter[str]
+    positions: Counter[int]
+    observed: Totals
+    pair: Row | None
+    last: float | None
+    first: float | None
+
+    def __init__(self, lines: Iterable[str], windows: Windows = ()) -> None:
         self.lines = lines
         self.windows = windows
         self.first = self.last = None
         self.samples = self.segments = self.seconds = 0
-        self.excluded = Counter()
+        self.excluded = Totals()
         self.states = Counter()
         self.positions = Counter()
-        self.observed = Counter()
+        self.observed = Totals()
         self.native = Strategy(None, 90)
         self.pair = None
         self.history = GridHistory()
 
-    def decode(self, r):
+    def decode(self, r: Row) -> tuple[Point | None, str]:
         now = r["timestamp"]
         if type(r["version"]) is not int or r["version"] != 1:
             raise ValueError("unknown version")
@@ -264,10 +290,11 @@ class Capture:
             return None, "recovering"
         return (p, "grid") if p else (None, "invalid-site")
 
-    def __iter__(self):
-        previous = held = None
+    def __iter__(self) -> Iterator[Point]:
+        previous: Point | None = None
+        held: Point | None = None
         reason = None
-        cursor = None
+        cursor: float | None = None
         for n, line in enumerate(self.lines, 1):
             try:
                 data = json.loads(line)
@@ -299,6 +326,7 @@ class Capture:
             if self.first is None:
                 self.first = now
             else:
+                assert self.last is not None
                 excluded = None
                 if gap:
                     excluded = "gap"
@@ -321,10 +349,15 @@ class Capture:
                     # reading within that second is only used on the next tick.
                     while cursor + 1 <= now:
                         current = held or previous
+                        assert current is not None
+                        assert (
+                            current.measured_grid is not None
+                            and current.measured_battery is not None
+                        )
                         self.seconds += 1
                         self.segments += int(first_tick)
                         self.positions[current.position] += 1
-                        self.observed.update(
+                        self.observed.add(
                             dict(
                                 pv=current.pv,
                                 mppt=current.mppt,
@@ -347,9 +380,11 @@ class Capture:
         if not self.samples:
             raise ValueError("Empty capture")
         if cursor is not None:
+            assert self.last is not None
             self.excluded["fractional"] += self.last - cursor
 
-    def report(self):
+    def report(self) -> Row:
+        assert self.last is not None and self.first is not None
         span = self.last - self.first
         return dict(
             source="shadow",
@@ -369,12 +404,14 @@ class Capture:
         )
 
 
-def replay_window(points, segment, offset, seconds):
+def replay_window(
+    points: Iterable[Point], segment: int, offset: int, seconds: int
+) -> list[Point]:
     """Select a contiguous grid window. Consume the full file to verify its trailer."""
     if segment < 1 or offset < 0 or seconds < 1:
         raise ValueError("Invalid replay window")
     current = index = 0
-    selected = []
+    selected: list[Point] = []
     for p in points:
         if p.start:
             current += 1
@@ -398,7 +435,7 @@ def replay_window(points, segment, offset, seconds):
     return selected
 
 
-def as_site_input(x):
+def as_site_input(x: Point) -> SitePoint:
     from ess_site import Point as SitePoint
     from quattro_balance import DC_V
 
@@ -409,3 +446,6 @@ def as_site_input(x):
         dcl=DISCHARGE_W / DC_V,
         mppt=x.mppt,
     )
+
+
+Runs = list[list[Point]]

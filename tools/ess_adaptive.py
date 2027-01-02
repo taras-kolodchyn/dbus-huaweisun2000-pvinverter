@@ -1,26 +1,38 @@
 """Opt-in AC-Out experiments. Only past, checked lab observations are used."""
 
+from __future__ import annotations
+
 from collections import deque
 from math import ceil
+from typing import TYPE_CHECKING
 
 from ess_response import identify
+
+if TYPE_CHECKING:
+    from ess_feedback import Feedback
+    from ess_telemetry import Evidence
+    from simulation_types import Phases, Row
 
 
 class ResponseHistory:
     """Bounded direction-specific evidence. A clipped rise cannot prove a rate."""
 
-    def __init__(self, rating):
+    rows: deque[Row]
+    steps: deque[Row]
+    changed: set[str]
+
+    def __init__(self, rating: int) -> None:
         self.rating = rating
         self.reset()
 
-    def reset(self):
+    def reset(self) -> None:
         self.last = -1
         self.rows = deque(maxlen=122)
         self.steps = deque(maxlen=16)
         self.changed = set()
         self.pending = False
 
-    def observe(self, now, pv, available, readback):
+    def observe(self, now: int, pv: float, available: float, readback: int) -> None:
         if self.rows and (
             now != self.last + 1 or available != self.rows[-1]["available_w"]
         ):
@@ -60,7 +72,7 @@ class ResponseHistory:
                 self.changed.discard(direction)
         self.steps.append(step)
 
-    def sent(self, cmd, result):
+    def sent(self, cmd: int | None, result: str) -> None:
         if cmd is None or not self.rows:
             return
         if result != "ack":
@@ -71,12 +83,12 @@ class ResponseHistory:
             self.pending = True
 
     @property
-    def lag(self):
+    def lag(self) -> int:
         return max(
             (max(s["readback_s"], s.get("delay_s", 0)) for s in self.steps), default=0
         )
 
-    def summary(self, direction):
+    def summary(self, direction: str) -> Row:
         steps = [s for s in self.steps if s["direction"] == direction]
         fits = [s for s in steps if s.get("slope_samples", 0) >= 2]
         confidence = "insufficient"
@@ -93,7 +105,7 @@ class ResponseHistory:
         )
 
 
-def reserve(setpoint, load, free, swing, lag):
+def reserve(setpoint: int, load: float, free: float, swing: float, lag: float) -> int:
     """Synthetic PV headroom in W, independent of the actual ESS setpoint."""
     large = min(1500, load * 0.1) if load >= 5000 else 0
     uncertain = min(500, max(200, swing)) if swing >= 100 else 0
@@ -103,11 +115,22 @@ def reserve(setpoint, load, free, swing, lag):
 
 
 def responsive_reserve(
-    original, target, *, soc, free, absorbed, load, swing, stable, lag, rate, pump
-):
+    original: int,
+    target: int,
+    *,
+    soc: float | None,
+    free: float,
+    absorbed: float,
+    load: float,
+    swing: float,
+    stable: int,
+    lag: float,
+    rate: float,
+    pump: bool,
+) -> int:
     """Keep the original margin unless a small load has been steady."""
     if (
-        type(soc) not in (int, float)
+        (type(soc) is not int and type(soc) is not float)
         or not 0 <= soc <= 100
         or stable < 30
         or pump
@@ -124,9 +147,19 @@ def responsive_reserve(
 
 
 class AdaptiveRecovery:
+    window: deque[Phases]
+    loads: deque[int]
+    context: tuple[int, int, int] | None
+    watts: int | None
+
     def __init__(
-        self, rating, responsive=False, gradient=0.5, delay=2, anticipate=False
-    ):
+        self,
+        rating: int,
+        responsive: bool = False,
+        gradient: float = 0.5,
+        delay: int = 2,
+        anticipate: bool = False,
+    ) -> None:
         self.anticipate = anticipate
         self.responsive = responsive
         self.rate = rating * gradient / 100
@@ -136,7 +169,7 @@ class AdaptiveRecovery:
         self.loads = deque(maxlen=6)
         self.reset()
 
-    def reset(self):
+    def reset(self) -> None:
         self.risk = DropRisk() if self.anticipate else None
         self.history.reset()
         self.loads.clear()
@@ -144,7 +177,8 @@ class AdaptiveRecovery:
         self.relaxed = self.steady = False
         self.context = self.watts = None
 
-    def observe(self, now, f, e, readback):
+    def observe(self, now: int, f: Feedback, e: Evidence, readback: int) -> int:
+        assert f.ve is not None
         context = (f.mode, f.setpoint, f.ve.active_input)
         if self.context != context or now != self.history.last + 1:
             self.reset()
@@ -193,7 +227,7 @@ class AdaptiveRecovery:
                 and not pump
                 and e.load_cap_w < 3500
                 and down["confidence"] != "changed"
-                and type(f.soc) in (int, float)
+                and (type(f.soc) is int or type(f.soc) is float)
                 and 0 <= f.soc <= 100
                 and f.battery < -200
                 and max(self.delay, self.history.lag, down["delay_s"] or 0) <= 5
@@ -212,7 +246,7 @@ class AdaptiveRecovery:
                     absorbed = 0
         return max(0, int(e.load_cap_w + absorbed - self.watts))
 
-    def diagnostics(self, reason):
+    def diagnostics(self, reason: str) -> Row:
         return dict(
             reason=reason,
             reserve_w=self.watts,
@@ -223,14 +257,21 @@ class AdaptiveRecovery:
 class DropRisk:
     """Recognize repeated balanced switching edges, without future samples."""
 
-    def __init__(self):
+    previous: Phases | None
+    cycles: deque[int]
+    on: int | None
+    size: float | None
+
+    def __init__(self) -> None:
         self.previous = self.on = self.size = None
         self.cycles = deque(maxlen=2)
         self.drop = self.margin = 0
         self.hold_until = -1
         self.due = False
 
-    def observe(self, now, loads, soc, rate, delay):
+    def observe(
+        self, now: int, loads: Phases, soc: float | None, rate: float, delay: int
+    ) -> int:
         previous, self.previous = self.previous, loads
         self.due = False
         self.margin = 0
@@ -246,7 +287,7 @@ class DropRisk:
                     ):
                         self.cycles.clear()
                     self.on, self.size = now, step
-                elif self.on is not None:
+                elif self.on is not None and self.size is not None:
                     duration = now - self.on
                     if (
                         abs(step + self.size) <= 0.1 * self.size
@@ -256,7 +297,7 @@ class DropRisk:
                     else:
                         self.cycles.clear()
                     self.on = None
-        if self.on is not None:
+        if self.on is not None and self.size is not None:
             age = now - self.on
             if age > 7200 or min(loads) < self.size / 3 - 200:
                 self.on = None
@@ -264,12 +305,12 @@ class DropRisk:
             elif len(self.cycles) == 2 and max(self.cycles) <= 1.1 * min(self.cycles):
                 lead = ceil(self.size / rate + delay + 5)
                 self.due = min(self.cycles) - lead <= age <= max(self.cycles) + 5
-        if self.drop and type(soc) in (int, float) and 95 < soc <= 100:
+        if self.drop and (type(soc) is int or type(soc) is float) and 95 < soc <= 100:
             # A learned window gets a stronger margin than a first-seen load.
             fraction = 0.75 if self.due else 0.35
             # Avoid restarting a delayed inverter ramp on every tiny SOC change.
             self.margin = ceil(self.drop * fraction * (soc - 95) / 5 / 250) * 250
-        if previous and type(soc) in (int, float) and 95 < soc <= 100:
+        if previous and (type(soc) is int or type(soc) is float) and 95 < soc <= 100:
             lost = sum(previous) - sum(loads)
             if lost >= 2400:
                 self.hold_until = now + ceil(lost / rate + delay)

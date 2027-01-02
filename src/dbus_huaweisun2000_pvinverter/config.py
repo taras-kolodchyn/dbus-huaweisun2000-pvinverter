@@ -32,7 +32,7 @@ def _resolve_log_level(value: str) -> int:
     level = logging.getLevelName(value.upper())
     if isinstance(level, int):
         return level
-    return logging.getLevelName(DEFAULT_LOGLEVEL)
+    return logging.INFO
 
 
 LOGGING = _resolve_log_level(os.getenv(ENV_LOGLEVEL, DEFAULT_LOGLEVEL))

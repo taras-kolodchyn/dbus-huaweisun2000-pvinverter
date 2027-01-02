@@ -1,8 +1,11 @@
 """Offline ESS experiment. A single serialized channel on a virtual ms clock."""
 
-from collections import Counter, deque
+from __future__ import annotations
+
 import heapq
 import io
+from collections import Counter, deque
+from typing import TYPE_CHECKING
 
 from simulate_dongle_latency import (
     BLOCK_READ,
@@ -19,6 +22,12 @@ from simulate_smart_dongle import _receive
 from ess_watchdog import ESS_TIMEOUT
 from ess_reconciliation import Intent, Reconciliation
 from dbus_huaweisun2000_pvinverter.power_limiter import PowerLimiter
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
+    from typing import Any
+    from simulation_types import Events, Row
+    from write_budget import WriteBudget
 
 POLICIES = ("fixed-1s", "fixed-5s", "adaptive", "adaptive-blocks")
 DEFAULT_POLICY = "adaptive-blocks"
@@ -55,14 +64,17 @@ class BlockAudit:
     block also checks percent, so only a quiet channel needs a separate poll.
     """
 
+    due: dict[str, int]
+    checked: dict[str, int]
+
     slots = (*BLOCK_INVENTORY, "percent")
 
-    def __init__(self, slot_ms):
+    def __init__(self, slot_ms: int) -> None:
         self.slot_ms = slot_ms
         self.due = {}
         self.checked = {}
 
-    def record(self, kind, sent):
+    def record(self, kind: str, sent: int) -> None:
         if kind in ("limits", "recheck-limits"):
             kind = "percent"
         if kind not in self.slots:
@@ -75,7 +87,7 @@ class BlockAudit:
             for i, key in enumerate(self.slots, 1):
                 self.due[key] = min(self.due[key], sent + i * self.slot_ms)
 
-    def fresh(self, now):
+    def fresh(self, now: int) -> bool:
         return len(self.checked) == len(self.slots) and (
             now - min(self.checked.values()) < AUDIT_MS
         )
@@ -88,20 +100,40 @@ class TimedDongle:
     A session begins with an inventory and an unrestricted synthetic inverter.
     """
 
+    evidence: Reconciliation | None
+    events: Events
+    reads: deque[str]
+    preflight: deque[str]
+    counts: Counter[str]
+    commands: list[tuple[int, int]]
+    trace: list[Row] | None
+    last_request: int | None
+    target: int | None
+    stop_reason: str | None
+    drift: str | None
+    active: Exchange | None
+    pending: Intent | None
+    check: Reconciliation | None
+    recovery: str | None
+    sample_at: int | None
+    power: int | None
+    pair_limit: int | None
+    verify_at: int | None
+
     def __init__(
         self,
-        policy=DEFAULT_POLICY,
-        case="fixed",
-        seed=0,
-        gradient=5,
-        loopback=False,
-        trace=False,
+        policy: str = DEFAULT_POLICY,
+        case: str = "fixed",
+        seed: int = 0,
+        gradient: float = 5,
+        loopback: bool = False,
+        trace: bool = False,
         *,
-        ramp_mode="restart",
-        group_ms=GROUP_MS,
-        block_overhead_ms=0,
-        budget=None,
-    ):
+        ramp_mode: str = "restart",
+        group_ms: int = GROUP_MS,
+        block_overhead_ms: int = 0,
+        budget: WriteBudget | None = None,
+    ) -> None:
         if (
             policy not in POLICIES
             or case not in CASES
@@ -156,21 +188,21 @@ class TimedDongle:
         self.verify_at = self.target = self.last_request = None
         self.device.connect()
 
-    def _reset_audit(self):
+    def _reset_audit(self) -> None:
         self.audit = deque(self.inventory)
         self.periodic = deque(self.config)
         self.block_audit = BlockAudit(self.audit_slot) if self.blocks else None
         self.next_audit = 0
 
-    def close(self):
+    def close(self) -> None:
         self.device.channel.close()
 
     @property
-    def physical_w(self):
+    def physical_w(self) -> float:
         """Only for the independent meter, plant balance and scoring."""
         return self.device.registers.plant.power
 
-    def site_sample(self, stamp, ac_w, solar_floor_w):
+    def site_sample(self, stamp: int, ac_w: float, solar_floor_w: float) -> None:
         """Supply independent lab measurements even when the dongle is down."""
         if self.evidence and not self.stop_reason:
             if type(stamp) is not int or stamp != self.now:
@@ -179,7 +211,7 @@ class TimedDongle:
                 self.evidence.site(stamp, ac_w, solar_floor_w)
 
     @property
-    def observed(self):
+    def observed(self) -> int | None:
         if (
             self.stop_reason
             or self.check
@@ -192,7 +224,7 @@ class TimedDongle:
         return self.expected
 
     @property
-    def state(self):
+    def state(self) -> str:
         if self.stop_reason:
             return self.stop_reason
         if self.check:
@@ -206,7 +238,7 @@ class TimedDongle:
         return "cuts-only" if self.recovery == "matched" else "tracking"
 
     @property
-    def interval(self):
+    def interval(self) -> int:
         if self.check:
             return 1000
         if not self.adaptive:
@@ -223,19 +255,19 @@ class TimedDongle:
             return 1000
         return 5000
 
-    def night(self, active):
+    def night(self, active: bool) -> None:
         if type(active) is not bool:
             raise ValueError("Expected explicit day/night signal")
         self.sleeping = active
         self.target = None
         self.next_poll = self.now
 
-    def load_drop(self):
+    def load_drop(self) -> None:
         self.fast_until = self.now + FAST_WINDOW
         if self.adaptive:
             self.next_poll = self.now
 
-    def accepts(self, watts):
+    def accepts(self, watts: float) -> bool:
         if (
             self.observed is None
             or self.sleeping
@@ -248,7 +280,7 @@ class TimedDongle:
             return False
         return True
 
-    def request(self, watts):
+    def request(self, watts: float) -> bool:
         if not self.accepts(watts):
             return False
         bound = self.pending.target if self.pending else self.expected
@@ -265,7 +297,7 @@ class TimedDongle:
             self._log("group", watts=target, until=self.group_until)
         return True
 
-    def _grouping(self, bound):
+    def _grouping(self, bound: int) -> bool:
         # A burst shares one deadline, anchored to the preceding dispatch.
         # Never extend it on a heartbeat or across a reconnect.
         return (
@@ -276,22 +308,22 @@ class TimedDongle:
             and self.recovery is None
         )
 
-    def _log(self, event, **fields):
+    def _log(self, event: str, **fields: Any) -> None:
         if self.trace is not None:
             self.trace.append(dict(ms=self.now, event=event, **fields))
 
-    def stop(self, reason):
+    def stop(self, reason: str) -> None:
         if self.check and not self.stop_reason:
             self.recovery = reason
         self.stop_reason = self.stop_reason or reason
         self.target = None
         self._log("stop", reason=self.stop_reason)
 
-    def _at(self, when, callback, *args):
+    def _at(self, when: int, callback: Callable[..., Any], *args: Any) -> None:
         self.seq += 1
         heapq.heappush(self.events, (when, self.seq, callback, args))
 
-    def _next(self):
+    def _next(self) -> None:
         if not self.online or self.stop_reason or self.active:
             return
         if self.pending:
@@ -329,16 +361,16 @@ class TimedDongle:
         elif self.now >= self.next_audit:
             self._audit_one()
 
-    def _audit_one(self):
+    def _audit_one(self) -> None:
         if self.block_audit:
             due = self.block_audit.due
-            self._send(min(due, key=due.get))
+            self._send(min(due, key=due.__getitem__))
             return
         self._send(self.periodic[0])
         self.periodic.rotate(-1)
         self.next_audit = self.now + self.audit_slot
 
-    def _dispatch(self):
+    def _dispatch(self) -> None:
         watts, self.target = self.target, None
         if watts is None or self.observed is None or watts == self.expected:
             return
@@ -352,6 +384,7 @@ class TimedDongle:
             self._log("budget-hold", watts=watts)
             self._next()
             return
+        assert self.power is not None
         self.pending = Intent(self.now, self.expected, watts, self.power)
         self.evidence = Reconciliation(
             self.pending, RATING, RATING * self.config["gradient"] / 100000
@@ -361,7 +394,7 @@ class TimedDongle:
         self._at(self.now + CONFIRM, self._deadline, self.pending)
         self._send("urgent" if watts < self.expected else "normal", watts)
 
-    def _send(self, kind, watts=None):
+    def _send(self, kind: str, watts: int | None = None) -> None:
         index = self.counts[kind]
         self.counts[kind] += 1
         delay = latency(self.case, self.seed, RTT_KEYS.get(kind, kind), index)
@@ -376,7 +409,7 @@ class TimedDongle:
         self._at(self.now + delay // 2, self._deliver, op)
         self._at(self.now + READ_TIMEOUT, self._timeout, op)
 
-    def _deliver(self, op):
+    def _deliver(self, op: Exchange) -> None:
         if self.active != op:
             return
         interrupt = (
@@ -411,21 +444,22 @@ class TimedDongle:
                     self.now + RECONCILE_MS
                 ) / 1000 + 10
                 if self.case == "cloud-at-limit":
+                    assert op.watts is not None
                     self.device.registers.inject("sun", max(0, op.watts - 5))
             return
         self._at(op.sent + op.rtt, self._reply, op, reply)
 
-    def _timeout(self, op):
+    def _timeout(self, op: Exchange) -> None:
         if op == self.active and not self.stop_reason:
             self.timeouts += 1
             self._disconnect()
 
-    def _deadline(self, pending):
+    def _deadline(self, pending: Intent) -> None:
         if self.pending is pending and not self.stop_reason:
             self.timeouts += 1
             self._disconnect()
 
-    def _disconnect(self):
+    def _disconnect(self) -> None:
         self._log("disconnect")
         self.preflight.clear()
         self.audit.clear()
@@ -445,7 +479,7 @@ class TimedDongle:
         self.tx = 0
         self._at(self.now + RECONNECT, self._connect)
 
-    def _connect(self):
+    def _connect(self) -> None:
         if self.stop_reason:
             return
         self.device.connect()
@@ -454,7 +488,7 @@ class TimedDongle:
         self._reset_audit()
         self.next_poll = self.now
 
-    def _reply(self, op, frame):
+    def _reply(self, op: Exchange, frame: bytes) -> None:
         if self.active != op or self.epoch != op.epoch:
             self.late += 1
             return
@@ -486,11 +520,11 @@ class TimedDongle:
         if op.kind in WRITE:
             self.verify_at = self.now + 1000
         elif op.kind == "verify":
-            if value != self.pending.target:
+            if self.pending is None or value != self.pending.target:
                 self.stop("foreign-limit")
                 return
             self.confirmed += 1
-            self.expected = value
+            self.expected = self.pending.target
             self.pending = self.evidence = None
             self.reads.clear()
             self.next_poll = self.now
@@ -498,7 +532,9 @@ class TimedDongle:
             if self.blocks and not self._configuration(op, value):
                 return
             if self.blocks:
+                assert isinstance(value, tuple)
                 value = value[1]
+            assert isinstance(value, int)
             if not self.check and value != self.expected:
                 self.stop("foreign-limit")
                 return
@@ -507,9 +543,10 @@ class TimedDongle:
             else:
                 self.pair_limit = value
         elif op.kind == "pv":
+            assert isinstance(value, int)
             self._sample(op.sent, value)
 
-    def _configuration(self, op, value):
+    def _configuration(self, op: Exchange, value: Any) -> bool:
         if op.kind == "control":
             scheduling, _, gradient, timer = value
             fields = dict(scheduling=scheduling, gradient=gradient, timer=timer)
@@ -531,7 +568,7 @@ class TimedDongle:
             self.next_audit = self.now + self.audit_slot
         return True
 
-    def _sample(self, stamp, power):
+    def _sample(self, stamp: int, power: int) -> None:
         if not 0 <= power <= RATING:
             self.stop("invalid-pv")
             return
@@ -557,19 +594,20 @@ class TimedDongle:
             if result != "matched":
                 self.stop(result)
                 return
+            assert self.pair_limit is not None  # matched a numeric target
             self.expected = self.pair_limit
             self.check = self.last_request = self.evidence = None
             self.limiter = PowerLimiter(RATING, ceiling_watts=self.expected)
             self._log("reconciled", watts=self.expected)
 
-    def _expiry(self):
+    def _expiry(self) -> tuple[int | None, str | None]:
         if self.check:
             return self.check.intent.sent + RECONCILE_MS, "ac-unverified"
         if self.last_request is not None:
             return self.last_request + ESS_TIMEOUT * 1000, "ess-timeout"
         return None, None
 
-    def advance(self, until, *, defer_dispatch=False):
+    def advance(self, until: int, *, defer_dispatch: bool = False) -> None:
         """Optionally process external inputs before a simultaneous poll."""
         if type(until) is not int or until < self.now:
             raise ValueError("Expected monotonic integer milliseconds")
@@ -579,7 +617,7 @@ class TimedDongle:
                 callback(*args)
             expiry, reason = self._expiry()
             if not self.stop_reason:
-                if expiry is not None and self.now >= expiry:
+                if expiry is not None and self.now >= expiry and reason is not None:
                     self.stop(reason)
                 if not defer_dispatch or self.now != until:
                     self._next()
@@ -591,7 +629,7 @@ class TimedDongle:
             if not self.stop_reason and expiry is not None:
                 due.append(expiry)
             if self.online and not self.active and not self.stop_reason:
-                if self.pending:
+                if self.pending and self.verify_at is not None:
                     due.append(self.verify_at)
                 else:
                     due.extend((self.next_poll, self.next_audit))
@@ -603,7 +641,7 @@ class TimedDongle:
             self.device.move(end)
             self.now = end
 
-    def summary(self):
+    def summary(self) -> Row:
         limits = [RATING] + [w for _, w in self.commands]
         changes = [b - a for a, b in zip(limits, limits[1:]) if a != b]
         result = dict(

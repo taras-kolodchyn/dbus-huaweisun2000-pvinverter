@@ -1,21 +1,27 @@
 """Independent, timestamped lab measurements for synthetic source recovery."""
 
-from dataclasses import dataclass
+from __future__ import annotations
+
 import math
+from dataclasses import dataclass
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from simulation_types import Phases
 
 # Model tolerances only, in watts. No site settings or I/O.
 AGREEMENT_W = 50
 
 
-def valid(value):
+def valid(value: float) -> bool:
     return type(value) in (float, int) and math.isfinite(value)
 
 
 @dataclass(frozen=True)
 class Evidence:
     meter_tick: int
-    phase_ticks: tuple
-    phases: tuple
+    phase_ticks: tuple[int, ...]
+    phases: Phases
     meter_w: float
     pv_estimate_w: float
     bms_tick: int
@@ -24,7 +30,7 @@ class Evidence:
     mppt_used: float = 0
     mppt_reserve: float = 0
 
-    def issue(self, now, power, rating, *, grid):
+    def issue(self, now: int, power: float, rating: int, *, grid: bool) -> str | None:
         if type(self.bms_tick) is not int or self.bms_tick != now:
             return "stale-bms"
         if not valid(self.charge_w) or self.charge_w < 0:
@@ -71,13 +77,13 @@ class Balance:
     position: int
     ve_tick: int
     battery_tick: int
-    mppt_ticks: tuple
-    active_in: tuple
-    output: tuple
+    mppt_ticks: tuple[int, ...]
+    active_in: Phases
+    output: Phases
     battery_w: float
-    mppt_w: tuple
+    mppt_w: tuple[float, ...]
 
-    def issue(self, now, pv, evidence):
+    def issue(self, now: int, pv: float, evidence: Evidence) -> str | None:
         # Match the isolated Quattro model. No upstream loads or other DC
         # consumers. In position 2 the PV feeds the three inputs equally.
         from quattro_balance import ETA

@@ -1,12 +1,19 @@
 """Offline Venus OS 3.90 ESS scenarios with optional local plant calibration."""
 
+from __future__ import annotations
+
 import argparse
 import csv
 import json
 import math
-from pathlib import Path
 import sys
-from typing import NamedTuple
+from pathlib import Path
+from typing import NamedTuple, TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from collections.abc import Iterator, Sequence
+    from ess_feedback import Feedback
+    from simulation_types import Row
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -15,8 +22,8 @@ from dbus_huaweisun2000_pvinverter.power_limiter import PowerLimiter  # noqa: E4
 
 from ess_feedback import ADAPTIVE_MODES, HOLDS, ResponseGuard  # noqa: E402
 from ess_watchdog import (  # noqa: E402
-    ESS_TIMEOUT,
-    DEVICE_TIMERS,
+    ESS_TIMEOUT as ESS_TIMEOUT,
+    DEVICE_TIMERS as DEVICE_TIMERS,
     Plan,
     Recovery,
     Watchdog,
@@ -36,7 +43,7 @@ SCENARIOS = (
 RAMP_MODES = ("restart", "continue")
 
 
-def ess_request(loads, regulation, max_watts):
+def ess_request(loads: Sequence[int], regulation: str, max_watts: int) -> int:
     """Illustrate a full battery, no other source and symmetric three-phase PV."""
     if len(loads) != 3 or any(type(w) is not int or w < 0 for w in loads):
         raise ValueError("Expected three non-negative whole-watt loads")
@@ -54,18 +61,27 @@ class VenusPlanner:
     timeout blocks new commands for the rest of the run.
     """
 
+    last_request: tuple[int, int] | None
+    last_command: tuple[int, int] | None
+    pending: float | None
+    group_floor: int | None
+    limiter: PowerLimiter | None
+    previous: int | None
+    renew_until: int | None
+    change_until: int | None
+
     def __init__(
         self,
-        max_watts,
-        ceiling_watts,
-        confirmation_seconds=3,
-        device_ttl=10,
+        max_watts: int,
+        ceiling_watts: int,
+        confirmation_seconds: int = 3,
+        device_ttl: int = 10,
         *,
-        release_margin=None,
-        min_interval=3,
-        rise_hold=30,
-        allow_zero=False,
-    ):
+        release_margin: int | None = None,
+        min_interval: int = 3,
+        rise_hold: int | str = 30,
+        allow_zero: bool = False,
+    ) -> None:
         if type(max_watts) is not int or max_watts <= 0:
             raise ValueError("Expected a positive integer rating")
         if type(ceiling_watts) is not int or not 0 <= ceiling_watts <= max_watts:
@@ -84,7 +100,7 @@ class VenusPlanner:
         ):
             raise ValueError("Unsupported rise policy")
         self.adaptive = rise_hold in ADAPTIVE_MODES
-        self.hold = 0 if self.adaptive else rise_hold
+        self.hold = rise_hold if isinstance(rise_hold, int) else 0
         self.guard = ResponseGuard(max_watts, placement=rise_hold == "placement")
         self.limit = ceiling_watts
         self.release_margin = release_margin
@@ -103,7 +119,7 @@ class VenusPlanner:
         self.blocked = False
         self.online = False
 
-    def request(self, watts):
+    def request(self, watts: float) -> bool:
         """Accept every valid SetValue, even when equal to the last readback."""
         if (
             self.blocked
@@ -115,6 +131,7 @@ class VenusPlanner:
         if (
             self.device_ttl == ESS_TIMEOUT
             and self.previous is not None
+            and self.last_command is not None
             and int(watts) < self.last_command[1]
         ):
             # A full 60-second device lease cannot start on a later tick. The
@@ -126,7 +143,7 @@ class VenusPlanner:
         self.pending = watts
         return True
 
-    def _filter(self, now, request):
+    def _filter(self, now: int, request: float | None) -> float | None:
         """Leave room for a burst of tiny decreases without exceeding a request.
 
         Allow up to 0.1% of rating per remaining one-second tick. The normal
@@ -158,7 +175,14 @@ class VenusPlanner:
             self.group_floor = None
         return request
 
-    def tick(self, now, readback_watts, *, feedback=None, power=None):
+    def tick(
+        self,
+        now: int,
+        readback_watts: int | None,
+        *,
+        feedback: Feedback | None = None,
+        power: float | None = None,
+    ) -> Plan:
         request_watts, self.pending = self.pending, None
         self.online = (
             type(readback_watts) is int and 0 <= readback_watts <= self.max_watts
@@ -171,6 +195,7 @@ class VenusPlanner:
             self.guard.reset()
             self.limit = self.ceiling
             return Plan(None, None, "offline")
+        assert readback_watts is not None
         waiting = False
         if self.last_command and readback_watts != self.last_command[1]:
             age = now - self.last_command[0]
@@ -191,7 +216,7 @@ class VenusPlanner:
 
         if self.limiter is None:
             if request_watts is None:
-                if waiting:
+                if waiting and self.last_command is not None:
                     return Plan(self.last_command[1], None, "confirming")
                 return Plan(None, None, "idle")
             # A new call while release is in flight starts a fresh lease. Keep
@@ -233,6 +258,7 @@ class VenusPlanner:
         target = decision.limit_watts
         if waiting:
             return Plan(target, None, "confirming")
+        assert self.change_until is not None and self.renew_until is not None
         state = "coalesced" if coalesced else decision.reason
         command = None
         if (
@@ -278,18 +304,26 @@ class VenusPlanner:
 class Supervisor:
     """Keep the model journal separate from the replaceable ESS planner."""
 
+    policy: Row
+    record: str | None
+    planner: VenusPlanner | None
+    recovery: Recovery | None
+    accepted: float | None
+    deadline: int | None
+    confirmed_at: int | None
+
     def __init__(
         self,
-        device,
-        rating,
-        ceiling,
-        confirmation_seconds,
-        device_ttl=10,
+        device: str,
+        rating: int,
+        ceiling: int,
+        confirmation_seconds: int,
+        device_ttl: int = 10,
         *,
-        release_margin=None,
-        min_interval=3,
-        rise_hold=30,
-    ):
+        release_margin: int | None = None,
+        min_interval: int = 3,
+        rise_hold: int | str = 30,
+    ) -> None:
         self.device = device
         self.ceiling = ceiling
         self.device_ttl = device_ttl
@@ -307,7 +341,16 @@ class Supervisor:
         self.planner.tick(0, ceiling)
         self.record = self.recovery = None
 
-    def tick(self, now, incoming, readback, failure=None, *, feedback=None, power=None):
+    def tick(
+        self,
+        now: int,
+        incoming: int | None,
+        readback: int | None,
+        failure: str | None = None,
+        *,
+        feedback: Feedback | None = None,
+        power: float | None = None,
+    ) -> Plan:
         self.accepted = None
         plan = self._plan(now, incoming, readback, failure, feedback, power)
         if self.accepted is not None:
@@ -327,7 +370,15 @@ class Supervisor:
             self.fallback_state = "pending" if now < self.deadline else "overdue"
         return plan
 
-    def _plan(self, now, incoming, readback, failure, feedback, power):
+    def _plan(
+        self,
+        now: int,
+        incoming: int | None,
+        readback: int | None,
+        failure: str | None,
+        feedback: Feedback | None,
+        power: float | None,
+    ) -> Plan:
         if self.watchdog.tick(now, heartbeat=failure != "hang"):
             self.planner = None
         elif failure == "hang":
@@ -385,20 +436,26 @@ class Supervisor:
 class SimulatedInverter:
     """Hidden plant shared by the CSV scenarios and the private D-Bus service."""
 
+    visible_at: float
+    ramp_start: float
+    expires: float | None
+    power: float
+    available: float
+
     def __init__(
         self,
-        rating,
-        ceiling,
-        available,
-        gradient,
+        rating: int,
+        ceiling: int,
+        available: float,
+        gradient: float,
         *,
-        device_ttl=10,
-        retained_limit=False,
-        readback_delay=1,
-        response_delay=0,
-        recovery_gradient=None,
-        ramp_mode="restart",
-    ):
+        device_ttl: int = 10,
+        retained_limit: bool = False,
+        readback_delay: int = 1,
+        response_delay: float = 0,
+        recovery_gradient: float | None = None,
+        ramp_mode: str = "restart",
+    ) -> None:
         if not 0 <= available <= rating or not 0 < gradient <= 100:
             raise ValueError("Invalid available power or gradient")
         if recovery_gradient is not None and not 0 < recovery_gradient <= 100:
@@ -420,7 +477,7 @@ class SimulatedInverter:
         self.readback_delay = readback_delay
         self.response_delay = response_delay
 
-    def observe(self, second):
+    def observe(self, second: float) -> int:
         # Time passes even when the controller cannot see the device.
         if second == self.expires and not self.retained_limit:
             self.limit = self.visible = self.ceiling
@@ -429,7 +486,7 @@ class SimulatedInverter:
             self.visible = self.limit
         return self.visible
 
-    def dispatch(self, second, command):
+    def dispatch(self, second: float, command: int | None) -> None:
         """Update register state separately from the simulated AC response."""
         if command is not None:
             if self.limit != command:
@@ -446,7 +503,7 @@ class SimulatedInverter:
                     self.ramp_start = second if rising else second + self.response_delay
             self.expires = second + self.device_ttl if self.device_ttl else None
 
-    def advance(self, second, command):
+    def advance(self, second: float, command: int | None) -> None:
         self.dispatch(second, command)
         target = min(self.available, self.limit)
         rate = self.ramp
@@ -476,24 +533,24 @@ class Sample(NamedTuple):
 
 def simulate(
     *,
-    loads=(3000, 4000, 5000),
-    regulation="per-phase",
-    max_watts=30000,
-    ceiling_watts=None,
-    available_watts=12000,
-    gradient=0.5,
-    scenario="silence",
-    ack_delay=0,
-    readback_delay=1,
-    response_delay=0,
-    recovery_gradient=None,
-    ramp_mode="restart",
-    confirmation_seconds=3,
-    retained_limit=False,
-    device_ttl=10,
-    release_margin=None,
-    min_interval=3,
-):
+    loads: Sequence[int] = (3000, 4000, 5000),
+    regulation: str = "per-phase",
+    max_watts: int = 30000,
+    ceiling_watts: int | None = None,
+    available_watts: int = 12000,
+    gradient: float = 0.5,
+    scenario: str = "silence",
+    ack_delay: float = 0,
+    readback_delay: int = 1,
+    response_delay: float = 0,
+    recovery_gradient: float | None = None,
+    ramp_mode: str = "restart",
+    confirmation_seconds: int = 3,
+    retained_limit: bool = False,
+    device_ttl: int = 10,
+    release_margin: int | None = None,
+    min_interval: int = 3,
+) -> Iterator[Sample]:
     """Sample before each command. Readback and physical response can lag."""
     ceiling = max_watts if ceiling_watts is None else ceiling_watts
     supervisor = Supervisor(
@@ -528,7 +585,7 @@ def simulate(
     if scenario == "conflict" and (request >= ceiling or ceiling < 2):
         raise ValueError("Conflict scenario requires a distinct lower ESS limit")
     heartbeats = {0, 5, 10, 15, 20}
-    offline = ()
+    offline: Sequence[int] = ()
     if scenario in ("disconnect", "reboot", "conflict", "hang"):
         heartbeats.update((25, 40))
         if scenario != "hang":
@@ -573,7 +630,7 @@ def simulate(
         inverter.advance(second, None if scenario == "refusal" else plan.command_watts)
 
 
-def add_control_options(parser):
+def add_control_options(parser: argparse.ArgumentParser) -> None:
     parser.add_argument(
         "--confirmation-seconds", type=int, choices=range(1, 6), default=3
     )
@@ -602,7 +659,7 @@ def add_control_options(parser):
     )
 
 
-def main():
+def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--loads", type=int, nargs=3, default=(3000, 4000, 5000))
     parser.add_argument(

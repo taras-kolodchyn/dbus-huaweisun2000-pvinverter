@@ -1,11 +1,18 @@
 """Calibrate a 30 kW offline model from one copied A/B or timer trial."""
 
+from __future__ import annotations
+
 import argparse
 import json
 import math
+import sys
 from pathlib import Path
 from statistics import median
-import sys
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from analyze_ess_trial import Trial
+    from simulation_types import Row
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from analyze_ess_trial import (  # noqa: E402
@@ -18,7 +25,7 @@ from analyze_ess_trial import (  # noqa: E402
 from huawei_ramp import RATING_W, transition  # noqa: E402
 
 
-def _check_pair(trial):
+def _check_pair(trial: Trial) -> None:
     """Cross-check the A/B controller record before inferring a free slope."""
     events = trial.events
     require(
@@ -55,7 +62,7 @@ def _check_pair(trial):
         )
 
 
-def _check_baseline(events, leg, plan, result):
+def _check_baseline(events: list[Row], leg: str, plan: Row, result: Row) -> None:
     baselines = [
         e["samples_W"]
         for e in events
@@ -73,7 +80,9 @@ def _check_baseline(events, leg, plan, result):
     )
 
 
-def _command_window(rows, leg, result, marker):
+def _command_window(
+    rows: list[Row], leg: str, result: Row, marker: Row
+) -> tuple[float, float]:
     target, speed = result["target"], result["gradient"]
     writes = [e for e in rows if "written" in e]
     setup = [(42014, 1)]
@@ -111,7 +120,9 @@ def _command_window(rows, leg, result, marker):
     return dispatch, reset["utc"] - reset["ack_s"]
 
 
-def _check_observations(events, leg, result, stats, dispatch, reset):
+def _check_observations(
+    events: list[Row], leg: str, result: Row, stats: Row, dispatch: float, reset: float
+) -> None:
     (post,) = [e for e in events if e.get("leg") == leg and "after_W" in e]
     require(
         post["after_W"] == result["after_W"]
@@ -140,7 +151,7 @@ def _check_observations(events, leg, result, stats, dispatch, reset):
         previous = end
 
 
-def _leg(result, stats):
+def _leg(result: Row, stats: Row) -> Row:
     initial, target = result["initial_W"], result["target"]
     baseline = result["baseline"]
     tolerance = round(baseline * 0.01)
@@ -187,9 +198,9 @@ def _leg(result, stats):
     )
 
 
-def calibrate(directory):
+def calibrate(directory: Path) -> Row:
     """Return only numerical evidence and controlled diagnostics, never raw logs."""
-    report = dict(rating_W=RATING_W, issues=[], legs={}, timer=None)
+    report: Row = dict(rating_W=RATING_W, issues=[], legs={}, timer=None)
     try:
         trial = read_trial(directory)
         if trial.report["issues"]:
@@ -223,7 +234,12 @@ def calibrate(directory):
     return report
 
 
-def simulation_options(directory, leg, nominal_bound, recovery_gradient):
+def simulation_options(
+    directory: Path,
+    leg: str,
+    nominal_bound: str | None,
+    recovery_gradient: float | None,
+) -> tuple[Row, str, int]:
     """Always refit the source evidence before replay."""
     report = calibrate(directory)
     if report["issues"] or leg not in report["legs"]:
@@ -272,7 +288,7 @@ def simulation_options(directory, leg, nominal_bound, recovery_gradient):
     return options, note, timer_s
 
 
-def main():
+def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("directory", type=Path)
     args = parser.parse_args()

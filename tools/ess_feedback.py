@@ -1,7 +1,15 @@
 """Grid-only sensitivity study. No I/O, device access or hardware defaults."""
 
+from __future__ import annotations
+
 from collections import deque
 from dataclasses import dataclass
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from ess_forecast import PowerForecast
+    from quattro_balance import Flow
+    from simulation_types import Phases, Row
 
 ADAPTIVE_MODES = ("adaptive", "placement")
 HOLDS = (3, 5, 10, 15, 30)
@@ -14,9 +22,9 @@ class VEBus:
 
     second: int
     active_input: int  # zero-based VE.Bus input index
-    active_in: tuple
-    output: tuple
-    targets: tuple
+    active_in: Phases
+    output: Phases
+    targets: Phases
     discharge_limit: float
     charge_limit: float = 0
     mppt: float = 0
@@ -32,7 +40,7 @@ class Feedback:
     mode: int
     pv: float
     available: float  # Known only to the synthetic plant.
-    grid: tuple
+    grid: Phases
     battery: float
     setpoint: int
     grid_connected: bool
@@ -41,8 +49,8 @@ class Feedback:
     soc: float | None = None
     steady_load: bool = False
 
-    def valid(self, now, rating):
-        def finite(w):
+    def valid(self, now: int, rating: int) -> bool:
+        def finite(w: float) -> bool:
             return type(w) in (float, int) and -rating <= w <= rating
 
         return (
@@ -67,11 +75,19 @@ class Feedback:
         )
 
 
-def grid_import(mode, phases):
+def grid_import(mode: int, phases: Phases) -> float:
     return sum(phases) if mode == 1 else 3 * min(phases)
 
 
-def ac_return_cap(sample, now, meter_cap, rating, *, mppt_used=0, charge=0):
+def ac_return_cap(
+    sample: Feedback,
+    now: int,
+    meter_cap: int,
+    rating: int,
+    *,
+    mppt_used: float | None = 0,
+    charge: float | None = 0,
+) -> int | None:
     """Bound PV replacing measured AC-Out inverter supply after grid return.
 
     The meter sees residual demand. Only credit converter output that can be
@@ -116,12 +132,7 @@ def ac_return_cap(sample, now, meter_cap, rating, *, mppt_used=0, charge=0):
     return max(meter_cap, int(sample.pv + (allowed or 0)))
 
 
-def placement_room(sample, room, rating, *, mppt_used=None):
-    """Return a whole-watt bound, or None if the topology cannot be verified."""
-    # The plant imports the planner via simulate_home_day. Keep the optional
-    # simulation dependency out of the base planner's import path.
-    from quattro_balance import balance
-
+def _verified_vebus(sample: Feedback, rating: int) -> VEBus | None:
     if not sample.valid(sample.second, rating):
         return None
     ve = sample.ve
@@ -147,6 +158,20 @@ def placement_room(sample, room, rating, *, mppt_used=None):
             or not all(type(w) in (float, int) and -rating <= w <= rating for w in row)
         ):
             return None
+    return ve
+
+
+def placement_room(
+    sample: Feedback, room: int, rating: int, *, mppt_used: float | None = None
+) -> int | None:
+    """Return a whole-watt bound, or None if the topology cannot be verified."""
+    # The plant imports the planner via simulate_home_day. Keep the optional
+    # simulation dependency out of the base planner's import path.
+    from quattro_balance import balance
+
+    ve = _verified_vebus(sample, rating)
+    if ve is None:
+        return None
 
     # AC-Out includes the balanced PV injection. AC-In 2 is upstream of VE.Bus.
     pv = sample.pv
@@ -155,7 +180,7 @@ def placement_room(sample, room, rating, *, mppt_used=None):
     if min(loads) < 0:
         return None
 
-    def preview(extra):
+    def preview(extra: int) -> Flow:
         return balance(
             sample.mode,
             sample.position,
@@ -202,7 +227,7 @@ def placement_room(sample, room, rating, *, mppt_used=None):
     return low
 
 
-def delay_for(watts):
+def delay_for(watts: float) -> int:
     """Experimental thresholds for sustained discharge under curtailment."""
     for threshold, delay in ((2000, 3), (1000, 5), (500, 10), (200, 15)):
         if watts >= threshold:
@@ -213,7 +238,15 @@ def delay_for(watts):
 class ResponseGuard:
     """Only filter actual ESS requests. The existing planner owns the lease."""
 
-    def __init__(self, rating, *, placement=False):
+    history: deque[tuple[int, int]]
+    context: tuple[object, ...] | None
+    last_tick: int | None
+    last_request: int | None
+    floor: int | None
+    status: Row
+    forecast: PowerForecast | None
+
+    def __init__(self, rating: int, *, placement: bool = False) -> None:
         self.placement = placement
         self.forecast = None
         self.rating = rating
@@ -222,29 +255,18 @@ class ResponseGuard:
         self.reset()
         self.status = {}
 
-    def reset(self):
+    def reset(self) -> None:
         self.history.clear()
         self.last_request = self.floor = None
 
-    def filter(self, now, request, limit, readback, power, sample, waiting):
-        """A reduction wins even if a previous AC response is still in flight."""
-        info = self.status = dict(
-            response="missing",
-            discharge_w=0,
-            hold_s=None,
-            during_ramp=False,
-            action="idle",
+    def _context(self, sample: Feedback, limit: int) -> tuple[object, ...]:
+        context: tuple[object, ...] = (
+            sample.position,
+            sample.mode,
+            sample.setpoint,
+            limit,
         )
-        valid = (
-            isinstance(sample, Feedback)
-            and sample.valid(now, self.rating)
-            and type(power) in (int, float)
-            and power == sample.pv
-        )
-        context = (
-            (sample.position, sample.mode, sample.setpoint, limit) if valid else None
-        )
-        if valid and isinstance(sample.ve, VEBus):
+        if isinstance(sample.ve, VEBus):
             # A different DC budget invalidates evidence from before the change.
             context = (
                 *context,
@@ -259,18 +281,26 @@ class ResponseGuard:
                 ),
                 sample.ve.priority,
             )
-        if self.placement and valid:
+        if self.placement:
             context = (
                 *context,
                 sample.ve.active_input if isinstance(sample.ve, VEBus) else None,
             )
-        if self.last_tick != now - 1 or self.context != context:
-            self.reset()
-        self.context, self.last_tick = context, now
+        return context
+
+    def _room(
+        self,
+        sample: Feedback | None,
+        limit: int,
+        readback: int,
+        power: float | None,
+        waiting: bool,
+    ) -> int:
+        info = self.status
         room = 0
         if waiting or readback != limit:
             info["response"] = "unconfirmed"
-        elif valid:
+        elif sample is not None and power is not None:
             if power > limit:
                 info["response"] = "above-limit"
             elif power == sample.available and power < limit:
@@ -284,12 +314,44 @@ class ResponseGuard:
                 info["discharge_w"] = min(spare, max(0, -sample.battery))
                 grid = grid_import(sample.mode, sample.grid)
                 room = int(min(spare, grid - sample.setpoint, self.rating * 0.02))
-        if self.placement and info["response"] == "settled":
+        if self.placement and sample is not None and info["response"] == "settled":
             bound = placement_room(sample, room, self.rating)
             if bound is None:
                 info.update(response="invalid-placement", discharge_w=0)
             room = bound or 0
             info["placement_room_w"] = room
+        return room
+
+    def filter(
+        self,
+        now: int,
+        request: int | None,
+        limit: int,
+        readback: int,
+        power: float | None,
+        sample: Feedback | None,
+        waiting: bool,
+    ) -> int | None:
+        """A reduction wins even if a previous AC response is still in flight."""
+        info = self.status = dict(
+            response="missing",
+            discharge_w=0,
+            hold_s=None,
+            during_ramp=False,
+            action="idle",
+        )
+        valid = (
+            isinstance(sample, Feedback)
+            and sample.valid(now, self.rating)
+            and type(power) in (int, float)
+            and power == sample.pv
+        )
+        current = sample if valid else None
+        context = self._context(current, limit) if current is not None else None
+        if self.last_tick != now - 1 or self.context != context:
+            self.reset()
+        self.context, self.last_tick = context, now
+        room = self._room(current, limit, readback, power, waiting)
         info["during_ramp"] = request is not None and info["response"] in (
             "above-limit",
             "below-limit",
@@ -306,7 +368,11 @@ class ResponseGuard:
             and request > limit
         ):
             target = request
-            if self.floor is not None and now - self.last_request <= MAX_REQUEST_GAP:
+            if (
+                self.floor is not None
+                and self.last_request is not None
+                and now - self.last_request <= MAX_REQUEST_GAP
+            ):
                 target = min(target, self.floor)
             step = self.forecast.suggest(target, limit)
             if step is not None:
@@ -317,6 +383,19 @@ class ResponseGuard:
             self.reset()
             info["action"] = "no-margin" if info["response"] == "settled" else "wait"
             return None if request is None else limit
+        assert current is not None and context is not None
+        return self._hold(now, request, limit, room, current, context)
+
+    def _hold(
+        self,
+        now: int,
+        request: int | None,
+        limit: int,
+        room: int,
+        sample: Feedback,
+        context: tuple[object, ...],
+    ) -> int | None:
+        info = self.status
         if self.last_request is not None and now - self.last_request > MAX_REQUEST_GAP:
             self.reset()
         if request is not None:
@@ -336,17 +415,30 @@ class ResponseGuard:
         info.update(hold_s=required, action="hold")
         if request is None:
             return None
+        return self._release(request, limit, room, sample, context, now, self.floor)
+
+    def _release(
+        self,
+        request: int,
+        limit: int,
+        room: int,
+        sample: Feedback,
+        context: tuple[object, ...],
+        now: int,
+        floor: int,
+    ) -> int:
+        info = self.status
         for seconds in HOLDS:
             if len(self.history) <= seconds:
                 continue
             window = list(self.history)[-seconds - 1 :]
             if all(delay <= seconds for delay, _ in window):
-                target = self.floor
+                target = floor
                 if self.placement and sample.position == 2 and seconds == 3:
                     # Dampen alternation between small and large upstream
                     # requests. Both requests must authorize a rise and the
                     # latest request is always a hard upper bound.
-                    target = (self.floor + request) // 2
+                    target = (floor + request) // 2
                 allowed = min(target, limit + min(w for _, w in window))
                 # An earlier observation or the ESS request can select a
                 # smaller step. Check that exact step with the current targets.

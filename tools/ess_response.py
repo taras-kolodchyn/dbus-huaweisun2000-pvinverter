@@ -1,17 +1,24 @@
 """Identify isolated power steps from one-second lab traces, without plant settings."""
 
+from __future__ import annotations
+
 import argparse
-from collections import Counter
 import json
+import sys
+from collections import Counter
 from pathlib import Path
 from statistics import median
-import sys
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from collections.abc import Sequence
+    from simulation_types import Row
 
 TOLERANCE = 10  # W
 TIMEOUT = 12  # seconds with confirmed limit and no measurable response
 
 
-def _valid(row, rating):
+def _valid(row: Row, rating: int) -> bool:
     return (
         isinstance(row, dict)
         and type(row.get("t")) is int
@@ -25,13 +32,13 @@ def _valid(row, rating):
     )
 
 
-def _measure(rows, i, rating):
+def _measure(rows: list[Row], i: int, rating: int) -> Row:
     """Observe a command until it settles, is superseded or loses evidence."""
     start = rows[i]
     cmd = start["command_w"]
     result = dict(t=start.get("t"), command_w=cmd)
 
-    def finish(status):
+    def finish(status: str) -> Row:
         return dict(result, status=status)
 
     if (
@@ -60,9 +67,9 @@ def _measure(rows, i, rating):
         or abs(min(start["available_w"], start["readback_w"]) - base) > TOLERANCE
     ):
         return finish("moving-baseline")
-    slopes = []
+    slopes: list[float] = []
 
-    def fit():
+    def fit() -> Row:
         # Exclude the first and last intervals. They can contain a partial
         # second of movement even for a constant slew rate.
         if not slopes or min(slopes) <= TOLERANCE:
@@ -133,7 +140,7 @@ def _measure(rows, i, rating):
     return finish("incomplete")
 
 
-def identify(rows, rating=30000):
+def identify(rows: list[Row], rating: int = 30000) -> Row:
     if type(rating) is not int or rating <= 0:
         raise ValueError("Expected positive rating in W")
     legs = [
@@ -178,7 +185,13 @@ def identify(rows, rating=30000):
     )
 
 
-def calibration_trace(rate=5, delay=2, readback=1, targets=(3000, 12000), stuck=False):
+def calibration_trace(
+    rate: float = 5,
+    delay: float = 2,
+    readback: int = 1,
+    targets: Sequence[int] = (3000, 12000),
+    stuck: bool = False,
+) -> list[Row]:
     """Generate independent steps for offline verification with the hidden plant."""
     from simulate_venus_ess import SimulatedInverter
 

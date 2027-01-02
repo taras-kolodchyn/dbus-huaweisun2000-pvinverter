@@ -1,14 +1,22 @@
 """Rank observed Shadow events and retain only complete private lab windows."""
 
+from __future__ import annotations
+
 import argparse
+import gzip
+import json
+import sys
+import zlib
 from collections import deque
 from dataclasses import dataclass
 from datetime import datetime, timezone
-import gzip
-import json
 from pathlib import Path
-import sys
-import zlib
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from collections.abc import Iterable, Sequence
+    from house_profile import Point
+    from simulation_types import Row
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from house_profile import Capture, CHARGE_W  # noqa: E402
@@ -25,11 +33,11 @@ EVENTS = (
 )
 
 
-def utc(time):
+def utc(time: float) -> str:
     return datetime.fromtimestamp(time, timezone.utc).isoformat()
 
 
-def scores(p, previous):
+def scores(p: Point, previous: Point | None) -> Row:
     """All scores are positive magnitudes. Never infer sun beyond measured PV."""
     result = {"phase_spread_w": max(p.loads) - min(p.loads)}
     if previous is not None:
@@ -54,10 +62,10 @@ def scores(p, previous):
 class Window:
     segment: int
     offset: int
-    points: list
-    ticks: dict
+    points: list[Point]
+    ticks: dict[str, int]
 
-    def report(self):
+    def report(self) -> Row:
         return dict(
             segment=self.segment,
             offset=self.offset,
@@ -69,9 +77,9 @@ class Window:
         )
 
 
-def merge(winners):
+def merge(winners: Iterable[Window]) -> list[Window]:
     """Overlaps share a controller run only within one continuous segment."""
-    windows = []
+    windows: list[Window] = []
     for w in sorted(winners, key=lambda w: (w.segment, w.offset)):
         last = windows[-1] if windows else None
         if (
@@ -87,7 +95,7 @@ def merge(winners):
     return windows
 
 
-def observation(name, score, p, prev):
+def observation(name: str, score: float, p: Point, prev: Point | None) -> Row:
     row = dict(
         score=score,
         time_utc=utc(p.time),
@@ -99,21 +107,32 @@ def observation(name, score, p, prev):
         effective_charge_w=p.charge,
     )
     if name == "pv_ramp_w_s":
+        assert (
+            prev is not None and p.pair_time is not None and prev.pair_time is not None
+        )
         row.update(change_w=p.pv - prev.pv, elapsed_s=p.pair_time - prev.pair_time)
     elif name == "load_drop_w":
+        assert prev is not None
         row["previous_load_w"] = sum(prev.loads)
     return row
 
 
-def select(points, before=60, after=40, events=EVENTS):
+def select(
+    points: Iterable[Point],
+    before: int = 60,
+    after: int = 40,
+    events: Sequence[str] = EVENTS,
+) -> tuple[Row, list[Window]]:
     """Scan through EOF. Memory is bounded by the horizons, not the day length."""
     if any(type(x) is not int or not 10 <= x <= 300 for x in (before, after)):
         raise ValueError("Expected 10 to 300 seconds on each side")
     if not events or set(events) - set(EVENTS):
         raise ValueError("Unknown or empty event selection")
     events = tuple(dict.fromkeys(events))
-    history = deque(maxlen=before + after)
-    observed, selected, winners = {}, {}, {}
+    history: deque[tuple[Point, Row]] = deque(maxlen=before + after)
+    observed: dict[str, Row] = {}
+    selected: dict[str, Row] = {}
+    winners: dict[str, Window] = {}
     previous = None
     segment = offset = eligible = limited = 0
     duration = periods = longest = 0
@@ -168,7 +187,7 @@ def select(points, before=60, after=40, events=EVENTS):
     windows = merge(winners.values())
     categories = {}
     for name in events:
-        entry = dict(observed=observed.get(name), selected=selected.get(name))
+        entry: Row = dict(observed=observed.get(name), selected=selected.get(name))
         if name not in observed:
             entry["status"] = "not-observed"
         elif name not in selected:
@@ -197,7 +216,7 @@ def select(points, before=60, after=40, events=EVENTS):
     )
 
 
-def arguments(parser):
+def arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("capture", type=Path)
     parser.add_argument("--trial-dir", type=Path)
     parser.add_argument("--before", type=int, default=60)
@@ -205,7 +224,7 @@ def arguments(parser):
     parser.add_argument("--event", action="append", choices=EVENTS)
 
 
-def scan(args):
+def scan(args: argparse.Namespace) -> tuple[Row, list[Window]]:
     opener = gzip.open if args.capture.suffix == ".gz" else open
     with opener(args.capture, "rt", encoding="utf-8") as stream:
         profile = Capture(stream, trial_windows(args.trial_dir))
@@ -215,7 +234,7 @@ def scan(args):
         return report, windows
 
 
-def main():
+def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     arguments(parser)
     try:

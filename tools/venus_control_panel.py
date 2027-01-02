@@ -1,18 +1,25 @@
 """Render the Power Control diagnostics as an offline, read-only HTML preview."""
 
+from __future__ import annotations
+
 import argparse
-from html import escape
 import json
+import sys
+from html import escape
 from pathlib import Path
 from string import Template
-import sys
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from collections.abc import Sequence
+    from simulation_types import Row
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent / "src"))
 from dbus_huaweisun2000_pvinverter import power_panel as panel  # noqa: E402
 
 
-def demo(language):
+def demo(language: str) -> Row:
     row = panel.view(
         language=language,
         watts=30000,
@@ -31,7 +38,7 @@ def demo(language):
     return dict(version=1, power_panel=row, limit_present=False, control_enabled=0)
 
 
-def reason_codes(data, row):
+def reason_codes(data: Row, row: Row) -> Sequence[str]:
     # The report describes the driver's capabilities. Never trust capability
     # claims, free text or translations supplied by a saved file.
     codes = list(panel.FIXED)
@@ -53,7 +60,7 @@ def reason_codes(data, row):
     return list(dict.fromkeys(codes))
 
 
-def render(data, *, demonstration=False):
+def render(data: Row, *, demonstration: bool = False) -> str:
     if (
         not isinstance(data, dict)
         or type(data.get("version")) is not int
@@ -66,7 +73,7 @@ def render(data, *, demonstration=False):
     row = data["power_panel"]
     language = panel.gui_language(row.get("Language"))
 
-    def tr(en, uk):
+    def tr(en: str, uk: str) -> str:
         return uk if language == "uk" else en
 
     missing = tr("Unknown", "Невідомо")
@@ -99,7 +106,7 @@ def render(data, *, demonstration=False):
         (tr("Emergency protection", "Аварійний захист"), unknown),
     ]
 
-    def status(label, value):
+    def status(label: str, value: str) -> str:
         colour = "on" if value == enabled else "off" if value == disabled else "check"
         return f'<div><dt>{label}</dt><dd class="{colour}">{value}</dd></div>'
 
@@ -143,7 +150,7 @@ def render(data, *, demonstration=False):
     )
 
 
-def main():
+def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     source = parser.add_mutually_exclusive_group(required=True)
     source.add_argument("--demo", choices=("uk", "en"))

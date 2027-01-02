@@ -1,7 +1,7 @@
 """Compare only user-declared peers during their shared unshaded window."""
 
-from dataclasses import dataclass
 import math
+from dataclasses import dataclass
 from statistics import median
 from typing import Any
 
@@ -21,7 +21,7 @@ class Group:
     window: list[int]
 
 
-def groups(profile: dict) -> list[Group]:
+def groups(profile: dict[str, Any]) -> list[Group]:
     if (
         not isinstance(profile, dict)
         or set(profile) - {"groups", "alarms"}

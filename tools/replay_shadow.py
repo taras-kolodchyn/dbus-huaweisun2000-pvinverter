@@ -1,11 +1,18 @@
 """Replay synchronized PV and three-phase meter CSV samples, positive for import."""
 
+from __future__ import annotations
+
 import argparse
-from contextlib import nullcontext
 import csv
 import math
-from pathlib import Path
 import sys
+from contextlib import nullcontext
+from pathlib import Path
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from collections.abc import Iterable, Iterator
+    from simulation_types import Row
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
@@ -18,17 +25,17 @@ from dbus_huaweisun2000_pvinverter.power_shadow import (  # noqa: E402
 HEADER = "timestamp,pv_w,max_w,device_status,grid_w,l1_w,l2_w,l3_w"
 
 
-def replay(source):
+def replay(source: Iterable[str]) -> Iterator[Row]:
     rows = csv.reader(source)
     if next(rows, None) != HEADER.split(","):
         raise ValueError(f"Expected CSV header {HEADER}")
     model = PowerShadow()
-    previous = 0
+    previous: float = 0
     for row in rows:
         try:
-            stamp, watts, maximum, status, grid, l1, l2, l3 = row
+            stamp, watts, maximum, status, *flows = row
             now = float(stamp)
-            grid, l1, l2, l3 = map(float, (grid, l1, l2, l3))
+            grid, l1, l2, l3 = map(float, flows)
             pv = None
             if watts or maximum or status:
                 if not (watts and maximum and status):
@@ -62,13 +69,15 @@ def replay(source):
             model.reset("meter-only")
             reading = meter_only(meter)
         else:
-            reading = model.update(pv, now, meter, now)
+            result = model.update(pv, now, meter, now)
+            assert result is not None
+            reading = result
         yield {"timestamp": stamp, **reading}
     if not previous:
         raise ValueError("No samples found")
 
 
-def main():
+def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("file", nargs="?", type=Path)
     args = parser.parse_args()

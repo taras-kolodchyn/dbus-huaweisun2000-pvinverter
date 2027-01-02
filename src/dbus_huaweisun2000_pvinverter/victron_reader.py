@@ -1,7 +1,19 @@
 """Bounded, asynchronous reads on the driver's existing GX settings connection."""
 
+from __future__ import annotations
+
 import math
 import time
+from collections.abc import Callable
+from typing import TYPE_CHECKING
+
+from .telemetry import Row
+
+if TYPE_CHECKING:
+    from dbus.bus import BusConnection
+
+Snapshot = tuple[float, Row]
+Requests = dict[str, tuple[str, str]]
 
 PREFIX = "com.victronenergy."
 SYSTEM = {
@@ -49,7 +61,7 @@ FIELDS = (
 )
 
 
-def _number(value):
+def _number(value: object) -> float | None:
     # A Venus invalid value is an empty D-Bus array. Never convert that to zero.
     if (
         not isinstance(value, bool)
@@ -62,7 +74,7 @@ def _number(value):
     return None
 
 
-def _requests(services):
+def _requests(services: Row) -> Requests:
     names = services.get("Names") or ()
     groups = [(PREFIX + "system", SYSTEM), (PREFIX + "settings", SETTINGS)]
     for family, paths in (("battery", BATTERY), ("vebus", VEBUS)):
@@ -83,14 +95,16 @@ def _requests(services):
 class VictronReader:
     """One poll at a time, no introspection, writes, or persistent device cache."""
 
-    def __init__(self, bus, clock=time.monotonic):
+    def __init__(
+        self, bus: BusConnection, clock: Callable[[], float] = time.monotonic
+    ) -> None:
         self.bus = bus
         self.clock = clock
-        self.started = None
-        self.snapshot = None
+        self.started: float | None = None
+        self.snapshot: Snapshot | None = None
         self._batch = 0
 
-    def poll(self, on_result):
+    def poll(self, on_result: Callable[[], None]) -> None:
         now = self.clock()
         if self.started is not None and now - self.started < 2:
             return
@@ -100,7 +114,7 @@ class VictronReader:
         batch = self._batch
         self.started = now
 
-        def finish(data):
+        def finish(data: Row) -> None:
             if 0 <= self.clock() - now <= 2:
                 self.snapshot = (now, {k: _number(v) for k, v in data.items()})
             else:
@@ -108,42 +122,45 @@ class VictronReader:
             self.started = None
             on_result()
 
-        def request(paths, done):
-            data = {}
-
-            def received(key, value):
-                if batch != self._batch or self.started is None or key in data:
-                    return
-                data[key] = value
-                if len(data) == len(paths):
-                    done(data)
-
-            for key, (service, path) in paths.items():
-                interface, method = (
-                    ("org.freedesktop.DBus", "ListNames")
-                    if key == "Names"
-                    else ("com.victronenergy.BusItem", "GetValue")
-                )
-                try:
-                    self.bus.call_async(
-                        service,
-                        path,
-                        interface,
-                        method,
-                        "",
-                        (),
-                        lambda value, k=key: received(k, value),
-                        lambda error, k=key: received(k, None),
-                        timeout=0.8,
-                    )
-                except Exception:
-                    received(key, None)
-
-        request(
+        self._request(
+            batch,
             {
                 "Names": ("org.freedesktop.DBus", "/org/freedesktop/DBus"),
                 "battery": (PREFIX + "system", "/ActiveBmsService"),
                 "vebus": (PREFIX + "system", "/VebusService"),
             },
-            lambda services: request(_requests(services), finish),
+            lambda services: self._request(batch, _requests(services), finish),
         )
+
+    def _request(
+        self, batch: int, paths: Requests, done: Callable[[Row], None]
+    ) -> None:
+        data: Row = {}
+
+        def received(key: str, value: object) -> None:
+            if batch != self._batch or self.started is None or key in data:
+                return
+            data[key] = value
+            if len(data) == len(paths):
+                done(data)
+
+        for key, (service, path) in paths.items():
+            interface, method = (
+                ("org.freedesktop.DBus", "ListNames")
+                if key == "Names"
+                else ("com.victronenergy.BusItem", "GetValue")
+            )
+            try:
+                self.bus.call_async(
+                    service,
+                    path,
+                    interface,
+                    method,
+                    "",
+                    (),
+                    lambda value, k=key: received(k, value),
+                    lambda error, k=key: received(k, None),
+                    timeout=0.8,
+                )
+            except Exception:
+                received(key, None)

@@ -1,15 +1,26 @@
 """Compare offline AC-Out policies on the same synthetic or captured home."""
 
+from __future__ import annotations
+
 import argparse
-from collections import Counter
-from contextlib import ExitStack
 import gzip
 import json
-from pathlib import Path
 import sys
 import zlib
+from collections import Counter
+from contextlib import ExitStack
+from pathlib import Path
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from collections.abc import Iterable
+    from typing import TextIO
+    from house_profile import Point
+    from quattro_balance import Flow
+    from simulation_types import Phases, Row
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+from energy_totals import Totals  # noqa: E402
 from house_profile import (  # noqa: E402
     Capture,
     CHARGE_W,
@@ -28,7 +39,7 @@ from simulate_ac_coupling import INVERTER_W, PHASE_VA, NOMINAL_WH  # noqa: E402
 from simulate_dbus_power_limit import PowerLimitModel, Supply, DIAG  # noqa: E402
 from stress_grid_return import STRATEGIES  # noqa: E402
 
-HOUSE = dict(
+HOUSE: Row = dict(
     huawei_w=PV_RATING_W,
     synthetic_peak_w=PEAK_W,
     quattros=3,
@@ -49,7 +60,7 @@ HOUSE = dict(
 )
 
 
-def house_supply(x, flow, f, charge):
+def house_supply(x: Point, flow: Flow, f: Feedback, charge: float) -> Supply:
     t, pv = f.second, f.pv
     evidence = Evidence(
         t,
@@ -77,9 +88,25 @@ def house_supply(x, flow, f, charge):
 
 
 class Run:
+    hours: dict[int, Totals]
+    energy: Totals
+    peaks: Totals
+    reasons: Counter[str]
+    low: float
+    high: float
+    initial: float | None
+    model: PowerLimitModel | None
+
     def __init__(
-        self, mode, policy, gradient, delay, floor=20, schedule=None, priority="mppt"
-    ):
+        self,
+        mode: int,
+        policy: str,
+        gradient: float,
+        delay: int,
+        floor: int = 20,
+        schedule: Schedule | None = None,
+        priority: str = "mppt",
+    ) -> None:
         self.schedule = schedule
         self.priority = priority
         self.bill = Bill() if schedule else None
@@ -88,7 +115,7 @@ class Run:
         self.policy = policy
         self.gradient = gradient
         self.delay = delay
-        self.energy = Counter()
+        self.energy = Totals()
         self.hours = {}
         self.counts = Counter(
             segments=0, grid_s=0, island_s=0, commands=0, predictions=0
@@ -97,14 +124,14 @@ class Run:
             self.counts["relaxed_s"] = 0
         if policy == "anticipate":
             self.counts.update(risk_s=0, predicted_stop_s=0, max_drop_estimate_w=0)
-        self.peaks = Counter()
+        self.peaks = Totals()
         self.reasons = Counter()
         self.low = 100
         self.high = 0
         self.initial = None
         self.model = None
 
-    def start(self, x):
+    def start(self, x: Point) -> None:
         self.model = None
         self.soc = x.soc
         self.ws = self.soc * CAPACITY_WS / 100
@@ -114,8 +141,17 @@ class Run:
         self.low = min(self.low, x.soc)
         self.high = max(self.high, x.soc)
 
-    def control(self, x, flow, pv, charge, discharge, targets):
+    def control(
+        self,
+        x: Point,
+        flow: Flow,
+        pv: float,
+        charge: float,
+        discharge: float,
+        targets: Phases,
+    ) -> int | None:
         model = self.model
+        assert model is not None
         t = model.second + 1
         ve = VEBus(
             t,
@@ -143,6 +179,7 @@ class Run:
             self.soc,
         )
         supply = house_supply(x, flow, f, charge)
+        assert supply.evidence is not None
         if x.grid and t % HOUSE["request_period_s"] == 1:
             # Common proposal schedule. Each simulated bank supplies its own CCL.
             model.request(
@@ -164,7 +201,7 @@ class Run:
             raise ValueError(
                 f"Invalid modeled observation at {x.time}: {p[DIAG+'Evidence']}"
             )
-        cmd = p[DIAG + "CommandWatts"]
+        cmd: int | None = p[DIAG + "CommandWatts"]
         if cmd is not None:
             self.counts["commands"] += 1
             if cmd > p[DIAG + "ReadbackWatts"]:
@@ -177,8 +214,10 @@ class Run:
                     raise ValueError(f"Unrequested model rise at {x.time}")
         self.counts["predictions"] += int(model.prediction is not None)
         if self.policy in ("responsive", "anticipate"):
+            assert model.adaptive is not None
             self.counts["relaxed_s"] += int(model.adaptive.relaxed)
         if self.policy == "anticipate":
+            assert model.adaptive is not None and model.adaptive.risk is not None
             risk = model.adaptive.risk
             self.counts["risk_s"] += int(risk.margin > 0)
             self.counts["predicted_stop_s"] += int(risk.due)
@@ -189,7 +228,7 @@ class Run:
             self.reasons[p[DIAG + "ForecastReason"]] += 1
         return cmd
 
-    def step(self, x, trace):
+    def step(self, x: Point, trace: TextIO | None) -> None:
         if x.start or self.initial is None:
             self.start(x)
         if x.grid and not x.pv:
@@ -220,7 +259,7 @@ class Run:
             DC_V * DISCHARGE_A,
             max(0, self.ws - CAPACITY_WS * self.floor / 100),
         )
-        targets = (
+        targets: Phases = (
             ((x.target + HOUSE["input_margin_w"]) / 3,) * 3 if x.grid else (0,) * 3
         )
         goal = None
@@ -256,7 +295,8 @@ class Run:
             tuple(a + b for a, b in zip(flow.grid, x.outside)) if x.grid else (0,) * 3
         )
         net = sum(phases)
-        unmet = excess = 0
+        unmet: float = 0
+        excess: float = 0
         if not x.grid:
             unmet = sum(max(0, w) for w in flow.grid)
             excess = sum(max(0, -w) for w in flow.grid)
@@ -294,12 +334,12 @@ class Run:
             watts[f"l{i}_export"] = max(0, -w)
         if self.bill:
             self.bill.tick(x, slot, remaining, watts, self.soc, goal)
-        self.energy.update(watts)
+        self.energy.add(watts)
         hour = int(x.time // 3600) * 3600
         if hour not in self.hours:
-            self.hours[hour] = Counter()
+            self.hours[hour] = Totals()
         bucket = self.hours[hour]
-        bucket.update(watts)
+        bucket.add(watts)
         bucket["seconds"] += 1
         bucket["soc_end"] = self.soc
         for k, w in (
@@ -334,7 +374,11 @@ class Run:
             if self.bill:
                 row.update(goal_dc_w=goal, target_soc=slot.target_soc)
             if self.policy == "anticipate":
-                risk = self.model.adaptive.risk if self.model else None
+                risk = (
+                    self.model.adaptive.risk
+                    if self.model and self.model.adaptive
+                    else None
+                )
                 row.update(
                     drop_estimate_w=risk.drop if risk else 0,
                     predicted_stop=risk.due if risk else False,
@@ -342,7 +386,7 @@ class Run:
                 )
             print(json.dumps(row, allow_nan=False), file=trace)
 
-    def report(self):
+    def report(self) -> Row:
         if self.initial is None:
             return dict(grid_s=0, island_s=0, segments=0, available=False)
         return dict(
@@ -369,20 +413,22 @@ class Run:
 
 
 def study(
-    points,
-    gradient=0.5,
-    delay=2,
-    trace=None,
+    points: Iterable[Point],
+    gradient: float = 0.5,
+    delay: int = 2,
+    trace: TextIO | None = None,
     *,
-    responsive=False,
-    floor=20,
-    anticipate=False,
-    schedule=None,
-    priority="mppt",
-):
+    responsive: bool = False,
+    floor: int = 20,
+    anticipate: bool = False,
+    schedule: Schedule | None = None,
+    priority: str = "mppt",
+) -> Row:
     if type(floor) not in (int, float) or not 5 <= floor <= 100:
         raise ValueError("Expected a modeled SOC floor of 5 to 100 percent")
-    policies = (*STRATEGIES, "responsive") if responsive else STRATEGIES
+    policies: tuple[str, ...] = (
+        (*STRATEGIES, "responsive") if responsive else STRATEGIES
+    )
     if anticipate:
         policies = ("responsive", "anticipate")
     if priority not in ("mppt", "ac"):
@@ -398,11 +444,12 @@ def study(
     }
     all_runs = [r for group in runs.values() for r in group.values()]
 
-    def match_ends(last):
+    def match_ends(last: float | None) -> None:
         if schedule and last is not None:
             price = schedule.at(last)[0].buy
             highest = max(r.ws for r in all_runs)
             for run in all_runs:
+                assert run.bill is not None
                 run.bill.match(highest - run.ws, price)
 
     last = None
@@ -419,7 +466,7 @@ def study(
     }
 
 
-def main():
+def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     source = parser.add_mutually_exclusive_group(required=True)
     source.add_argument("capture", type=Path, nargs="?")
@@ -444,7 +491,7 @@ def main():
                 lines = stack.enter_context(
                     opener(args.capture, "rt", encoding="utf-8")
                 )
-                points = Capture(lines, trial_windows(args.trial_dir))
+                points: Iterable[Point] = Capture(lines, trial_windows(args.trial_dir))
             else:
                 points = synthetic()
             trace = (
@@ -466,7 +513,7 @@ def main():
             )
             report = (
                 points.report()
-                if args.capture
+                if isinstance(points, Capture)
                 else dict(source="synthetic", span_s=DAY, compared_s=DAY)
             )
             report["trial_log_supplied"] = bool(args.trial_dir)

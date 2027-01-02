@@ -1,13 +1,20 @@
 """Compare two saved extended Shadow captures, without connecting to a GX."""
 
+from __future__ import annotations
+
 import argparse
-from collections import Counter
 import gzip
 import json
 import math
-from pathlib import Path
 import sys
 import zlib
+from collections import Counter
+from pathlib import Path
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from collections.abc import Iterable
+    from simulation_types import Row, ShadowSample, Windows
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from replay_victron_shadow import Strategy, inputs, number  # noqa: E402
@@ -18,15 +25,19 @@ from shadow_quality import Quality, Timing  # noqa: E402
 class Pairs:
     """A newer GX sample does not make a second independent Huawei poll."""
 
-    def __init__(self):
+    spans: list[float]
+    identity: tuple[float, float] | None
+    data: Row | None
+
+    def __init__(self) -> None:
         self.spans = []
         self.legacy = self.invalid = self.reused = self.conflicts = self.raises = 0
         self.reset()
 
-    def reset(self):
+    def reset(self) -> None:
         self.identity = self.data = self.limit = None
 
-    def add(self, s, sample):
+    def add(self, s: Row, sample: ShadowSample | None) -> None:
         if s.get("State") != "active":
             self.reset()
             return
@@ -65,7 +76,7 @@ class Pairs:
             self.spans.append(max(start, meter, gx) - min(start, meter, gx))
         self.limit = limit
 
-    def report(self):
+    def report(self) -> Row:
         spans = sorted(self.spans)
         return dict(
             pairs=len(spans),
@@ -86,11 +97,13 @@ class Pairs:
         )
 
 
-def pct(a, b):
+def pct(a: float, b: float) -> float | None:
     return 100 * a / b if b else None
 
 
-def cached_in_trial(windows, now, record, sample):
+def cached_in_trial(
+    windows: Windows, now: float, record: Row, sample: ShadowSample | None
+) -> bool:
     # inputs() rejects torn and stale records before exposing their epochs.
     # Keep these out of statistics when they still reference a trial poll.
     shadow = record.get("shadow", {})
@@ -113,17 +126,19 @@ def cached_in_trial(windows, now, record, sample):
     )
 
 
-def summarize(lines, windows=()):
+def summarize(lines: Iterable[str], windows: Windows = ()) -> Row:
     quality = Quality()
     native = Strategy(None, 90)
     activity = {
         mode: {key: Timing() for key in ("pv", "meter", "gx")}
         for mode in ("generating", "idle")
     }
-    counts = Counter()
+    counts: Counter[str] = Counter()
     pairs = Pairs()
     previous = first = last = None
-    generating = comparable = gap_s = 0
+    generating: float = 0
+    comparable: float = 0
+    gap_s: float = 0
     excluded = cached = outages = 0
     for n, line in enumerate(lines, 1):
         try:
@@ -184,7 +199,7 @@ def summarize(lines, windows=()):
             previous = mode
         except (AttributeError, KeyError, ValueError, TypeError, OverflowError) as e:
             raise ValueError(f"Invalid capture at line {n}") from e
-    if first is None:
+    if first is None or last is None:
         raise ValueError("Empty capture")
     overlap = sum(
         max(0, min(hi if hi is not None else last, last) - max(lo, first))
@@ -216,17 +231,22 @@ def summarize(lines, windows=()):
     )
 
 
-def compare(a, b):
-    def delta(key):
+def compare(a: Row, b: Row) -> Row:
+    def delta(key: str) -> float | None:
         if a[key] is not None and b[key] is not None:
-            return round(b[key] - a[key], 5)
+            difference: float = round(b[key] - a[key], 5)
+            return difference
+        return None
 
-    def count_change(category, key):
+    def count_change(category: str, key: str) -> int | None:
         # An idle-only prefix cannot show an improvement in error counts.
         if a["match_pct"] is not None and b["match_pct"] is not None:
-            return b["quality"][category].get(key, 0) - a["quality"][category].get(
-                key, 0
-            )
+            change: int = b["quality"][category].get(key, 0) - a["quality"][
+                category
+            ].get(key, 0)
+
+            return change
+        return None
 
     precise = b["precision"]
     q = b["quality"] or {}
@@ -243,10 +263,10 @@ def compare(a, b):
             for x in (a, b)
         )
     )
+    coverage_delta = delta("coverage_pct")
     checks = dict(
         full_comparison=sufficient,
-        coverage_preserved=delta("coverage_pct") is not None
-        and delta("coverage_pct") >= 0,
+        coverage_preserved=coverage_delta is not None and coverage_delta >= 0,
         no_extra_gaps=b["gap_s"] <= a["gap_s"],
         no_extra_unknown=b["activity_rows"].get("unknown", 0)
         <= a["activity_rows"].get("unknown", 0),
@@ -283,14 +303,14 @@ def compare(a, b):
     )
 
 
-def load_capture(path, trial):
+def load_capture(path: Path, trial: Path | None) -> Row:
     with (gzip.open if path.suffix == ".gz" else open)(
         path, "rt", encoding="utf-8"
     ) as f:
         return summarize(f, trial_windows(trial))
 
 
-def main():
+def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     for key in ("previous", "current"):
         parser.add_argument(key, type=Path)

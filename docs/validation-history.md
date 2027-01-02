@@ -1,6 +1,46 @@
-# Driver validation history through d690eb9
+# Driver validation history through c509772
 
 This archive preserves the results previously reported in [PR #12](https://github.com/taras-kolodchyn/dbus-huaweisun2000-pvinverter/pull/12). Counts and scenarios refer to the named revisions. Older tests include controls that have since been removed. Simulations describe offline behavior only. See the [local checks](../README.md#driver-coverage-and-mutation-tests) for the current procedure.
+
+## Load drops · c509772
+
+**2,412 local tests passed** (+16). Black, Flake8, mypy, [CI](https://github.com/taras-kolodchyn/dbus-huaweisun2000-pvinverter/actions/runs/53198310957) and [CodeQL](https://github.com/taras-kolodchyn/dbus-huaweisun2000-pvinverter/actions/runs/53198305089) passed.
+
+Discharge, export and load-drop peaks fell in 281 of 520 runs vs 3c5fbc1 and tied in 239. Write counts matched. After selection, 213 improved and 307 tied.
+
+3c5fbc1 · 2,396 tests · [CI](https://github.com/taras-kolodchyn/dbus-huaweisun2000-pvinverter/actions/runs/53195449148) · [CodeQL](https://github.com/taras-kolodchyn/dbus-huaweisun2000-pvinverter/actions/runs/53195444657)
+
+145462f · 2,382 tests · [CI](https://github.com/taras-kolodchyn/dbus-huaweisun2000-pvinverter/actions/runs/53192782132) · [CodeQL](https://github.com/taras-kolodchyn/dbus-huaweisun2000-pvinverter/actions/runs/53192778235)
+
+7879bdb · 2,358 tests · [CI](https://github.com/taras-kolodchyn/dbus-huaweisun2000-pvinverter/actions/runs/53186483334) · [CodeQL](https://github.com/taras-kolodchyn/dbus-huaweisun2000-pvinverter/actions/runs/53186478149)
+
+03c8ffb · 2,345 tests · [CI](https://github.com/taras-kolodchyn/dbus-huaweisun2000-pvinverter/actions/runs/53182792775) · [CodeQL](https://github.com/taras-kolodchyn/dbus-huaweisun2000-pvinverter/actions/runs/53182789126)
+
+## [Battery discharge and write budgets](https://github.com/taras-kolodchyn/dbus-huaweisun2000-pvinverter/commit/87c857dd068876f791c1d35382ed5b77a3ecd38e) · 87c857d
+
+2,319 tests, 40 cases and three 25 h runs. [CI](https://github.com/taras-kolodchyn/dbus-huaweisun2000-pvinverter/actions/runs/53180718392) and [CodeQL](https://github.com/taras-kolodchyn/dbus-huaweisun2000-pvinverter/actions/runs/53180713687) passed.
+
+## [String health and write budget tests](https://github.com/taras-kolodchyn/dbus-huaweisun2000-pvinverter/commit/10e7627fb122621d210266c38e30a97167e3c1f0) · 10e7627
+
+2,281 tests, 99.24% driver statements, 97.82% branches, 98/99 mutations (one equivalent). [CI](https://github.com/taras-kolodchyn/dbus-huaweisun2000-pvinverter/actions/runs/53178387437) and [CodeQL](https://github.com/taras-kolodchyn/dbus-huaweisun2000-pvinverter/actions/runs/53178381411) passed. [Original comparison](https://github.com/taras-kolodchyn/dbus-huaweisun2000-pvinverter/blob/10e7627fb122621d210266c38e30a97167e3c1f0/docs/write-budget.md) includes kcbam f8480a6.
+
+## [Driver refactor and mutation tests](https://github.com/taras-kolodchyn/dbus-huaweisun2000-pvinverter/commit/a37335a11070abef093bfd88b214d7155e50d19b) · a37335a
+
+Polling state, measurement calculations and display formatting now live in separate modules. The D-Bus constructor went from 215 to 52 lines. A failed publication no longer advances the committed `/UpdateIndex`. A mismatched Modbus reply invalidates the sample even when cached energy is available. Regression tests cover retries, missing values, index rollover, reconnects and recovery of the read-only panel.
+
+**Local checks on Python 3.15.3.** Both runs used `coverage run --branch --source=src` on the driver, excluding tools and tests. [Reproduction steps](https://github.com/taras-kolodchyn/dbus-huaweisun2000-pvinverter/blob/a37335a11070abef093bfd88b214d7155e50d19b/README.md#driver-coverage-and-mutation-tests).
+
+| Metric | d690eb9 | a37335a |
+|---|---:|---:|
+| Tests passed | 2,149 | 2,213 (+64) |
+| Statements | 2,336/2,534 (92.19%) | 2,489/2,511 (99.12%) |
+| Branches | 708/794 (89.17%) | 759/778 (97.56%) |
+
+**[Mutation testing](https://github.com/taras-kolodchyn/dbus-huaweisun2000-pvinverter/blob/a37335a11070abef093bfd88b214d7155e50d19b/tools/mutate_driver.py).** Tests detected 98/99 changes (98.99%) across 17 selected functions in nine modules. The one survivor changed `current > 0` to `current >= 0` in `pv_summary`. For finite voltages, including zero current adds zero to both sums. This reviewed equivalent stays in the denominator. No unreviewed survivors. These offline checks cannot establish hardware safety.
+
+Black, Flake8, `git diff --check` and the PyModbus 2.5.3 TCP loopback test passed. mypy passed for five driver modules and the mutation runner targeting Python 3.12 with missing platform imports allowed.
+
+**GitHub checks.** [Python CI](https://github.com/taras-kolodchyn/dbus-huaweisun2000-pvinverter/actions/runs/53174294844) passed on Python 3.12.16 with 2,213 tests, dependency audit, lint, PyModbus TCP, install/uninstall and Docker Compose. The 23 driver modules listed in the CI report covered 2,503/2,522 statements (99.25%). CI uses `--cov=.` and omits the unexecuted driver `__main__.py` from that subtotal. [CodeQL](https://github.com/taras-kolodchyn/dbus-huaweisun2000-pvinverter/actions/runs/53174291760) passed for Python and Actions.
 
 ## Rolling house replay
 

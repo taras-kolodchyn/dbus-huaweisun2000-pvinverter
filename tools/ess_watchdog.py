@@ -1,7 +1,13 @@
 """Offline recovery model. All inputs are supplied by the simulation clock."""
 
+from __future__ import annotations
+
 import json
-from typing import NamedTuple
+from typing import NamedTuple, TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from typing import Any
+    from simulation_types import Row
 
 ESS_TIMEOUT = 60
 TIMER_MODES = ("write", "read", "disconnect", "retain")
@@ -16,7 +22,7 @@ class Plan(NamedTuple):
     state: str
 
 
-def validate_timer(seconds, *, allow_zero=False):
+def validate_timer(seconds: int, *, allow_zero: bool = False) -> int:
     if type(seconds) is not int or (
         seconds not in DEVICE_TIMERS and not (allow_zero and seconds == 0)
     ):
@@ -24,18 +30,18 @@ def validate_timer(seconds, *, allow_zero=False):
     return seconds
 
 
-def observation_seconds(timer):
+def observation_seconds(timer: int) -> int:
     return max(120, validate_timer(timer) + 30)
 
 
 class Watchdog:
     """Independent clock. Missing driver heartbeats latch a takeover."""
 
-    def __init__(self, now=0):
+    def __init__(self, now: int = 0) -> None:
         self.last = now
         self.takeover = False
 
-    def tick(self, now, heartbeat):
+    def tick(self, now: int, heartbeat: bool) -> bool:
         # A late heartbeat cannot revive the old owner after three missed ticks.
         if now < self.last or now > self.last + 3:
             self.takeover = True
@@ -52,10 +58,20 @@ class Recovery:
     replacement of the controller. No hardware calls are available here.
     """
 
+    action: tuple[str, int] | None
+    last_sample: tuple[int, Row] | None
+
     @staticmethod
     def checkpoint(
-        device, ceiling, limit, now, device_ttl=10, *, trial=False, allow_zero=False
-    ):
+        device: str,
+        ceiling: int,
+        limit: int,
+        now: int,
+        device_ttl: int = 10,
+        *,
+        trial: bool = False,
+        allow_zero: bool = False,
+    ) -> str:
         original = TRIAL_ORIGINAL if trial else {"40126": ceiling}
         return json.dumps(
             dict(
@@ -70,15 +86,15 @@ class Recovery:
 
     def __init__(
         self,
-        record,
-        device,
-        ceiling,
-        confirmation_seconds=3,
-        device_ttl=10,
+        record: str | None,
+        device: str,
+        ceiling: int,
+        confirmation_seconds: int = 3,
+        device_ttl: int = 10,
         *,
-        trial=False,
-        allow_zero=False,
-    ):
+        trial: bool = False,
+        allow_zero: bool = False,
+    ) -> None:
         self.record = record
         self.grace = confirmation_seconds
         self.last_sample = None
@@ -94,6 +110,8 @@ class Recovery:
         )
         original = TRIAL_ORIGINAL if trial else {"40126": ceiling}
         try:
+            if record is None:
+                raise ValueError("Missing checkpoint")
             entry = json.loads(record)
             cap = entry["limit"]
             sent = entry["sent"]
@@ -134,7 +152,7 @@ class Recovery:
         except (KeyError, TypeError, ValueError):
             return
 
-    def _valid(self, now, values):
+    def _valid(self, now: int, values: Row) -> bool:
         if not (
             isinstance(values, dict)
             and values.keys() == self.original.keys()
@@ -158,7 +176,7 @@ class Recovery:
                 previous, earliest = released, index
         return values in self.states[earliest:]
 
-    def tick(self, now, observed):
+    def tick(self, now: int, observed: Any) -> Plan:
         self.action = None
         if self.record is None and not self.blocked:
             return Plan(None, None, "restored")

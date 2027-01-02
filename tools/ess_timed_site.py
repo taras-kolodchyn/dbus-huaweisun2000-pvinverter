@@ -1,8 +1,17 @@
 """Adapter between private ESS D-Bus ticks and a serialized synthetic dongle."""
 
+from __future__ import annotations
+
+from typing import TYPE_CHECKING
+
 from ess_dongle import TimedDongle, MAX_SAMPLE_AGE
 from ess_ownership import Ownership
 from simulate_dbus_power_limit import DIAG, LIMIT, PHASE_POWERS, RATING
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
+    from typing import Any
+    from simulation_types import Row
 
 INVENTORY_MS = 2000
 
@@ -10,7 +19,13 @@ INVENTORY_MS = 2000
 class TimedModel:
     """Keep independent grid metering alive even during a Huawei outage."""
 
-    def __init__(self, session):
+    last_stamp: int | None
+    pv: Row | None
+    queued: tuple[int, float] | None
+    previous_grid: float | None
+    paths: Row
+
+    def __init__(self, session: TimedDongle) -> None:
         if not isinstance(session, TimedDongle):
             raise ValueError("Expected the lab's synthetic Smart Dongle")
         self.session = session
@@ -26,7 +41,7 @@ class TimedModel:
             DIAG + "SampleAgeMs": None,
         }
 
-    def request(self, watts, *, sender=None):
+    def request(self, watts: float, *, sender: str | None = None) -> bool:
         if not self.ownership.authorize(sender) or not self.session.accepts(watts):
             return False
         # SetValue is delivered on GLib between simulated seconds. No write
@@ -35,7 +50,7 @@ class TimedModel:
             self.queued = (self.session.epoch, watts)
         return True
 
-    def step(self, *, sample_site):
+    def step(self, *, sample_site: Callable[..., Any]) -> None:
         lab = self.session
         self.second += 1
         if self.ownership.reason:
@@ -57,13 +72,14 @@ class TimedModel:
         lab.advance(lab.now)
         stamp = lab.sample_at
         age = lab.now - stamp if stamp is not None else None
-        if age is None or age > MAX_SAMPLE_AGE:
+        if age is None or age > MAX_SAMPLE_AGE or lab.power is None:
             stamp = None
         self.new_sample = self.second == 0 or self.last_stamp != stamp
         self.last_stamp = stamp
+        assert stamp is None or lab.power is not None
         self.pv = (
             None
-            if stamp is None
+            if stamp is None or lab.power is None
             else {
                 "/Ac/Power": lab.power,
                 "/Ac/MaxPower": RATING,

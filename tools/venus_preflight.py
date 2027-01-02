@@ -1,11 +1,19 @@
 """Compare saved monitoring evidence offline. No GX, inverter or bus connection."""
 
+from __future__ import annotations
+
 import argparse
 import gzip
 import json
-from pathlib import Path
 import sys
 import zlib
+from pathlib import Path
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from collections.abc import Callable, Iterator
+    from typing import Any
+    from simulation_types import Row
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from house_profile import Capture  # noqa: E402
@@ -38,7 +46,7 @@ for i in (1, 2):
     PATHS.update({f"Mppt{i}/{k}": (f"mppt{i}", p) for k, p in gx.MPPT.items()})
 
 
-def inspect(data):
+def inspect(data: Row) -> Row:
     if (
         not isinstance(data, dict)
         or type(data.get("version")) is not int
@@ -58,10 +66,10 @@ def inspect(data):
     checks = {}
     fields = {k: v[k] for k in STATIC}
 
-    def check(k, condition):
+    def check(k: str, condition: object) -> None:
         checks[k] = "unknown" if condition is None else "pass" if condition else "fail"
 
-    def fact(k, predicate):
+    def fact(k: str, predicate: Callable[..., Any]) -> None:
         value = fields[k] = data.get(k)
         check(k, None if value is None else predicate(value))
 
@@ -122,13 +130,13 @@ def inspect(data):
             else None
         ),
     )
-    for k, expected in (
+    for k, expected_state in (
         ("Watchdog", "healthy"),
         ("MeterState", "active"),
         ("Mode", "grid"),
     ):
         value = s.get("Victron/" + k)
-        check(k, None if value is None else value == expected)
+        check(k, None if value is None else value == expected_state)
     sample = None
     now = record.get("timestamp")
     if (
@@ -164,7 +172,7 @@ def inspect(data):
     # Re-evaluate one snapshot. 'recovering' means it passed all checks
     # up to qualification of a second distinct pair, not a control signal.
     valid = False
-    if sample:
+    if sample and now is not None:
         stamp, pv, pair, gt, values, pos = sample
         model = VictronShadow()
         model.observe(stamp, pv, None, pair)
@@ -174,7 +182,7 @@ def inspect(data):
     return dict(fields=fields, checks=checks, missing_paths=missing)
 
 
-def assess(data, before=None):
+def assess(data: Row, before: Row | None = None) -> Row:
     result = inspect(data)
     c = result["checks"]
     changes = {}
@@ -202,7 +210,7 @@ def assess(data, before=None):
     )
 
 
-def main():
+def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     source = parser.add_mutually_exclusive_group(required=True)
     source.add_argument("--snapshot", type=Path)
@@ -215,7 +223,7 @@ def main():
             data = dict(version=1)
             with opener(args.shadow, "rt", encoding="utf-8") as f:
 
-                def lines():
+                def lines() -> Iterator[str]:
                     for line in f:
                         data["shadow"] = json.loads(line)
                         yield line

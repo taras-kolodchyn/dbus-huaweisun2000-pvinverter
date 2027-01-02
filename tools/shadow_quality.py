@@ -1,25 +1,36 @@
 """Streaming quality checks for extended GX traces. All times are capture seconds."""
 
-from collections import Counter
+from __future__ import annotations
+
 import math
+from collections import Counter
+from typing import TYPE_CHECKING
 
 from dbus_huaweisun2000_pvinverter.victron_shadow import GX_MAX_AGE
 
+if TYPE_CHECKING:
+    from typing import TypeGuard
+    from simulation_types import Row
 
-def number(value):
-    return type(value) in (int, float) and math.isfinite(value)
+
+def number(value: object) -> TypeGuard[float]:
+    return (type(value) is int or type(value) is float) and math.isfinite(value)
 
 
 class Timing:
     """Measure observed data age and source cadence, not Modbus round-trip time."""
 
-    def __init__(self):
+    ages: Counter[float]
+    intervals: Counter[float]
+    stamp: float | None
+
+    def __init__(self) -> None:
         self.stamp = None
         self.ages = Counter()
         self.intervals = Counter()
         self.future = self.regressions = self.missing = self.updates = 0
 
-    def add(self, now, stamp, gap):
+    def add(self, now: float, stamp: float | None, gap: bool) -> None:
         if gap:
             self.stamp = None
         if not number(stamp) or stamp <= 0:
@@ -41,8 +52,8 @@ class Timing:
         self.updates += 1
         self.stamp = stamp
 
-    def report(self):
-        def summary(hist):
+    def report(self) -> Row:
+        def summary(hist: Counter[float]) -> Row | None:
             if not hist:
                 return None
             left = math.ceil(0.95 * sum(hist.values()))
@@ -50,6 +61,7 @@ class Timing:
                 left -= hist[value]
                 if left <= 0:
                     return dict(p95=value, maximum=max(hist))
+            return None
 
         return dict(
             updates=self.updates,
@@ -64,16 +76,23 @@ class Timing:
 class Coverage:
     """Only bridge adjacent eligible observations in the same operating context."""
 
-    def __init__(self):
+    last: float | None
+    end: float | None
+    context: tuple[object, ...] | None
+    valid: float
+    longest: float
+
+    def __init__(self) -> None:
         self.last = self.end = self.context = None
         self.valid = self.longest = 0
 
-    def update(self, now, context, gap):
+    def update(self, now: float, context: tuple[object, ...] | None, gap: bool) -> None:
         if self.last is None:
             self.end = now
         elif context is not None and self.context == context and not gap:
             self.valid += now - self.last
         else:
+            assert self.end is not None
             self.longest = max(self.longest, now - self.end)
         if context is not None:
             self.end = now
@@ -81,7 +100,19 @@ class Coverage:
 
 
 class Quality:
-    def __init__(self):
+    first: float | None
+    last: float | None
+    first_mismatch: float | None
+    gap_time: float
+    max_interval: float
+    states: Counter[str]
+    reasons: Counter[str]
+    differences: Counter[str]
+    max_delta: Counter[str]
+    stale_reasons: Counter[str]
+    limit_mismatch_reasons: Counter[str]
+
+    def __init__(self) -> None:
         self.timing = {key: Timing() for key in ("pv", "meter_pair", "gx")}
         self.states = Counter()
         self.reasons = Counter()
@@ -96,7 +127,7 @@ class Quality:
         self.stale_reasons = Counter()
         self.limit_mismatch_reasons = Counter()
 
-    def add(self, record, row, gap):
+    def add(self, record: Row, row: Row, gap: bool) -> None:
         now = record["timestamp"]
         shadow = record.get("shadow", {})
         state = record.get("error") or shadow.get("Victron/State", "missing")
@@ -160,7 +191,8 @@ class Quality:
                 self.gap_time += dt
         self.last = now
 
-    def report(self):
+    def report(self) -> Row:
+        assert self.last is not None and self.first is not None
         elapsed = self.last - self.first
         return dict(
             live_states=dict(self.states),

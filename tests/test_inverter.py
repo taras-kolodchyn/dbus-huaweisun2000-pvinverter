@@ -594,3 +594,27 @@ def test_transport_teardown_errors_do_not_hide_last_failed_read(monkeypatch):
     with pytest.raises(FakeModbusIOException, match="last"):
         device.read(make_register())
     assert len(clients[0].read_calls) == 2
+
+
+@pytest.mark.parametrize("raw, expected", [(120, "active"), (121, "undefined")])
+def test_mapping_preserves_scaled_integer_keys_without_rounding(
+    monkeypatch, raw, expected
+):
+    clients = install_fake_client(
+        monkeypatch,
+        read_results=[
+            FakeResponse(datatypes.encode(raw, datatypes.DataType.UINT16_BE))
+        ],
+    )
+    inverter = inv.Sun2000("inverter.local", wait=0, retry_delay=0)
+    clients[0]._open = True
+    register = make_register(gain=10, mapping={12: "active"})
+    assert inverter.read_formatted(register) == expected
+
+
+def test_gain_rejects_a_text_response_instead_of_coercing_it(monkeypatch):
+    install_fake_client(monkeypatch)
+    inverter = inv.Sun2000("inverter.local", wait=0, retry_delay=0)
+    monkeypatch.setattr(inverter, "read_raw_value", lambda *a, **kw: "100")
+    with pytest.raises(ValueError, match="numeric register"):
+        inverter.read(make_register(gain=10))

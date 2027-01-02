@@ -1,16 +1,25 @@
 """Paired grid-only sensitivity study from one local Shadow recording."""
 
+from __future__ import annotations
+
 import argparse
-from collections import Counter, deque
-from dataclasses import replace
 import gzip
-from itertools import product
 import json
-from pathlib import Path
 import sys
 import zlib
+from collections import deque
+from dataclasses import replace
+from itertools import product
+from pathlib import Path
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from collections.abc import Iterable
+    from house_profile import Point
+    from simulation_types import Phases, Row
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+from energy_totals import Totals  # noqa: E402
 from house_twin import HOUSE  # noqa: E402
 from house_profile import Capture, CHARGE_W, DISCHARGE_W, PV_RATING_W  # noqa: E402
 from house_dispatch import Schedule, dispatch  # noqa: E402
@@ -20,7 +29,7 @@ from shadow_daily import trial_windows  # noqa: E402
 from simulate_dbus_power_limit import DIAG, PowerLimitModel  # noqa: E402
 
 
-def input_targets(grid_targets, pv, position):
+def input_targets(grid_targets: Phases, pv: float, position: int) -> Phases:
     """AC-In PV is upstream of the VE.Bus input sensors."""
     if position not in (1, 2):
         raise ValueError("Unknown PV position")
@@ -30,18 +39,33 @@ def input_targets(grid_targets, pv, position):
 class GridCase:
     """One bank and one command history, reset only at capture boundaries."""
 
+    history: deque[Phases] | None
+    low: float
+    high: float
+    peak: float
+    pending: Phases | None
+    energy: Totals
+
     def __init__(
-        self, position, mode, gradient, floor, schedule, mppt, *, profile=None
-    ):
+        self,
+        position: int,
+        mode: int,
+        gradient: float,
+        floor: float,
+        schedule: Schedule | None,
+        mppt: bool,
+        *,
+        profile: Row | None = None,
+    ) -> None:
         self.position, self.mode, self.gradient = position, mode, gradient
         self.floor, self.schedule, self.mppt = floor, schedule, mppt
         self.set_response(profile)
-        self.energy = Counter()
+        self.energy = Totals()
         self.seconds = self.segments = self.commands = 0
         self.error = self.peak = 0
         self.low, self.high = 100, 0
 
-    def set_response(self, profile):
+    def set_response(self, profile: Row | None) -> None:
         """Discard old demand on a policy change, retaining the bank's energy."""
         if profile is not None and self.schedule is not None:
             raise ValueError("Cannot apply a fitted margin to a schedule")
@@ -50,7 +74,7 @@ class GridCase:
         delay = profile["delay_s"] if profile else None
         self.history = deque(maxlen=1 + delay) if delay is not None else None
 
-    def start(self, x):
+    def start(self, x: Point) -> None:
         self.segments += 1
         self.set_response(self.profile)
         self.bank = QuattroBank(x.soc)
@@ -65,14 +89,22 @@ class GridCase:
             rise_hold="placement",
         )
 
-    def observe(self, x, t, pv, available, *, previous_input=None):
+    def observe(
+        self,
+        x: Point,
+        t: int,
+        pv: float,
+        available: float,
+        *,
+        previous_input: Phases | None = None,
+    ) -> Feedback:
         bank = self.bank
         charge = min(CHARGE_W, x.charge, max(0, CAPACITY_WS - bank.energy_ws))
         discharge = min(
             DISCHARGE_W, max(0, bank.energy_ws - CAPACITY_WS * self.floor / 100)
         )
         margin = self.profile["margin_w"] if self.profile else HOUSE["input_margin_w"]
-        targets = ((x.target + margin) / 3,) * 3
+        targets: Phases = ((x.target + margin) / 3,) * 3
         if self.schedule:
             slot, remaining = self.schedule.at(x.time)
             _, targets, discharge = dispatch(
@@ -141,7 +173,7 @@ class GridCase:
             soc,
         )
 
-    def step(self, x):
+    def step(self, x: Point) -> None:
         if not self.mppt:
             # Isolate the MPPT contribution at the same recorded battery ceiling.
             x = replace(x, mppt=0)
@@ -155,6 +187,7 @@ class GridCase:
             proposal = grid_import(self.mode, x.loads) + room - x.target
             model.request(int(max(0, min(PV_RATING_W, proposal))))
         model.step(available=x.pv, sample_site=lambda *args: self.observe(x, *args))
+        assert model.pv is not None
         pv = model.pv["/Ac/Power"]
         flow = self.flow
         outside = self.profile["upstream_w"] if self.profile else x.outside
@@ -177,7 +210,7 @@ class GridCase:
         self.peak = max(self.peak, -net)
         self.low = min(self.low, self.bank.soc)
         self.high = max(self.high, self.bank.soc)
-        self.energy.update(
+        self.energy.add(
             dict(
                 pv=pv,
                 curtailed=x.pv - pv,
@@ -192,7 +225,7 @@ class GridCase:
             )
         )
 
-    def report(self):
+    def report(self) -> Row:
         return dict(
             position=self.position,
             mode=self.mode,
@@ -210,7 +243,7 @@ class GridCase:
         )
 
 
-def energy(grid, battery):
+def energy(grid: float, battery: float) -> Row:
     return dict(
         grid_import=max(0, grid),
         export=max(0, -grid),
@@ -219,20 +252,27 @@ def energy(grid, battery):
     )
 
 
-def wh(totals):
+def wh(totals: Totals) -> Row:
     return {k: round(w / 3600, 5) for k, w in totals.items()}
 
 
 class ExportErrors:
     """Compare outward power at each tick, including errors that cancel in Wh."""
 
-    def __init__(self):
+    false_pairs: set[float]
+    missed_pairs: set[float]
+    missed: float
+    false: float
+    matched: float
+    difference: float
+
+    def __init__(self) -> None:
         self.missed_s = self.false_s = 0
         self.false_pairs = set()
         self.missed_pairs = set()
         self.missed = self.false = self.matched = self.difference = 0
 
-    def add(self, observed, modeled, stamp):
+    def add(self, observed: float, modeled: float, stamp: float) -> None:
         actual = max(0, -observed)
         predicted = max(0, -modeled)
         if actual and not predicted:
@@ -246,7 +286,7 @@ class ExportErrors:
         self.matched += min(actual, predicted)
         self.difference += abs(actual - predicted)
 
-    def report(self):
+    def report(self) -> Row:
         return dict(
             missed_export_pairs=len(self.missed_pairs),
             false_export_pairs=len(self.false_pairs),
@@ -262,7 +302,21 @@ class ExportErrors:
 class GridReplay:
     """Score the recorded placement only, independently of synthetic PV requests."""
 
-    def __init__(self, floor, profile=None, *, guard=False, rolling=False):
+    referenced: set[float]
+    totals: Totals
+    errors: Totals
+    case: GridCase | None
+    context: tuple[object, ...] | None
+    maximum: float
+
+    def __init__(
+        self,
+        floor: float,
+        profile: Row | None = None,
+        *,
+        guard: bool = False,
+        rolling: bool = False,
+    ) -> None:
         self.floor = floor
         self.profile = profile
         self.guard = guard
@@ -270,13 +324,15 @@ class GridReplay:
         self.case = self.context = None
         self.seconds = self.reference_s = 0
         self.referenced = set()
-        self.totals = Counter()
-        self.errors = Counter()
+        self.totals = Totals()
+        self.errors = Totals()
         self.maximum = 0
         self.export = ExportErrors()
         self.persistence = ExportErrors()
 
-    def step(self, x, *, restart=False):
+    def step(self, x: Point, *, restart: bool = False) -> float:
+        assert x.measured_grid is not None and x.measured_battery is not None
+        assert x.hub_mode is not None and x.pair_time is not None
         # Suppress current answers before creating or stepping the plant.
         site = replace(
             x,
@@ -292,7 +348,7 @@ class GridReplay:
             lo, hi = selected["soc_range"]
             if not lo <= x.soc <= hi:
                 selected = None
-        if restart or x.start or self.context != context:
+        if restart or x.start or self.context != context or self.case is None:
             self.context = context
             self.case = GridCase(
                 x.position, x.hub_mode, 0.5, self.floor, None, True, profile=selected
@@ -310,7 +366,7 @@ class GridReplay:
             previous_input=prior.active_in if prior else None,
         )
         flow = self.case.flow
-        upstream = sum(selected["upstream_w"]) if selected else 0
+        upstream: float = sum(selected["upstream_w"]) if selected else 0
         if prior is not None:
             upstream = prior.upstream_w
             self.reference_s += 1
@@ -319,7 +375,7 @@ class GridReplay:
         if abs(grid) < 1e-6:
             grid = 0
         self.seconds += 1
-        self.totals.update(energy(grid, flow.battery))
+        self.totals.add(energy(grid, flow.battery))
         self.export.add(x.measured_grid, grid, x.pair_time)
         if self.rolling:
             # The comparison holds the prior meter value, with the same fallback.
@@ -331,7 +387,7 @@ class GridReplay:
         self.maximum = max(self.maximum, abs(flow.error))
         return grid
 
-    def report(self):
+    def report(self) -> Row | None:
         if not self.seconds:
             return None
         result = dict(
@@ -351,7 +407,13 @@ class GridReplay:
         return result
 
 
-def compare(points, floor, schedule, *, recorded=None):
+def compare(
+    points: Iterable[Point],
+    floor: float,
+    schedule: Schedule | None,
+    *,
+    recorded: GridReplay | None = None,
+) -> list[Row]:
     if not 20 <= floor <= 100:
         raise ValueError("Invalid SOC floor")
     runs = [
@@ -383,7 +445,7 @@ def compare(points, floor, schedule, *, recorded=None):
     return [r.report() for r in runs] if prev else []
 
 
-def main():
+def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("capture", type=Path)
     parser.add_argument("--trial-dir", type=Path)

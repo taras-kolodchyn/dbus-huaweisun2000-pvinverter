@@ -2,11 +2,11 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
-from datetime import date, datetime
 import json
 import logging
 import os
+from dataclasses import dataclass
+from datetime import date, datetime
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 from typing import Any
@@ -42,7 +42,7 @@ class Sample:
     compare_allowed: bool = True
 
 
-def valid_history(days: list, events: list, active: list) -> bool:
+def valid_history(days: list[Row], events: list[list[Any]], active: list[str]) -> bool:
     if not all(isinstance(v, list) for v in (days, events, active)):
         return False
     if len(days) > 3 or len(events) > 32 or len(active) > 64:
@@ -75,7 +75,7 @@ def valid_history(days: list, events: list, active: list) -> bool:
 class Monitor:
     def __init__(
         self,
-        profile: dict,
+        profile: Row,
         *,
         source: str,
         zone: Any = None,
@@ -88,8 +88,8 @@ class Monitor:
         self.language = language
         self.identity = [source, str(zone), profile]
         self.path = path
-        self.days: list[dict] = []
-        self.events: list[list] = []
+        self.days: list[Row] = []
+        self.events: list[list[Any]] = []
         self.active: list[str] = []
         self._saved: float | None = None
         self._previous: dict[int, Evidence] = {}
@@ -162,7 +162,8 @@ class Monitor:
         return True
 
     def _stats(self, name: str) -> list[float]:
-        return self.days[-1]["stats"].setdefault(name, [0.0, 0.0, 0.0])
+        stats: dict[str, list[float]] = self.days[-1]["stats"]
+        return stats.setdefault(name, [0.0, 0.0, 0.0])
 
     def _trend(self, name: str, threshold: float) -> int:
         return declining([d["stats"].get(name, [0]) for d in self.days], threshold)

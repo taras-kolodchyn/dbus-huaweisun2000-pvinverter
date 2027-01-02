@@ -4,14 +4,23 @@ The listener closes before the first request. Only the two sockets created in
 private_dongle() participate. Register semantics are simulation assumptions.
 """
 
-from contextlib import contextmanager
+from __future__ import annotations
+
 import socket
 import socketserver
 import struct
 import threading
+from contextlib import contextmanager
+from typing import TYPE_CHECKING
 
-from ess_watchdog import TIMER_MODES
-from simulate_venus_ess import DEVICE_TIMERS, SimulatedInverter
+from ess_watchdog import TIMER_MODES as TIMER_MODES
+from simulate_venus_ess import DEVICE_TIMERS as DEVICE_TIMERS, SimulatedInverter
+
+if TYPE_CHECKING:
+    from collections.abc import Iterator
+    from io import BufferedIOBase
+    from typing import BinaryIO
+    from simulation_types import Row
 
 RATING = 30000
 WORDS = {
@@ -36,18 +45,25 @@ UNIT = 1
 
 
 class _Registers:
+    frozen_until: float
+    missing_limit_until: float
+    offline_until: float
+    tripped_until: float
+    second: float
+    pending: int | None
+
     def __init__(
         self,
-        ceiling,
-        available,
-        gradient,
-        device_ttl,
-        retained_limit,
-        delay,
-        timer_mode="write",
-        response_delay=0,
-        ramp_mode="restart",
-    ):
+        ceiling: int,
+        available: int,
+        gradient: float,
+        device_ttl: int,
+        retained_limit: bool,
+        delay: int,
+        timer_mode: str = "write",
+        response_delay: float = 0,
+        ramp_mode: str = "restart",
+    ) -> None:
         if not (
             type(ceiling) is int
             and 0 <= ceiling <= RATING
@@ -93,7 +109,7 @@ class _Registers:
         self.missing_limit_until = 0
         self.accepted = 0
 
-    def inject(self, event, value):
+    def inject(self, event: str, value: float) -> None:
         """Apply a lab event between synchronous exchanges, before this tick."""
         if self.pending is not None or type(value) is not int:
             raise ValueError("Expected an integer event before any watt write")
@@ -144,7 +160,7 @@ class _Registers:
                 plant.limit = plant.visible = plant.ceiling
                 plant.expires = None
 
-    def arm_timer(self):
+    def arm_timer(self) -> None:
         plant = self.plant
         ttl = self.values[42019]
         armed = self.timer_mode in ("read", "write") or (
@@ -154,7 +170,7 @@ class _Registers:
             self.second + ttl if armed and ttl and plant.limit < plant.ceiling else None
         )
 
-    def advance(self):
+    def advance(self) -> None:
         plant = self.plant
         plant.available = min(self.available, self.percent_limit)
         plant.ramp = RATING * self.values[42017] / 100000
@@ -172,17 +188,17 @@ class _Registers:
         plant.observe(self.second)
 
     @property
-    def percent_limit(self):
+    def percent_limit(self) -> int:
         return RATING * self.values[40125] // 1000
 
-    def read(self, address):
+    def read(self, address: int) -> int:
         if address == 40126:
             return min(self.plant.visible, self.percent_limit)
         if address == 32080:
             return int(self.plant.power)
         return self.values[address]
 
-    def write(self, address, value):
+    def write(self, address: int, value: int) -> int:
         if self.refuse:
             self.refuse = False
             return 4
@@ -212,7 +228,7 @@ class _Registers:
         self.values[address] = value
         return 0
 
-    def respond(self, pdu):
+    def respond(self, pdu: bytes) -> bytes:
         function = pdu[0]
         if function not in (3, 16):
             return bytes([function | 128, 1])
@@ -224,7 +240,7 @@ class _Registers:
             if block is None:
                 if WORDS.get(address) != count:
                     return bytes([131, 2])
-                fields = (address,)
+                fields: tuple[int, ...] = (address,)
             else:
                 layout, fields = block
             if len(pdu) != 5:
@@ -252,11 +268,11 @@ class _Registers:
         return bytes([144, error]) if error else pdu[:5]
 
 
-def _frame(transaction, pdu):
+def _frame(transaction: int, pdu: bytes) -> bytes:
     return MBAP.pack(transaction, 0, len(pdu) + 1, UNIT) + pdu
 
 
-def _receive(stream):
+def _receive(stream: BinaryIO | BufferedIOBase) -> tuple[int, bytes]:
     header = stream.read(MBAP.size)
     if len(header) != MBAP.size:
         raise ConnectionError("Missing Modbus header")
@@ -269,10 +285,15 @@ def _receive(stream):
     return transaction, pdu
 
 
+class _Server(socketserver.TCPServer):
+    registers: _Registers
+
+
 class _Handler(socketserver.StreamRequestHandler):
+    server: _Server
     timeout = 10
 
-    def handle(self):
+    def handle(self) -> None:
         try:
             while True:
                 transaction, request = _receive(self.rfile)
@@ -283,14 +304,16 @@ class _Handler(socketserver.StreamRequestHandler):
 
 
 class _Client:
-    def __init__(self, connection, stream, registers):
+    def __init__(
+        self, connection: socket.socket, stream: BinaryIO, registers: _Registers
+    ) -> None:
         self._connection = connection
         self._stream = stream
         self._registers = registers
         self._transaction = 0
         self._lose_ack = False
 
-    def _exchange(self, request):
+    def _exchange(self, request: bytes) -> bytes:
         if self._registers.second < self._registers.offline_until:
             raise ConnectionError("Simulated dongle unavailable")
         self._transaction = (self._transaction + 1) & 0xFFFF
@@ -302,14 +325,14 @@ class _Client:
             raise OSError(f"Simulated Modbus exception {response[1]}")
         return response
 
-    def read(self, address):
+    def read(self, address: int) -> int:
         count = WORDS[address]
         response = self._exchange(struct.pack(">BHH", 3, address, count))
         if response[:2] != bytes([3, count * 2]) or len(response) != 2 + count * 2:
             raise ConnectionError("Invalid read response")
         return int.from_bytes(response[2:], "big")
 
-    def write(self, address, value):
+    def write(self, address: int, value: int) -> bool:
         count = WORDS[address]
         if type(value) is not int or not 0 <= value < 1 << (16 * count):
             raise ValueError("Expected an unsigned register value")
@@ -323,17 +346,17 @@ class _Client:
             raise TimeoutError("Simulated lost write acknowledgement")
         return True
 
-    def advance(self):
+    def advance(self) -> None:
         """Advance one virtual second after synchronous Modbus exchanges."""
         self._registers.advance()
 
-    def inject(self, event, value):
+    def inject(self, event: str, value: float) -> None:
         """Inject virtual seconds of a fault or an external limit in watts."""
         self._registers.inject(event, value)
         if event in ("dongle-restart", "inverter-restart"):
             self._lose_ack = self._registers.refuse = False
 
-    def snapshot(self):
+    def snapshot(self) -> Row:
         """Ground truth for assertions only. Never supply it to a controller."""
         r = self._registers
         return dict(
@@ -342,7 +365,7 @@ class _Client:
             accepted=r.accepted,
         )
 
-    def fail_next_write(self, mode):
+    def fail_next_write(self, mode: str) -> None:
         if mode not in ("refuse", "lost-ack"):
             raise ValueError("Unknown simulated fault")
         self._registers.refuse = mode == "refuse"
@@ -352,15 +375,15 @@ class _Client:
 @contextmanager
 def private_dongle(
     *,
-    ceiling=RATING,
-    available=12000,
-    gradient=0.5,
-    device_ttl=10,
-    retained_limit=False,
-    readback_delay=1,
-    timer_mode="write",
-    response_delay=0,
-):
+    ceiling: int = RATING,
+    available: int = 12000,
+    gradient: float = 0.5,
+    device_ttl: int = 10,
+    retained_limit: bool = False,
+    readback_delay: int = 1,
+    timer_mode: str = "write",
+    response_delay: float = 0,
+) -> Iterator[_Client]:
     """Pair two local TCP sockets and close the listener before starting Modbus."""
     registers = _Registers(
         ceiling,
@@ -377,11 +400,11 @@ def private_dongle(
 
 
 @contextmanager
-def _paired(registers):
+def _paired(registers: _Registers) -> Iterator[_Client]:
     """Open a fresh loopback session while preserving simulated device state."""
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as client:
         client.settimeout(3)
-        with socketserver.TCPServer(("127.0.0.1", 0), _Handler) as server:
+        with _Server(("127.0.0.1", 0), _Handler) as server:
             server.registers = registers
             server.socket.settimeout(3)
             client.connect(server.server_address)

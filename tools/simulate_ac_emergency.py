@@ -1,11 +1,20 @@
 """In-memory AC coupling faults. Prescribed transients, no hardware adapters."""
 
+from __future__ import annotations
+
 import argparse
-from dataclasses import asdict, dataclass, replace
 import json
 import math
-from pathlib import Path
 import sys
+from dataclasses import asdict, dataclass, replace
+from pathlib import Path
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from collections.abc import Callable, Iterator
+    from typing import Any
+    from quattro_balance import Flow
+    from simulation_types import Phases, Row
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
@@ -48,7 +57,7 @@ class Emergency:
     position: int = 1
     pv_w: int = 14000
     initial_limit_w: int = 14000
-    loads_w: tuple = (1000, 1000, 1000)
+    loads_w: Phases = (1000, 1000, 1000)
     soc_pct: float = 100
     ccl_a: float = 0
     dcl_a: float = DISCHARGE_A
@@ -64,8 +73,10 @@ class Emergency:
     policy: str = "legacy"
     grid_return_s: int | None = None
 
-    def __post_init__(self):
-        def check(name, x, lo, hi, whole=False):
+    def __post_init__(self) -> None:
+        def check(
+            name: str, x: float, lo: float, hi: float, whole: bool = False
+        ) -> None:
             if type(x) not in ((int,) if whole else (int, float)) or not lo <= x <= hi:
                 raise ValueError(f"Invalid {name}, expected {lo} to {hi}")
 
@@ -129,14 +140,14 @@ class Emergency:
                 )
 
     @property
-    def island_end(self):
+    def island_end(self) -> int:
         return {
             "island": self.grid_return_s or self.seconds,
             "grid": 0,
             "generator": self.generator_s,
         }[self.source]
 
-    def status(self, t):
+    def status(self, t: int) -> tuple[str, str]:
         source = "island" if t < self.island_end else self.source
         if self.grid_return_s is not None and t >= self.grid_return_s:
             source = "grid"
@@ -148,7 +159,7 @@ class Emergency:
         return source, fault
 
 
-def protection(c, t):
+def protection(c: Emergency, t: float) -> tuple[float | None, float, bool]:
     """Independent, prescribed island sweep. Trip stays latched on transfer."""
     if (
         c.source == "grid"
@@ -159,14 +170,16 @@ def protection(c, t):
     trip = None if c.trip_delay_s is None else round(c.rise_s + c.trip_delay_s, 10)
     tripped = trip is not None and trip <= c.island_end and t >= trip
     hz = None if t >= c.island_end else 50 + 1.5 * min(1, t / c.rise_s)
-    cap = c.pv_w
+    cap: float = c.pv_w
     if hz is not None and hz >= 50.2 and c.derating != "none":
         base = min(c.pv_w, c.initial_limit_w) if c.derating == "initial" else RATING
         cap = min(cap, base * (1 - 0.52 * (hz - 50.2) / 1.3))
     return hz, 0 if tripped else cap, tripped
 
 
-def _flow(c, source, bms, pv, energy, dt):
+def _flow(
+    c: Emergency, source: str, bms: bool, pv: float, energy: float, dt: float
+) -> Flow:
     # The input of an island cannot sink power. Request zero on each phase
     # and keep both signs of the residual rather than cancelling phases.
     charge = min(c.ccl_a * DC_V, max(0, CAPACITY_WS - energy) / dt) if bms else 0
@@ -187,7 +200,16 @@ def _flow(c, source, bms, pv, energy, dt):
     )
 
 
-def _observe(shadow, c, now, source, fault, energy, pv, flow):
+def _observe(
+    shadow: VictronShadow,
+    c: Emergency,
+    now: int,
+    source: str,
+    fault: str,
+    energy: float,
+    pv: float,
+    flow: Flow,
+) -> Row:
     """Recompute the existing driver's diagnostic proposal using synthetic GX data."""
     code, active = {"grid": (1, 1), "island": (240, 240), "generator": (2, 0)}[source]
     gx = gx_sample(
@@ -205,7 +227,7 @@ def _observe(shadow, c, now, source, fault, energy, pv, flow):
     for i in (1, 2):
         gx[f"Mppt{i}/Voltage"] = DC_V
         gx[f"Mppt{i}/Current"] = flow.mppt / 2 / DC_V
-    meter = dict(State="offline")
+    meter: Row = dict(State="offline")
     if source == "grid" and fault != "meter":
         meter = dict(State="active", Generation=pv, GridPower=sum(flow.grid))
     for i in range(3):
@@ -214,16 +236,22 @@ def _observe(shadow, c, now, source, fault, energy, pv, flow):
         if meter["State"] == "active":
             meter[f"L{i+1}/GridPower"] = flow.grid[i]
     # No new pair while frozen. Let the driver age the previous pair.
-    if fault == "meter-stale":
-        meter = None
-    shadow.observe(now, {"/Ac/Power": pv, "/Ac/MaxPower": RATING}, None, meter)
+    shadow.observe(
+        now,
+        {"/Ac/Power": pv, "/Ac/MaxPower": RATING},
+        None,
+        None if fault == "meter-stale" else meter,
+    )
     return shadow.evaluate(now, (now, gx), c.position)
 
 
 class Control:
     """Seed one pre-event lease. Advance physical expiry even without Cerbo."""
 
-    def __init__(self, c):
+    sup: SourceRecovery | Supervisor
+    expired: int | None
+
+    def __init__(self, c: Emergency) -> None:
         self.c = c
         self.shadow = VictronShadow()
         if c.policy == "source":
@@ -243,15 +271,17 @@ class Control:
         )
         # The last renewal is one second before the load change. The plant
         # has already reached that limit. No pre-event energy is integrated.
-        options = dict(source="grid") if c.policy == "source" else {}
-        plan = self.sup.tick(0, c.initial_limit_w, RATING, **options)
+        if isinstance(self.sup, SourceRecovery):
+            plan = self.sup.tick(0, c.initial_limit_w, RATING, source="grid")
+        else:
+            plan = self.sup.tick(0, c.initial_limit_w, RATING)
         self.inv.dispatch(0, plan.command_watts)
         self.inv.power = min(c.pv_w, c.initial_limit_w)
         self.inv.ramp_start = 0
         self.was_off = False
         self.expired = None
 
-    def tick(self, t, source, fault, energy):
+    def tick(self, t: int, source: str, fault: str, energy: float) -> Row:
         now = t + 1
         inv = self.inv
         before = inv.limit
@@ -274,7 +304,7 @@ class Control:
         if not off:
             if self.was_off:
                 # A restarted GX retains only the simulated intent journal.
-                if self.c.policy == "legacy":
+                if isinstance(self.sup, Supervisor):
                     self.sup.planner = self.sup.recovery = None
                 self.shadow = VictronShadow()
             if online:
@@ -289,14 +319,20 @@ class Control:
                     request = obs["Limit"]
             else:
                 self.shadow = VictronShadow()
-            options = {}
-            if self.c.policy == "source":
+            if isinstance(self.sup, SourceRecovery):
                 # Only the GX snapshot identifies the supply to the controller.
                 mode = None
                 if online and obs["Reason"] != "unknown-source-or-topology":
                     mode = obs["Mode"]
-                options = dict(source=mode, recovering=state == "recovering")
-            plan = self.sup.tick(now, request, visible if online else None, **options)
+                plan = self.sup.tick(
+                    now,
+                    request,
+                    visible if online else None,
+                    source=mode,
+                    recovering=state == "recovering",
+                )
+            else:
+                plan = self.sup.tick(now, request, visible if online else None)
             command = plan.command_watts
             planner = plan.state
         self.was_off = off
@@ -316,7 +352,9 @@ class Control:
         )
 
 
-def _intervals(c, second, control):
+def _intervals(
+    c: Emergency, second: int, control: Row
+) -> Iterator[tuple[float, float, float | None, bool, float]]:
     # Split at ramp completion, frequency knees and disconnection. Use the
     # midpoint for each <=100 ms interval, including fractional trip delays.
     start = control["initial"]
@@ -347,7 +385,7 @@ def _intervals(c, second, control):
         yield left, right - left, hz, tripped, pv
 
 
-def frames(c):
+def frames(c: Emergency) -> Iterator[Row]:
     energy = CAPACITY_WS * c.soc_pct / 100
     control = Control(c)
     for second in range(c.seconds):
@@ -399,13 +437,13 @@ def frames(c):
             )
 
 
-def simulate(c, trace=False):
+def simulate(c: Emergency, trace: bool = False) -> Row:
     rows = list(frames(c))
 
-    def first(predicate):
+    def first(predicate: Callable[..., Any]) -> float | None:
         return next((r["t"] for r in rows if predicate(r)), None)
 
-    def metric(field):
+    def metric(field: str) -> Row:
         return dict(
             peak_w=max(r[field] for r in rows),
             wh=math.fsum(r[field] * r["dt"] for r in rows) / 3600,
@@ -486,7 +524,7 @@ def simulate(c, trace=False):
     return report
 
 
-def sweep(c):
+def sweep(c: Emergency) -> Iterator[Row]:
     """Cross all independent failures with the same load, battery and timing."""
     if c.grid_return_s is not None:
         raise ValueError("Select a single source to study grid return")
@@ -509,7 +547,7 @@ def sweep(c):
             yield simulate(case)
 
 
-def main():
+def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
         "--source", choices=SOURCES, help="Generator follows an island interval"

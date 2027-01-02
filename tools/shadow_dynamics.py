@@ -1,19 +1,27 @@
 """Offline response of a balanced three-phase PV inverter to recorded GX targets."""
 
-from collections import Counter, deque
+from __future__ import annotations
+
+from collections import Counter, defaultdict, deque
 from dataclasses import dataclass
+from typing import TYPE_CHECKING
 
 from simulate_venus_ess import SimulatedInverter, Supervisor
+
+if TYPE_CHECKING:
+    from collections.abc import Sequence
+    from ess_watchdog import Plan
+    from simulation_types import Row, ShadowSample
 
 
 @dataclass(frozen=True)
 class Dynamics:
-    gradients: tuple = (0.5, 1, 2, 5)
+    gradients: tuple[float, ...] = (0.5, 1, 2, 5)
     response_delay: float = 2
     readback_delay: int = 1
     deadband_w: int = 100
 
-    def __post_init__(self):
+    def __post_init__(self) -> None:
         if (
             not self.gradients
             or len(set(self.gradients)) != len(self.gradients)
@@ -36,11 +44,15 @@ class Dynamics:
 class RiseGuard:
     """Suppress small rebounds, but release a sustained plateau after 60 s."""
 
-    def __init__(self, band):
+    limit: int | None
+    since: int | None
+    floor: int | None
+
+    def __init__(self, band: int) -> None:
         self.band = band
         self.floor = self.since = self.limit = None
 
-    def filter(self, tick, target, limit, power):
+    def filter(self, tick: int, target: int, limit: int, power: float) -> int:
         # A reduction always enters the existing planner unchanged. Its normal
         # confirmation, timeout and minimum-change policies still apply.
         if self.limit != limit:
@@ -53,6 +65,7 @@ class RiseGuard:
             if self.since is None:
                 self.since = tick
                 self.floor = target
+            assert self.floor is not None
             self.floor = min(target, self.floor)
             if power > limit or tick - self.since < 60:
                 return limit
@@ -64,17 +77,34 @@ class RiseGuard:
 class GridRun:
     """One policy and slope. Reset the model at every break in grid coverage."""
 
-    def __init__(self, config, gradient, guarded, ttl):
+    counts: Counter[str]
+    energy: dict[str, float]
+    covered: float
+    unconfirmed: float
+    context: Sequence[int] | None
+    last: float
+    pair_stamp: float | None
+    target: int | None
+    output: float | None
+    queue: deque[tuple[float, int]]
+    cap: float
+    state: str | None
+    peak: float
+    phase_peak: float
+
+    def __init__(
+        self, config: Dynamics, gradient: float, guarded: bool, ttl: int
+    ) -> None:
         self.config = config
         self.gradient = gradient
         self.guarded = guarded
         self.ttl = ttl
         self.counts = Counter()
-        self.energy = Counter()
+        self.energy = defaultdict(int)
         self.peak = self.phase_peak = self.covered = self.unconfirmed = 0
         self.context = None
 
-    def start(self, now, context):
+    def start(self, now: float, context: Sequence[int]) -> None:
         self.context = context
         rating = context[-1]
         self.controller = Supervisor("trace", rating, rating, 3, self.ttl)
@@ -97,7 +127,7 @@ class GridRun:
         self.cap = self.goal = rating
         self.counts["segments"] += 1
 
-    def ramp(self, duration):
+    def ramp(self, duration: float) -> None:
         # Only commanded clipping slews. An irradiance drop can always reduce
         # output immediately. A tighter cap starts at the available power,
         # without waiting for a 30 kW setpoint to descend to e.g. 12 kW.
@@ -107,9 +137,9 @@ class GridRun:
         else:
             self.cap = min(self.goal, self.cap + step)
 
-    def advance(self, end):
+    def advance(self, end: int) -> None:
         # A newer command must not restart the delay of an earlier command.
-        start = self.tick
+        start: float = self.tick
         while self.queue and self.queue[0][0] <= end:
             due, goal = self.queue.popleft()
             self.ramp(due - start)
@@ -117,10 +147,10 @@ class GridRun:
             start = due
         self.ramp(end - start)
 
-    def decide(self, second, request, visible):
+    def decide(self, second: int, request: int | None, visible: int) -> Plan:
         return self.controller.tick(second, request, visible)
 
-    def plan(self, second, request):
+    def plan(self, second: int, request: int | None) -> None:
         before = self.pv.limit
         visible = self.pv.observe(second)
         if self.pv.limit != before:
@@ -152,7 +182,7 @@ class GridRun:
                 self.queue.append((self.pv.ramp_start, cmd))
         self.tick = second
 
-    def integrate(self, duration):
+    def integrate(self, duration: float) -> None:
         power = min(self.available, self.cap)
         if self.output is not None and abs(power - self.output) >= 1:
             direction = 1 if power > self.output else -1
@@ -180,10 +210,13 @@ class GridRun:
         ):
             self.energy[key] += watts * duration
 
-    def step(self, now, sample, row, shed):
+    def step(
+        self, now: float, sample: ShadowSample | None, row: Row, shed: int
+    ) -> None:
         if row["State"] != "grid":
             self.context = None
             return
+        assert sample is not None
         stamp, pv, pair, _, gx, position = sample
         context = (position, gx["ActiveInput"], int(pv["/Ac/MaxPower"]))
         if self.context != context or not row["IntervalSeconds"]:
@@ -210,7 +243,7 @@ class GridRun:
             self.plan(end, row["Target"] if fresh else None)
             self.pair_stamp, self.target = stamp, row["Target"]
 
-    def report(self):
+    def report(self) -> Row:
         return dict(
             gradient_pct_s=self.gradient,
             policy="guarded" if self.guarded else "baseline",

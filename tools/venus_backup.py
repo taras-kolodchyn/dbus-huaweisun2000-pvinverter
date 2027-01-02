@@ -1,10 +1,17 @@
 """Private, create-only driver settings bundles. No restore or device interface."""
 
-from hashlib import sha256
+from __future__ import annotations
+
 import json
 import math
 import os
+from hashlib import sha256
 from pathlib import Path
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from typing import TypeGuard
+    from simulation_types import Bundle, Row
 
 PANEL = "com.victronenergy.switch.huawei_smart_meter"
 SETTINGS = {
@@ -32,7 +39,7 @@ SETTINGS.update(
 FILES = ("snapshot.json", "settings.json", "meter.json")
 
 
-def numeric(value):
+def numeric(value: object) -> TypeGuard[float]:
     return (
         isinstance(value, (int, float))
         and not isinstance(value, bool)
@@ -40,12 +47,12 @@ def numeric(value):
     )
 
 
-def indicators(raw, panel):
+def indicators(raw: Row | None, panel: Row | None) -> Row | None:
     """Check both display routes against one meter poll, retaining no labels."""
     if not panel:
         return None
     flags = {}
-    values = {}
+    values: dict[str, float] = {}
     for key, value in panel.items():
         if key.startswith("GenericInput/") and key.endswith("/Settings/ShowUIInput"):
             flags[key.split("/")[1]] = value
@@ -89,7 +96,7 @@ def indicators(raw, panel):
     )
 
 
-def fingerprint(path):
+def fingerprint(path: Path) -> str | None:
     try:
         data = path.read_bytes().strip(b"\x00 \n\r")
     except OSError:
@@ -97,7 +104,7 @@ def fingerprint(path):
     return sha256(data).hexdigest() if data else None
 
 
-def driver_digest(root):
+def driver_digest(root: Path) -> str | None:
     """Fingerprint the installed Python files and service entry points."""
     source = root / "src/dbus_huaweisun2000_pvinverter"
     if not (source / "main.py").is_file():
@@ -113,14 +120,14 @@ def driver_digest(root):
     return digest.hexdigest()
 
 
-def _write(path, data):
+def _write(path: Path, data: bytes) -> None:
     with os.fdopen(
         os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600), "wb"
     ) as f:
         f.write(data)
 
 
-def save(directory, snapshot, settings, history):
+def save(directory: Path, snapshot: Row, settings: Row, history: Path) -> None:
     """Write a new 0700 directory. A missing manifest indicates an incomplete copy."""
     if set(settings) != set(SETTINGS):
         raise ValueError("Unexpected driver settings list")
@@ -146,12 +153,12 @@ def save(directory, snapshot, settings, history):
     )
 
 
-def load(directory):
+def load(directory: Path) -> Bundle:
     """Use only known filenames, never a path supplied by the manifest."""
     if Path(directory).is_symlink():
         raise ValueError("Unexpected directory link")
 
-    def read(name):
+    def read(name: str) -> bytes:
         path = Path(directory) / name
         if path.is_symlink() or not path.is_file():
             raise ValueError(f"Missing or invalid bundle file {name}")

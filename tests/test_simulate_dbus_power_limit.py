@@ -260,3 +260,37 @@ def test_cli_rejects_invalid_schedules_and_bus_selection_before_dbus_import(args
     )
     assert result.returncode == 2
     assert "error:" in result.stderr and not result.stdout
+
+
+@pytest.mark.parametrize("fault", ["writer-lost", "writer-replaced", "foreign-sender"])
+def test_separate_controller_writer_cannot_be_rebound(fault):
+    from simulate_dbus_power_limit import _ControllerWriter
+    from ess_ownership import Ownership
+
+    guard = Ownership(30000, 3)
+    guard.update(":owner")
+    writer = _ControllerWriter(guard)
+
+    def verified(owner, sender):
+        return owner == ":owner" and sender in (":first", ":second")
+
+    assert guard.authorize(writer.authorize_sender(":first", verified))
+    if fault == "writer-lost":
+        writer.changed(":first", ":first", "")
+    else:
+        sender = ":second" if fault == "writer-replaced" else ":stranger"
+        assert not guard.authorize(writer.authorize_sender(sender, verified))
+    assert guard.reason == fault
+    assert not guard.authorize(writer.authorize_sender(":first", verified))
+    assert guard.reason == fault
+
+
+def test_unverified_writer_cannot_borrow_current_owner():
+    from simulate_dbus_power_limit import _ControllerWriter
+    from ess_ownership import Ownership
+
+    guard = Ownership(30000, 3)
+    writer = _ControllerWriter(guard)
+    writer.changed("com.victronenergy.hub4", "", ":owner")
+    assert not guard.authorize(writer.authorize_sender(":stranger", None))
+    assert guard.reason == "foreign-sender"

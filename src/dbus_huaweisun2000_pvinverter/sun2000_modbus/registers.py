@@ -14,21 +14,21 @@ class Register:
     address: int
     quantity: int
     data_type: datatypes.DataType
-    gain: float
-    unit: str
+    gain: float | None
+    unit: str | None
     access_type: AccessType
-    mapping: dict
+    mapping: dict[int, str] | None
 
     def __init__(
         self,
-        address,
-        quantity,
-        data_type,
-        gain,
-        unit,
-        access_type,
-        mapping,
-    ):
+        address: int,
+        quantity: int,
+        data_type: datatypes.DataType,
+        gain: float | None,
+        unit: str | None,
+        access_type: AccessType,
+        mapping: dict[int, str] | None,
+    ) -> None:
         self.address = address
         self.quantity = quantity
         self.data_type = data_type

@@ -1,12 +1,19 @@
 """Offline AC-out load rejection study. Ideal real-power balance only."""
 
+from __future__ import annotations
+
 import argparse
 import csv
-from dataclasses import asdict, dataclass
-from itertools import pairwise
 import json
 import math
 import sys
+from dataclasses import asdict, dataclass
+from itertools import pairwise
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from collections.abc import Iterator
+    from simulation_types import Phases, Row
 
 PV_RATING_W = 30000
 PHASE_VA = 10000
@@ -37,8 +44,8 @@ class Case:
     derating: str = "none"
     trip_delay_s: float | None = None
 
-    def __post_init__(self):
-        def check(name, value, low, high):
+    def __post_init__(self) -> None:
+        def check(name: str, value: float, low: float, high: float) -> None:
             if type(value) not in (int, float) or not low <= value <= high:
                 raise ValueError(f"Invalid {name}, expected {low} to {high}")
 
@@ -70,12 +77,12 @@ class Case:
             raise ValueError("Trip and derating require frequency mode")
 
     @property
-    def charge_limit_w(self):
+    def charge_limit_w(self) -> float:
         # MPPT and net VE.Bus charge share one BMS allowance.
         return min(self.dc_v * self.bms_a, self.mppt_w + self.dc_v * self.vebus_a)
 
 
-def profile(c):
+def profile(c: Case) -> Iterator[tuple[float, float]]:
     """Event knots, including both sides of a discontinuous disconnection."""
     p = c.pv_w
     knots = [(0.0, p)]
@@ -122,7 +129,7 @@ def profile(c):
             yield t1, p1
 
 
-def balance(c, pv):
+def balance(c: Case, pv: float) -> tuple[Phases, float, float, float]:
     """Positive phase watts flow from PV towards Quattro or an AC input."""
     phases = tuple(pv / 3 - load for load in c.loads_w)
     incoming = sum(max(v, 0) for v in phases)
@@ -136,7 +143,7 @@ def balance(c, pv):
     return phases, c.mppt_w + rectified - support, incoming - rectified, above
 
 
-def knots(c):
+def knots(c: Case) -> Iterator[tuple[float, float]]:
     """Split at every change of slope before integrating with trapezoids."""
     # Per-phase inverter reference, change of direction and charger rating.
     bends = sorted(
@@ -168,7 +175,7 @@ def knots(c):
         yield t1, p1
 
 
-def sample(c, t, pv, full):
+def sample(c: Case, t: float, pv: float, full: bool) -> Row:
     phases, dc, unrouted, above = balance(c, pv)
     charge = 0 if full else min(max(dc, 0), c.charge_limit_w)
     external = c.mode in ("grid", "generator")
@@ -188,7 +195,7 @@ def sample(c, t, pv, full):
     )
 
 
-def samples(c):
+def samples(c: Case) -> Iterator[Row]:
     # Count only unused energy at the event. Do not assume that discharge
     # immediately restores permission to charge a previously full battery.
     room = NOMINAL_WH * 3600 * (100 - c.soc_pct) / 100
@@ -219,10 +226,10 @@ def samples(c):
         last = row
 
 
-def simulate(case):
+def simulate(case: Case) -> Row:
     points = list(samples(case))
 
-    def integrate(key):
+    def integrate(key: str) -> float:
         return (
             math.fsum(
                 (a[key] + b[key]) * 0.5 * (b["second"] - a["second"])
@@ -272,7 +279,7 @@ def simulate(case):
     )
 
 
-def main():
+def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--mode", choices=MODES)
     parser.add_argument(

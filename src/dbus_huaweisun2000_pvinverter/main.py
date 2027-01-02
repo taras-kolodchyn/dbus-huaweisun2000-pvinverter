@@ -6,7 +6,6 @@ from __future__ import annotations
 
 import logging
 import os
-import platform
 import sys
 import time
 from collections.abc import Callable, Mapping
@@ -28,11 +27,19 @@ from . import (
 )
 from .victron_reader import VictronReader
 from .meter_energy import MeterEnergy, STATE_FILE
-from .formatters import FORMATTERS
-from .metrics import SERVICE_METRICS
+from .service_paths import (
+    add_identity,
+    add_measurements,
+    SMART_METER_ROOT,
+    _format_smart_meter,
+    _is_missing_static_metadata,
+    _build_dbus_paths as _build_dbus_paths,
+)
+from .formatters import FORMATTERS  # noqa: F401 - retained for service clients
+from .telemetry import Row as Sample
 from .polling import PollState
 from .settings import HuaweiSUN2000Settings
-from .smart_meter import FIELDS as METER_FIELDS, SmartMeterMonitor, empty_snapshot
+from .smart_meter import SmartMeterMonitor, empty_snapshot
 from . import config
 
 try:  # Prefer the environment-provided vedbus, but fall back to Venus OS path.
@@ -53,9 +60,7 @@ except ModuleNotFoundError:  # pragma: no cover - exercised only on target hardw
         ) from err
 
 LOG = logging.getLogger(__name__)
-Sample = dict[str, Any]
 T = TypeVar("T")
-SMART_METER_ROOT = "/Diagnostics/SmartMeter/"
 
 
 class _RuntimeNoiseFilter(logging.Filter):
@@ -70,34 +75,6 @@ class _RuntimeNoiseFilter(logging.Filter):
         ):
             return False
         return True
-
-
-def _is_missing_static_metadata(value: object) -> bool:
-    if value is None:
-        return True
-
-    if isinstance(value, str):
-        return value.strip().lower() in {"", "unknown", "x", "none"}
-
-    return False
-
-
-def _normalize_product_id(model_id: Any) -> int:
-    try:
-        product_id = int(float(model_id))
-    except (TypeError, ValueError, OverflowError):
-        return 0
-
-    return product_id if product_id > 0 else 0
-
-
-def _normalize_hardware_version(
-    hardware_version: str | None, partnumber: str
-) -> str | None:
-    if _is_missing_static_metadata(hardware_version):
-        if not _is_missing_static_metadata(partnumber):
-            return partnumber
-    return hardware_version
 
 
 class DbusSun2000Service:
@@ -127,7 +104,11 @@ class DbusSun2000Service:
         self._service_name = servicename
         self._timeout_add = timeout_add
         self._poll = PollState(max(int(settings.get("update_time_ms")), 100))
-        self._add_identity(
+        add_identity(
+            self._dbusservice,
+            settings,
+            self._handlechangedvalue,
+            __file__,
             serialnumber,
             partnumber,
             productname,
@@ -137,7 +118,7 @@ class DbusSun2000Service:
             model_id,
             phase_type,
         )
-        self._add_measurements(paths)
+        add_measurements(self._dbusservice, self._poll, self._handlechangedvalue, paths)
         meter_mode = settings.get("smart_meter")
         self._add_diagnostics(meter_mode)
         self._monitor = monitor
@@ -163,72 +144,6 @@ class DbusSun2000Service:
             self._poll_victron()
             self._timeout_add(2000, self._poll_victron)
         self._schedule_next_update(self._poll.interval_ms)
-
-    def _add_identity(
-        self,
-        serialnumber: str,
-        partnumber: str,
-        productname: str,
-        firmware_version: str,
-        software_version: str,
-        hardware_version: str | None,
-        model_id: int,
-        phase_type: str,
-    ) -> None:
-        settings = self._settings
-        # Create the management objects, as specified in the ccgx dbus-api document
-        self._dbusservice.add_path("/Mgmt/ProcessName", __file__)
-        self._dbusservice.add_path(
-            "/Mgmt/ProcessVersion",
-            "Unknown version, and running on Python " + platform.python_version(),
-        )
-        self._dbusservice.add_path("/Mgmt/Connection", "Internal Modbus TCP/UDP")
-
-        # Create the mandatory objects
-        self._dbusservice.add_path("/DeviceInstance", settings.get_vrm_instance())
-        self._dbusservice.add_path("/ProductId", _normalize_product_id(model_id))
-        self._dbusservice.add_path("/ModelID", model_id)
-        self._dbusservice.add_path("/ProductName", productname)
-        self._dbusservice.add_path(
-            "/CustomName",
-            settings.get("custom_name"),
-            writeable=True,
-            onchangecallback=self._handlechangedvalue,
-        )
-        self._dbusservice.add_path("/FirmwareVersion", firmware_version)
-        self._dbusservice.add_path("/Info/SoftwareVersion", software_version)
-        self._dbusservice.add_path(
-            "/HardwareVersion",
-            _normalize_hardware_version(hardware_version, partnumber),
-        )
-        self._dbusservice.add_path("/Info/PhaseType", phase_type)
-        self._dbusservice.add_path("/Connected", 1, writeable=True)
-
-        self._dbusservice.add_path("/Role", "pvinverter")
-        self._dbusservice.add_path(
-            "/Position",
-            settings.get("position"),
-            writeable=True,
-            onchangecallback=self._handlechangedvalue,
-        )  # 0 = AC-In 1, 1 = AC-Out, 2 = AC-In 2
-        self._dbusservice.add_path("/Serial", serialnumber)
-        self._dbusservice.add_path("/Part", partnumber)
-        self._dbusservice.add_path("/ErrorCode", 0)
-        self._dbusservice.add_path("/StatusCode", None)
-
-    def _add_measurements(self, paths: Mapping[str, Sample]) -> None:
-        self._dbusservice.add_path("/Latency", None)
-        self._dbusservice.add_path("/Diagnostics/DeviceStatus", None)
-        for path, initial in self._poll.diagnostics().items():
-            self._dbusservice.add_path(path, initial)
-        for _path, _settings in paths.items():
-            self._dbusservice.add_path(
-                _path,
-                _settings["initial"],
-                gettextcallback=_settings.get("textformat", lambda p, v: v),
-                writeable=_path not in ("/Ac/StatusCode", "/Status"),
-                onchangecallback=self._handlechangedvalue,
-            )
 
     def _add_diagnostics(self, meter_mode: int | None) -> None:
         settings = self._settings
@@ -269,7 +184,7 @@ class DbusSun2000Service:
             if self._smart_meter is not None:
                 self._victron = victron_shadow.VictronShadow()
                 bus = getattr(settings, "dbus_conn", None)
-                if hasattr(bus, "call_async"):
+                if bus is not None and hasattr(bus, "call_async"):
                     self._gx_reader = VictronReader(bus)
 
     def _add_panel(self, meter_mode: int | None) -> str | None:
@@ -295,7 +210,7 @@ class DbusSun2000Service:
                     State="meter-disabled" if self._smart_meter is None else "waiting"
                 ),
             )
-            self._panel = power_panel.view(**self._panel_inputs)
+            self._panel: Sample | None = power_panel.view(**self._panel_inputs)
             for name, value in self._panel.items():
                 self._dbusservice.add_path(
                     power_panel.ROOT + name, value, writeable=False
@@ -454,6 +369,11 @@ class DbusSun2000Service:
                 self._poll.mode,
                 next_delay_ms,
             )
+        self._schedule_diagnostics(meter_data, start, next_delay_ms)
+
+    def _schedule_diagnostics(
+        self, meter_data: Sample | None, start: float, next_delay_ms: int
+    ) -> None:
         # Commit PV first. Count meter time towards the polling interval but
         # don't start another cycle until this one has released the socket.
         if self._panel_inputs is not None:
@@ -538,26 +458,38 @@ class DbusSun2000Service:
         finally:
             self._schedule_next_update(round((due - time.monotonic()) * 1000))
 
+    def _estimate(
+        self,
+        shadow: power_shadow.PowerShadow,
+        pv: Sample | None,
+        snapshot: Sample | None,
+        start: float,
+    ) -> tuple[str | None, Sample | None]:
+        # Bound skew from the beginning of the PV read, including retries.
+        now = time.time()
+        pv_time = now - (time.monotonic() - start)
+        problem: str | None
+        result: Sample | None
+        if self._poll.consecutive:
+            problem = "inverter-offline"
+            result = shadow.reset(problem)
+        elif not getattr(self._data_connector, "power_sample_valid", True):
+            problem = "invalid-power"
+            result = shadow.reset(problem)
+        else:
+            problem = power_shadow.pv_problem(pv, pv_time, now)
+            result = shadow.update(pv, pv_time, snapshot, now)
+        return problem, result
+
     def _update_shadow(
         self, pv: Sample | None, snapshot: Sample | None, start: float
     ) -> None:
         if self._shadow is None:
             return
-        problem = "error"
+        problem: str | None = "error"
         result = None
         try:
-            # Bound skew from the beginning of the PV read, including retries.
-            now = time.time()
-            pv_time = now - (time.monotonic() - start)
-            if self._poll.consecutive:
-                problem = "inverter-offline"
-                result = self._shadow.reset(problem)
-            elif not getattr(self._data_connector, "power_sample_valid", True):
-                problem = "invalid-power"
-                result = self._shadow.reset(problem)
-            else:
-                problem = power_shadow.pv_problem(pv, pv_time, now)
-                result = self._shadow.update(pv, pv_time, snapshot, now)
+            problem, result = self._estimate(self._shadow, pv, snapshot, start)
             if result is not None:
                 self._publish_shadow(result)
         except Exception:
@@ -662,29 +594,6 @@ class DbusSun2000Service:
 
 def exit_mainloop(mainloop: GLib.MainLoop) -> None:
     mainloop.quit()
-
-
-def _format_smart_meter(path: str, value: Any) -> str:
-    if value is None:
-        return "---"
-    field = METER_FIELDS.get(path.removeprefix(SMART_METER_ROOT))
-    if field is not None:
-        if field.value.mapping:
-            return field.value.mapping.get(value, str(value))
-        if field.value.unit:
-            return f"{value} {field.value.unit}"
-    return str(value)
-
-
-def _build_dbus_paths() -> dict[str, Sample]:
-    paths = {}
-    for path, spec in SERVICE_METRICS.items():
-        path_spec = {"initial": spec["initial"]}
-        formatter_key = spec.get("formatter")
-        if formatter_key is not None:
-            path_spec["textformat"] = FORMATTERS[formatter_key]
-        paths[path] = path_spec
-    return paths
 
 
 def _is_unconfigured_host(host: object) -> bool:

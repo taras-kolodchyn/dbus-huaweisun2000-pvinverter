@@ -1,8 +1,12 @@
 """Read Huawei's meter block through the inverter's existing FC03 session."""
 
+from __future__ import annotations
+
 import logging
 import time
+from collections.abc import Callable
 
+from .telemetry import Row, RangeReader
 from .sun2000_modbus import datatypes
 from .sun2000_modbus.registers import MeterEquipmentRegister as Meter
 
@@ -43,13 +47,16 @@ THREE_PHASE = {
 FIELDS = {**IDENTITY, **COMMON, **THREE_PHASE}
 
 
-def _decode_field(payload, field):
+def _decode_field(payload: bytes, field: Meter) -> float | None:
     reg = field.value
     offset = (reg.address - START) * 2
     raw = datatypes.decode(payload[offset : offset + reg.quantity * 2], reg.data_type)
+    if not isinstance(raw, int):
+        raise ValueError("Expected a numeric meter register")
     if reg.mapping is not None:
         return raw if raw in reg.mapping else None
 
+    assert reg.gain is not None
     # All measurements are signed. In particular, 0xffffffff is a valid -1 W.
     limit = 1 << (reg.quantity * 16 - 1)
     if raw in (-limit, limit - 1):
@@ -59,10 +66,10 @@ def _decode_field(payload, field):
     return raw if reg.gain == 1 else raw / reg.gain
 
 
-def decode_meter(payload):
+def decode_meter(payload: bytes) -> Row:
     if len(payload) != COUNT * 2:
         raise ValueError(f"Expected {COUNT * 2} meter bytes, got {len(payload)}")
-    data = dict.fromkeys(FIELDS)
+    data: Row = dict.fromkeys(FIELDS)
     for name, field in IDENTITY.items():
         data[name] = _decode_field(payload, field)
     if data["Status"] == 0:
@@ -84,20 +91,22 @@ def decode_meter(payload):
     return data
 
 
-def empty_snapshot(state):
+def empty_snapshot(state: str) -> Row:
     return {**dict.fromkeys(FIELDS), "State": state, "LastUpdateTimestamp": None}
 
 
 class SmartMeterMonitor:
-    def __init__(self, read_range, *, clock=time.monotonic):
+    def __init__(
+        self, read_range: RangeReader, *, clock: Callable[[], float] = time.monotonic
+    ) -> None:
         self._read_range = read_range
         self._clock = clock
-        self._next_poll = 0
+        self._next_poll = 0.0
 
-    def poll(self, *, inverter_connected=True):
+    def poll(self, *, inverter_connected: bool = True) -> Row | None:
         """Return a complete snapshot, or None between scheduled meter reads."""
         if not inverter_connected:
-            self._next_poll = 0
+            self._next_poll = 0.0
             return empty_snapshot("inverter-offline")
         if self._clock() < self._next_poll:
             return None

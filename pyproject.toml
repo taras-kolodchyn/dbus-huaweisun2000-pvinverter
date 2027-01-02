@@ -18,6 +18,7 @@ dependencies = [
 dev = [
     "black==26.10.1",
     "flake8==7.5.0",
+    "mypy==2.5.0",
     "pytest>=8.3",
     "pytest-cov>=5.0",
 ]
@@ -35,3 +36,9 @@ fallback_version = "0+unknown"
 local_scheme = "no-local-version"
 tag_regex = "^v(?P<version>.+)$"
 version_scheme = "no-guess-dev"
+
+[tool.mypy]
+python_version = "3.12"
+strict = true
+files = ["src", "tools"]
+mypy_path = "src:tools:typings"

@@ -1,12 +1,20 @@
 """Compare private GX bundles and isolated controller evidence offline."""
 
+from __future__ import annotations
+
 import argparse
-from datetime import datetime
 import json
-from pathlib import Path
 import re
 import sys
+from datetime import datetime
+from pathlib import Path
+from typing import TYPE_CHECKING
 from zoneinfo import ZoneInfo
+
+if TYPE_CHECKING:
+    from datetime import date
+    from typing import Any
+    from simulation_types import Bundle, Row
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from venus_backup import SETTINGS, load, numeric  # noqa: E402
@@ -20,8 +28,8 @@ BASE = "v3.87"
 TARGET = "v3.90-beta22"
 
 
-def settings_valid(settings, snap, panel, position):
-    def bounded(key, low, high):
+def settings_valid(settings: Row, snap: Row, panel: Row, position: int | None) -> bool:
+    def bounded(key: str, low: int, high: int) -> bool:
         n = settings[key]
         return type(n) is int and low <= n <= high
 
@@ -52,7 +60,9 @@ def settings_valid(settings, snap, panel, position):
     )
 
 
-def history_valid(history, settings, stamp, previous=None):
+def history_valid(
+    history: Row | None, settings: Row, stamp: object, previous: Row | None = None
+) -> bool | None:
     """Keep all baseline openings still within the driver's retention window."""
     if history is None or settings["timezone"] is None or not numeric(stamp):
         return None
@@ -70,7 +80,7 @@ def history_valid(history, settings, stamp, previous=None):
         ):
             return False
 
-        def day(row):
+        def day(row: Any) -> date:
             return datetime.fromtimestamp(row[0], zone).date()
 
         last = None
@@ -85,7 +95,8 @@ def history_valid(history, settings, stamp, previous=None):
                 return False
             last = row
         if (
-            day(last) != today
+            last is None
+            or day(last) != today
             or last[0] > stamp
             or (today - day(days[0])).days >= MAX_DAYS
         ):
@@ -110,13 +121,18 @@ def history_valid(history, settings, stamp, previous=None):
         return False
 
 
-def phase(bundle, release, baseline=None, prior=None):
+def phase(
+    bundle: Bundle,
+    release: str,
+    baseline: Bundle | None = None,
+    prior: Row | None = None,
+) -> Row:
     snap, settings, history = bundle
     old = baseline[0] if baseline else None
     result = assess(snap, old)
     checks = result["checks"]
 
-    def check(key, value):
+    def check(key: str, value: object) -> None:
         checks[key] = "unknown" if value is None else "pass" if value else "fail"
 
     check("release", snap.get("venus") == release)
@@ -189,11 +205,15 @@ def phase(bundle, release, baseline=None, prior=None):
     mismatches = [
         k
         for k in STATIC
-        if k in PATHS and k in (direct or {}) and direct[k] != result["fields"][k]
+        if k in PATHS
+        and direct is not None
+        and k in direct
+        and direct[k] != result["fields"][k]
     ]
     check("direct_alignment", None if direct is None else not mismatches)
     changed = []
     if baseline:
+        assert old is not None
         prev = prior or old
         check(
             "sequence",
@@ -225,7 +245,7 @@ def phase(bundle, release, baseline=None, prior=None):
     )
 
 
-def laboratory(data):
+def laboratory(data: Row) -> Row:
     """Validate the fixed test matrix, including requests and modeled readback."""
     expected = {(1, 2, True), (1, 2, False), (1, 1, False), (2, 1, False)}
     evidence = []
@@ -293,7 +313,12 @@ def laboratory(data):
     return dict(status="review") if expected else dict(status="pass", cases=evidence)
 
 
-def report(before=None, after=None, rollback=None, lab=None):
+def report(
+    before: Bundle | None = None,
+    after: Bundle | None = None,
+    rollback: Bundle | None = None,
+    lab: Row | None = None,
+) -> Row:
     if (after or rollback) and not before:
         raise ValueError("Post-boot comparison needs a baseline")
     stages = {}
@@ -350,7 +375,7 @@ def report(before=None, after=None, rollback=None, lab=None):
     )
 
 
-def main():
+def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     for name in ("before", "after", "rollback", "lab"):
         parser.add_argument("--" + name, type=Path)
@@ -363,7 +388,10 @@ def main():
             for path in (args.before, args.after, args.rollback)
         ]
         result = report(
-            *bundles, lab=json.loads(args.lab.read_text()) if args.lab else None
+            bundles[0],
+            bundles[1],
+            bundles[2],
+            lab=json.loads(args.lab.read_text()) if args.lab else None,
         )
         print(json.dumps(result, allow_nan=False, indent=2))
     except (OSError, ValueError, TypeError, ArithmeticError) as exc:

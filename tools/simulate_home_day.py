@@ -1,19 +1,27 @@
 """Compare Total and Per Phase for one synthetic day on AC-Out. Offline only."""
 
+from __future__ import annotations
+
 import argparse
 import csv
-from dataclasses import asdict, dataclass
 import json
 import math
-from pathlib import Path
 import sys
+from dataclasses import asdict, dataclass
+from pathlib import Path
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from collections.abc import Iterable, Iterator
+    from typing import Any
+    from simulation_types import Phases, Row
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from simulate_ac_coupling import (  # noqa: E402
-    CHARGER_A,
+    CHARGER_A as CHARGER_A,
     INVERTER_W,
     NOMINAL_WH,
-    PV_RATING_W,
+    PV_RATING_W as PV_RATING_W,
 )
 from simulate_venus_ess import (  # noqa: E402
     DEVICE_TIMERS,
@@ -46,7 +54,7 @@ class Config:
     mppt_peak_w: int = 0
     device_ttl: int = 10
 
-    def __post_init__(self):
+    def __post_init__(self) -> None:
         for name, upper in (
             ("peak_w", 14000),
             ("mppt_peak_w", 48 * (70 + 100)),
@@ -78,14 +86,14 @@ class Config:
 
 @dataclass(frozen=True)
 class Input:
-    loads: tuple[int, int, int]
+    loads: tuple[int, ...]
     available_w: int
     vaillant_w: int = 0  # Included in loads.
     grid: bool = True
     mppt_w: int = 0
 
 
-def profile(config):
+def profile(config: Config) -> Iterator[Input]:
     """Identical, deterministic inputs for both strategies. Local time, no DST."""
     # Synthetic appliance windows in minutes from midnight, end exclusive.
     appliances = (
@@ -123,7 +131,7 @@ def profile(config):
         for second in range(60 * minute, 60 * minute + 60):
             extra = 3000 if 12 * 3600 + 15 * 60 <= second < DROP else 0
             loads = tuple(w + heat // 3 + extra for w in base)
-            sun = 0
+            sun: float = 0
             if 6 * 3600 < second < 18 * 3600:
                 sun = math.sin(math.pi * (second / 3600 - 6) / 12) ** 2
                 for center, half_width, depth in ((570, 16, 0.75), (880, 24, 0.8)):
@@ -143,12 +151,12 @@ def profile(config):
 @dataclass(frozen=True)
 class Sample:
     second: int
-    loads: tuple[int, int, int]
+    loads: tuple[int, ...]
     available_w: int
     pv_w: float
     vaillant_w: int
     grid: bool
-    phases: tuple[float, float, float]
+    phases: Phases
     soc: float
     battery_w: float
     loss_w: float
@@ -160,10 +168,13 @@ class Sample:
     limit_w: int
 
 
-def dispatch(config, mode, point, pv, charge, discharge):
+def dispatch(
+    config: Config, mode: str, point: Input, pv: float, charge: float, discharge: float
+) -> tuple[Phases, float, float, float, float, float]:
     """Balance the three converters on a common DC bus for one second."""
     target = config.setpoint_w if point.grid else 0
     demand = tuple(load - pv / 3 for load in point.loads)
+    requested: Phases
     if point.grid and mode == "total":
         requested = ((sum(demand) - target) / 3,) * 3
     else:
@@ -182,15 +193,15 @@ def dispatch(config, mode, point, pv, charge, discharge):
 
 
 def converters(
-    requested,
-    eta,
-    charge,
-    discharge,
-    dc_pv,
-    phase_charge=PHASE_CHARGE_W,
+    requested: Phases,
+    eta: float,
+    charge: float,
+    discharge: float,
+    dc_pv: float,
+    phase_charge: float = PHASE_CHARGE_W,
     *,
-    priority="mppt",
-):
+    priority: str = "mppt",
+) -> tuple[Phases, float, float, float]:
     """Share a DC bus. Positive AC means inverting, positive battery means charging."""
     into = [min(max(-w, 0) * eta, phase_charge) for w in requested]
     out = [min(max(w, 0), INVERTER_W) / eta for w in requested]
@@ -208,7 +219,9 @@ def converters(
     return ac, battery, losses, mppt
 
 
-def samples(config, mode, inputs=None):
+def samples(
+    config: Config, mode: str, inputs: Iterable[Input] | None = None
+) -> Iterator[Sample]:
     """Advance one second per input, sampling output before each new command."""
     if mode not in MODES:
         raise ValueError("Expected total or per-phase")
@@ -279,7 +292,7 @@ def samples(config, mode, inputs=None):
         inverter.advance(t, command)
 
 
-def powers(row):
+def powers(row: Sample) -> Row:
     # Split direction before integration, including within a single CSV bin.
     grid = sum(row.phases)
     return {
@@ -301,15 +314,18 @@ def powers(row):
     }
 
 
-def clock(second):
+def clock(second: int) -> str:
     hour, remainder = divmod(second, 3600)
     minute, sec = divmod(remainder, 60)
     return f"{hour:02d}:{minute:02d}:{sec:02d}"
 
 
-def summarize(config, mode, writer=None, interval=60):
+def summarize(config: Config, mode: str, writer: Any = None, interval: int = 60) -> Row:
     """Integrate one-second samples. CSV interval affects presentation only."""
-    total, bucket = {}, {}
+    total: dict[str, float] = {}
+    bucket: dict[str, float] = {}
+    peak_phase: float
+    peak_excess: float
     phase_exports = [0.0] * 3
     peak = peak_phase = peak_excess = drop = commands = requests = 0
     export_s = phase_export_s = island_s = offline_pv = phase_export_dark = 0
@@ -428,7 +444,7 @@ def summarize(config, mode, writer=None, interval=60):
     }
 
 
-def compare(config, writer=None, interval=60):
+def compare(config: Config, writer: Any = None, interval: int = 60) -> Row:
     if interval not in (1, 60, 300, 900):
         raise ValueError("Expected 1, 60, 300 or 900 seconds")
     return {
@@ -442,7 +458,7 @@ def compare(config, writer=None, interval=60):
     }
 
 
-def main():
+def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     defaults = Config()
     for field, value in asdict(defaults).items():

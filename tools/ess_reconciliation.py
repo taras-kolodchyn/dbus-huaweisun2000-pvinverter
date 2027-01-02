@@ -24,7 +24,13 @@ class Reconciliation:
     A missing or contradictory trajectory cannot be repaired by a later plateau.
     """
 
-    def __init__(self, intent, rating, rate_w_s):
+    invalid: str | None
+    issue: str | None
+    first: int | None
+    last_good: tuple[int, int] | None
+    ac: float
+
+    def __init__(self, intent: Intent, rating: int, rate_w_s: float) -> None:
         self.intent = intent
         self.rating = rating
         self.rate = rate_w_s
@@ -34,7 +40,7 @@ class Reconciliation:
         self.interior = False
         self.invalid = self.issue = None
 
-    def site(self, stamp, ac_w, solar_floor_w):
+    def site(self, stamp: int, ac_w: float, solar_floor_w: float) -> None:
         """Consume a synchronous AC balance and independent solar lower bound."""
         if self.invalid:
             return
@@ -57,7 +63,7 @@ class Reconciliation:
                 self.interior = True
             self.stamp, self.ac = stamp, ac_w
 
-    def _site_issue(self, now, power):
+    def _site_issue(self, now: int, power: int) -> str | None:
         if self.invalid:
             return self.invalid
         if self.stamp == self.intent.sent:
@@ -73,11 +79,11 @@ class Reconciliation:
             return "ac-disagreement"
         return None
 
-    def observe(self, now, limit, power):
+    def observe(self, now: int, limit: int | None, power: int) -> str | None:
         command = self.intent
         if self.first is not None and limit != self.first:
             return "inconsistent-limit"
-        if limit not in (command.target, command.previous):
+        if limit is None or limit not in (command.target, command.previous):
             return "foreign-limit"
         if self.first is not None and limit == command.previous:
             return "previous-limit"

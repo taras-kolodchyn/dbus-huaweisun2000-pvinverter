@@ -1,7 +1,13 @@
 """Optional inventory of seven holding registers. Never authorize control."""
 
-import time
+from __future__ import annotations
 
+import time
+from collections.abc import Callable
+
+from .telemetry import Row, RangeReader
+
+Outcome = tuple[str, float | None]
 ROOT = "/Diagnostics/PowerReadiness/"
 # Address, number of 16-bit words, divisor, highest plausible raw value.
 # 42143 stays raw. Readability does not establish the model's enum mapping.
@@ -18,16 +24,19 @@ INTERVAL = 5
 RESCAN = 300
 
 
-def empty(state="waiting"):
-    row = dict(State=state, Reasons=state, LastUpdateTimestamp=None, ControlEnabled=0)
+def empty(state: str = "waiting") -> Row:
+    row: Row = dict(
+        State=state, Reasons=state, LastUpdateTimestamp=None, ControlEnabled=0
+    )
     for address in REGISTERS:
         row[f"R{address}/Status"] = "unknown"
         row[f"R{address}/Value"] = None
     return row
 
 
-def read_register(read_range, address, rating):
-    words, divisor, high = REGISTERS[address]
+def read_register(read_range: RangeReader, address: int, rating: float) -> Outcome:
+    words, divisor, maximum = REGISTERS[address]
+    high: float | None = rating if address == 40126 else maximum
     try:
         data = read_range(address, quantity=words, retries=1, retry_delay=0)
     except Exception as exc:
@@ -41,8 +50,6 @@ def read_register(read_range, address, rating):
     if not isinstance(data, (bytes, bytearray)) or len(data) != 2 * words:
         return "invalid", None
     raw = int.from_bytes(data, "big")
-    if address == 40126:
-        high = rating
     if (
         raw == (1 << (words * 16)) - 1
         or (high is not None and raw > high)
@@ -52,7 +59,7 @@ def read_register(read_range, address, rating):
     return "readable", raw if divisor == 1 else raw / divisor
 
 
-def verdict(row, rating):
+def verdict(row: Row, rating: float) -> None:
     """Distinguish known blockers from behavior FC03 alone cannot verify."""
     reasons = [
         f"{addr}-{row[f'R{addr}/Status']}"
@@ -81,20 +88,22 @@ def verdict(row, rating):
 class PowerProbe:
     """One FC03 after a PV cycle, on the same serial worker as PV and meter."""
 
-    def __init__(self, read_range, clock=time.monotonic):
+    def __init__(
+        self, read_range: RangeReader, clock: Callable[[], float] = time.monotonic
+    ) -> None:
         self.read_range = read_range
         self.clock = clock
         self.reset()
 
-    def reset(self):
-        self.rating = None
-        self.due = 0
+    def reset(self) -> None:
+        self.rating: float | None = None
+        self.due = 0.0
         self.index = 0
         self.row = empty()
 
-    def poll(self, rating):
+    def poll(self, rating: float | None) -> Row | None:
         if (
-            type(rating) not in (int, float)
+            (type(rating) is not int and type(rating) is not float)
             or not 0 < rating < 2**31
             or int(rating) != rating
         ):

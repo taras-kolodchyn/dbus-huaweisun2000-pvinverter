@@ -13,7 +13,7 @@ class Decision:
     changed: bool
 
 
-def _validate(value, name, maximum=float_info.max):
+def _validate(value: float, name: str, maximum: float = float_info.max) -> float:
     if (
         isinstance(value, bool)
         or not isinstance(value, (float, int))
@@ -40,7 +40,7 @@ class PowerLimiter:
         step_watts: int = 1,
         hold_seconds: float = 30,
         timeout_seconds: float = 60,
-    ):
+    ) -> None:
         if type(max_watts) is not int or not 0 < max_watts <= float_info.max:
             raise ValueError("max_watts must be a positive integer")
         if type(step_watts) is not int or not 1 <= step_watts <= max_watts:
@@ -62,12 +62,13 @@ class PowerLimiter:
             else _validate(fallback_watts, "fallback_watts", max_watts)
         )
         self._limit = self._bounded(self._fallback)
-        self._now = 0
-        self._expires_at = None
-        self._request = self._pending = self._limit
-        self._rise_since = None
+        self._now = 0.0
+        self._expires_at: float | None = None
+        self._request: float = self._limit
+        self._pending = self._limit
+        self._rise_since: float | None = None
 
-    def _bounded(self, watts):
+    def _bounded(self, watts: float) -> int:
         return int(min(watts, self._ceiling)) // self._step * self._step
 
     def update(

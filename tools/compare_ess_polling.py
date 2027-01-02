@@ -1,20 +1,26 @@
 """Paired synthetic ESS request traces. No D-Bus, TCP or live telemetry."""
 
+from __future__ import annotations
+
 import argparse
+import json
+import random
+import sys
 from collections import Counter
 from contextlib import closing
-import json
 from pathlib import Path
-import random
 from statistics import median
-import sys
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from simulation_types import Row
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from ess_dongle import GROUP_MS, POLICIES, TimedDongle  # noqa: E402
 from simulate_venus_ess import RAMP_MODES  # noqa: E402
 
 
-def staircase(gradient, mode, group_ms):
+def staircase(gradient: float, mode: str, group_ms: int) -> Row:
     """Repeat four ESS cuts, scoring physical AC separately from 40126."""
     requests = {0: 9000, 2000: 8950, 4000: 8900, 6000: 8850}
     with closing(
@@ -35,7 +41,9 @@ def staircase(gradient, mode, group_ms):
         return dict(**result, commands=lab.commands, confirmed=lab.confirmed)
 
 
-def trial(policy, case, seed, gradient, *, block_overhead_ms=0):
+def trial(
+    policy: str, case: str, seed: int, gradient: float, *, block_overhead_ms: int = 0
+) -> Row:
     """One minute of night, 90 s unrestricted, a cut, load loss and rebound."""
     with closing(
         TimedDongle(
@@ -61,6 +69,7 @@ def trial(policy, case, seed, gradient, *, block_overhead_ms=0):
             lab.request(9000 if second < 165 else 0 if second < 185 else 10500)
         lab.advance(240000)
         result = lab.summary()
+        assert lab.trace is not None
         polls = [
             e["ms"] for e in lab.trace if e["event"] == "send" and e["kind"] == "pv"
         ]
@@ -81,7 +90,7 @@ def trial(policy, case, seed, gradient, *, block_overhead_ms=0):
         return result
 
 
-def _paired(reference, blocks):
+def _paired(reference: list[tuple[int, bool]], blocks: list[tuple[int, bool]]) -> Row:
     """Keep regressions visible even if the aggregate success count improves."""
     counts = dict(less_busy=0, more_busy=0, equal_busy=0, gained_3s=0, lost_3s=0)
     for (busy, timely), (new_busy, new_timely) in zip(reference, blocks, strict=True):
@@ -93,7 +102,7 @@ def _paired(reference, blocks):
     return counts
 
 
-def compare(count, gradient, *, block_overhead_ms=0):
+def compare(count: int, gradient: float, *, block_overhead_ms: int = 0) -> Row:
     if type(count) is not int or not 1 <= count <= 10000:
         raise ValueError("Expected 1 to 10000 seeds")
     report = {}
@@ -145,6 +154,7 @@ if __name__ == "__main__":
     )
     args = parser.parse_args()
     try:
+        report: Row | list[Row]
         if args.staircase:
             report = [
                 staircase(args.gradient, m, g)

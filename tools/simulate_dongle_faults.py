@@ -1,10 +1,16 @@
 """Exercise the synthetic source controller through paired loopback Modbus TCP."""
 
+from __future__ import annotations
+
 import argparse
-from dataclasses import dataclass
 import json
-from pathlib import Path
 import sys
+from dataclasses import dataclass
+from pathlib import Path
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from simulation_types import Row
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
@@ -14,7 +20,7 @@ from simulate_venus_ess import DEVICE_TIMERS  # noqa: E402
 
 @dataclass(frozen=True)
 class Scenario:
-    events: tuple = ()
+    events: tuple[tuple[int, str, int], ...] = ()
     write_fault: str | None = None
     renewal_fault: str | None = None
     delay: int = 1
@@ -50,7 +56,14 @@ CASES = {
 }
 
 
-def simulate(name, *, gradient=0.5, ttl=90, guarded=True, trace=False):
+def simulate(
+    name: str,
+    *,
+    gradient: float = 0.5,
+    ttl: int = 90,
+    guarded: bool = True,
+    trace: bool = False,
+) -> Row:
     case = CASES[name]
     model = PowerLimitModel(
         source_policy=True,
@@ -118,7 +131,7 @@ def simulate(name, *, gradient=0.5, ttl=90, guarded=True, trace=False):
     return summary
 
 
-def main():
+def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--scenario", choices=CASES)
     parser.add_argument("--gradient", type=float, choices=(0.5, 5))

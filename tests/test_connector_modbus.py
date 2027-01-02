@@ -738,10 +738,11 @@ def test_get_data_falls_back_to_separate_live_ranges_when_combined_read_fails(
         holder["instance"] = CombinedReadFallbackSun2000(values=values)
         return holder["instance"]
 
+    now = 0.0
     collector = cm.ModbusDataCollector2000Delux(
         inverter_factory=factory,
         power_correction_factor=1.0,
-        time_fn=lambda: 0.0,
+        time_fn=lambda: now,
     )
     collector.set_phase_type("Single-phase")
 
@@ -760,7 +761,7 @@ def test_get_data_falls_back_to_separate_live_ranges_when_combined_read_fails(
         (32114, 32115),
         (40562, 40563),
     ]
-    collector._time_fn = lambda: 60.0
+    now = 60.0
     assert collector.getData()["/StatusCode"] == 7
     assert holder["instance"].read_range_calls.count(COMBINED_LIVE_RANGE_KEY) == (
         1 if permanent else 2
@@ -1980,3 +1981,35 @@ def test_health_sentinels_never_appear_as_measurements():
     c.getData()
     sample = c.diagnostic_sample
     assert sample.temperature is sample.efficiency is sample.resistance is None
+
+
+def test_block_preserves_text_for_unscaled_identity_and_rejects_text_power(monkeypatch):
+    from dbus_huaweisun2000_pvinverter.modbus_groups import _decode_range_register
+
+    model = registers.InverterEquipmentRegister.Model
+    payload = b"\0\0" + b"SUN2000".ljust(2 * model.value.quantity, b"\0")
+    assert _decode_range_register(payload, model.value.address - 1, model) == "SUN2000"
+    power = registers.InverterEquipmentRegister.ActivePower
+    monkeypatch.setattr(datatypes, "decode", lambda *_: "100")
+    with pytest.raises(ValueError, match="numeric register"):
+        _decode_range_register(bytes(4), power.value.address, power)
+
+
+def test_cached_groups_are_isolated_and_empty_refresh_cannot_extend_freshness():
+    from dbus_huaweisun2000_pvinverter.modbus_groups import GroupCache
+
+    group = dict(start=10, end=11, refresh_interval_s=5, registers={})
+    now = 100
+    cache = GroupCache(lambda: now)
+    other = GroupCache(lambda: now)
+    sample = {"watts": 2300}
+    cache.store(group, sample)
+    sample["watts"] = 0
+    assert other.lookup(group) is None
+    assert cache.lookup(group) == {"watts": 2300}
+    now += 4
+    cache.store(group, {})
+    assert cache.fresh(group, cache.lookup(group))
+    now += 1
+    assert not cache.fresh(group, cache.lookup(group))
+    assert cache.stamp(group, 0) == 100

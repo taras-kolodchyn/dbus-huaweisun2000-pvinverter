@@ -1,12 +1,23 @@
 """Fit an apparent linear power transition to interval-timed register reads."""
 
+from __future__ import annotations
+
 import math
 from statistics import mean
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from collections.abc import Sequence
+    from simulation_types import Row
 
 RATING_W = 30000
 
 
-def _delays(lower, upper, seconds_per_watt):
+def _delays(
+    lower: Sequence[Sequence[float]],
+    upper: Sequence[Sequence[float]],
+    seconds_per_watt: float,
+) -> list[float] | None:
     earliest = max(t - w * seconds_per_watt for t, w in lower)
     latest = min(t - w * seconds_per_watt for t, w in upper)
     if earliest > latest + 1e-9:
@@ -14,9 +25,12 @@ def _delays(lower, upper, seconds_per_watt):
     return [earliest, max(earliest, latest)]
 
 
-def _range(lower, upper):
+def _range(
+    lower: Sequence[Sequence[float]], upper: Sequence[Sequence[float]]
+) -> tuple[float, float] | None:
     """Eliminate delay from each pair of lower and upper bounds."""
-    lo, hi = 0, math.inf
+    lo: float = 0
+    hi = math.inf
     for start, a in lower:
         for end, b in upper:
             # start - a*q <= end - b*q, where q is seconds per watt.
@@ -31,7 +45,13 @@ def _range(lower, upper):
     return lo, max(hi, lo)
 
 
-def _estimate(interior, lower, upper, lo, hi):
+def _estimate(
+    interior: Sequence[Sequence[float]],
+    lower: Sequence[Sequence[float]],
+    upper: Sequence[Sequence[float]],
+    lo: float,
+    hi: float,
+) -> Row:
     """Project a midpoint regression onto the feasible delay/rate region."""
     avg_w = mean(w for w, _ in interior)
     avg_t = mean(t for _, t in interior)
@@ -39,7 +59,9 @@ def _estimate(interior, lower, upper, lo, hi):
         (w - avg_w) ** 2 for w, _ in interior
     )
     q = min(hi, max(lo, slope))
-    first, last = _delays(lower, upper, q)
+    bounds = _delays(lower, upper, q)
+    assert bounds is not None
+    first, last = bounds
     delay = min(last, max(first, avg_t - avg_w * q))
     return dict(
         rate_W_s=1 / q,
@@ -48,7 +70,14 @@ def _estimate(interior, lower, upper, lo, hi):
     )
 
 
-def transition(samples, initial, target, tolerance, *, nominal=None):
+def transition(
+    samples: Sequence[Sequence[float]],
+    initial: float,
+    target: float,
+    tolerance: float,
+    *,
+    nominal: float | None = None,
+) -> Row:
     """Time is relative to dispatch, or earliest possible release for a rise.
 
     The reading can occur anywhere in its request window. Assume a flat
@@ -58,12 +87,13 @@ def transition(samples, initial, target, tolerance, *, nominal=None):
     """
     sign = 1 if target > initial else -1
     step = abs(target - initial)
-    result = dict(status="incomplete", fit=None, nominal_delay_s=None)
+    result: Row = dict(status="incomplete", fit=None, nominal_delay_s=None)
     if step <= 2 * tolerance or len(samples) < 2:
         return result
-    lower, upper = [(0, 0)], []
+    lower: list[tuple[float, float]] = [(0, 0)]
+    upper: list[tuple[float, float]] = []
     interior = []
-    previous_start = 0
+    previous_start: float = 0
     reached = 0
     for start, end, power, _ in samples:
         w = sign * (power - initial)
@@ -90,9 +120,12 @@ def transition(samples, initial, target, tolerance, *, nominal=None):
         return {**result, "status": "inconsistent-ramp"}
     lo, hi = bounds
     result["rate_bounds_W_s"] = [1 / hi, 1 / lo if lo else None]
+    earliest = _delays(lower, upper, hi)
+    latest = _delays(lower, upper, lo)
+    assert earliest is not None and latest is not None
     result["delay_bounds_s"] = [
-        _delays(lower, upper, hi)[0],
-        _delays(lower, upper, lo)[1],
+        earliest[0],
+        latest[1],
     ]
     if nominal is not None:
         result["nominal_delay_s"] = _delays(lower, upper, 100 / (nominal * RATING_W))

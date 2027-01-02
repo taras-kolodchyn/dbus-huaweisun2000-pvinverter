@@ -1,14 +1,22 @@
 """Replay extended GX JSON lines offline. No D-Bus or Modbus client."""
 
+from __future__ import annotations
+
 import argparse
+import gzip
+import json
+import sys
+import zlib
 from collections import Counter
 from contextlib import ExitStack
 from dataclasses import asdict
-import gzip
-import json
-import zlib
 from pathlib import Path
-import sys
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from collections.abc import Iterable
+    from typing import TextIO
+    from simulation_types import Row, ShadowSample, Windows
 
 HERE = Path(__file__).resolve().parent
 sys.path[:0] = [str(HERE), str(HERE.parent / "src")]
@@ -16,13 +24,13 @@ sys.path[:0] = [str(HERE), str(HERE.parent / "src")]
 from dbus_huaweisun2000_pvinverter import power_shadow as pv_model  # noqa: E402
 from dbus_huaweisun2000_pvinverter.victron_reader import FIELDS  # noqa: E402
 from dbus_huaweisun2000_pvinverter.victron_shadow import VictronShadow  # noqa: E402
-from simulate_venus_ess import DEVICE_TIMERS, Supervisor  # noqa: E402
-from shadow_quality import Quality, number  # noqa: E402
+from simulate_venus_ess import DEVICE_TIMERS as DEVICE_TIMERS, Supervisor  # noqa: E402
+from shadow_quality import Quality, number as number  # noqa: E402
 from shadow_dynamics import Dynamics, GridRun  # noqa: E402
 from shadow_daily import DayReport, daily_table, trial_windows  # noqa: E402
 
 
-def inputs(record):
+def inputs(record: Row) -> ShadowSample | None:
     """Validate the original pair separately from newer live inverter samples."""
     now = record["timestamp"]
     if "error" in record:
@@ -39,7 +47,7 @@ def inputs(record):
         return None
     if shadow["Victron/State"] in ("inverter-lost", "idle", "error", "meter-disabled"):
         return None
-    pair = {"State": "meter-unavailable"}
+    pair: Row = {"State": "meter-unavailable"}
     live = {"/" + k: v for k, v in pv.items()}
     stamp = pv["Diagnostics/LastUpdateTimestamp"]
     if pv_model.pv_problem(live, stamp, now):
@@ -100,7 +108,19 @@ def inputs(record):
 class Strategy:
     """Recompute a GX strategy and count proposals with ideal 1 s readback."""
 
-    def __init__(self, mode, ttl):
+    covered: float
+    budget_s: float
+    battery_charge_ws: float
+    battery_discharge_ws: float
+    states: Counter[str]
+    controller: Supervisor | None
+    context: tuple[object, ...] | None
+    precise_pair: Row | None
+    last_stamp: float | None
+    last_gx: float | None
+    previous: tuple[float, Row] | None
+
+    def __init__(self, mode: int | None, ttl: int) -> None:
         self.mode = mode
         self.ttl = ttl
         self.states = Counter()
@@ -110,7 +130,7 @@ class Strategy:
         self.battery_charge_ws = self.battery_discharge_ws = 0
         self.reset()
 
-    def reset(self):
+    def reset(self) -> None:
         self.model = VictronShadow()
         self.last_stamp = self.last_gx = self.previous = None
         self.precise_pair = None
@@ -118,7 +138,7 @@ class Strategy:
         self.context = None
         self.target = None
 
-    def command(self, now, row, rating, fresh):
+    def command(self, now: float, row: Row, rating: int, fresh: bool) -> list[Row]:
         context = (row["State"], row["Position"], row["ActiveInput"], rating)
         if context != self.context:
             self.controller = Supervisor("offline", rating, rating, 3, self.ttl)
@@ -138,6 +158,7 @@ class Strategy:
                 if tick == end and (fresh or row["Target"] != self.target)
                 else None
             )
+            assert self.controller is not None
             plan = self.controller.tick(tick, request, self.readback, None)
             if plan.command_watts is not None:
                 self.readback = plan.command_watts
@@ -155,7 +176,7 @@ class Strategy:
             self.target = row["Target"]
         return commands
 
-    def step(self, now, sample, shed):
+    def step(self, now: float, sample: ShadowSample | None, shed: int) -> Row:
         if sample is None:
             self.reset()
             self.states["unavailable"] += 1
@@ -169,7 +190,8 @@ class Strategy:
             return {"State": "out-of-order"}
         if self.precise_pair is not None and pair.get("MeterTimestamp") is not None:
             if (stamp == self.last_stamp and pair != self.precise_pair) or (
-                stamp > self.last_stamp
+                self.last_stamp is not None
+                and stamp > self.last_stamp
                 and pair["MeterTimestamp"] <= self.precise_pair["MeterTimestamp"]
             ):
                 self.reset()
@@ -222,7 +244,7 @@ class Strategy:
         self.previous = (now, row)
         return row
 
-    def report(self):
+    def report(self) -> Row:
         return dict(
             states=dict(self.states),
             covered_s=round(self.covered, 3),
@@ -241,8 +263,15 @@ class Strategy:
 
 
 def replay(
-    lines, ttl=10, pump_w=0, trace=None, *, dynamics=None, daily=None, windows=()
-):
+    lines: Iterable[str],
+    ttl: int = 10,
+    pump_w: int = 0,
+    trace: TextIO | None = None,
+    *,
+    dynamics: Dynamics | None = None,
+    daily: Dynamics | None = None,
+    windows: Windows = (),
+) -> Row:
     if type(pump_w) is not int or pump_w < 0 or pump_w > 100000:
         raise ValueError("Expected a balanced load of 0..100000 W")
     if ttl not in DEVICE_TIMERS:
@@ -319,7 +348,7 @@ def replay(
             last = now
         except (ValueError, KeyError, TypeError, AttributeError, OverflowError) as e:
             raise ValueError(f"Invalid capture at line {index} ({e})") from e
-    if last is None:
+    if last is None or first is None:
         raise ValueError("Empty capture")
     results = {name: model.report() for (name, _), model in strategies.items()}
     report = dict(
@@ -333,7 +362,7 @@ def replay(
         compared_s=round(common_s, 3),
         extra_per_phase_wh=round(delta_ws / 3600, 4) if common_s else None,
     )
-    if runs:
+    if runs and dynamics is not None:
         report["dynamics"] = dict(
             settings=asdict(dynamics),
             grid={
@@ -346,7 +375,7 @@ def replay(
     return report
 
 
-def add_dynamics_options(parser):
+def add_dynamics_options(parser: argparse.ArgumentParser) -> None:
     parser.add_argument(
         "--gradients",
         type=float,
@@ -374,13 +403,13 @@ def add_dynamics_options(parser):
     )
 
 
-def dynamics_options(args):
+def dynamics_options(args: argparse.Namespace) -> Dynamics:
     return Dynamics(
         tuple(args.gradients), args.response_delay, args.readback_delay, args.deadband_w
     )
 
 
-def main():
+def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("capture", type=Path)
     parser.add_argument(

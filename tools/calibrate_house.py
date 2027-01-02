@@ -1,15 +1,24 @@
 """Fit and independently score a grid-connected Quattro model on saved GX data."""
 
+from __future__ import annotations
+
 import argparse
-from collections import Counter, defaultdict
 import gzip
 import json
-from pathlib import Path
-from statistics import median
 import sys
 import zlib
+from collections import defaultdict
+from pathlib import Path
+from statistics import median
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from collections.abc import Iterable
+    from house_profile import Point, Runs
+    from simulation_types import Row
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+from energy_totals import Totals  # noqa: E402
 from house_comparison import GridReplay, energy, wh  # noqa: E402
 from house_profile import Capture  # noqa: E402
 from shadow_daily import trial_windows  # noqa: E402
@@ -18,16 +27,21 @@ MAX_DELAY = 6
 MIN_POLLS = 10
 
 
-def context(x):
+def context(x: Point) -> tuple[int, int, str]:
+    assert x.hub_mode is not None
     return (
         x.position,
         x.hub_mode,
-        {1: "active", 0: "inactive"}.get(x.dess_active, "unknown"),
+        (
+            {1: "active", 0: "inactive"}.get(x.dess_active, "unknown")
+            if x.dess_active is not None
+            else "unknown"
+        ),
     )
 
 
-def segments(points):
-    result = []
+def segments(points: Iterable[Point]) -> Runs:
+    result: Runs = []
     previous = None
     for x in points:
         if (
@@ -42,14 +56,19 @@ def segments(points):
             raise ValueError("Expected chronological grid observations")
         if not x.start and (previous is None or abs(x.time - previous.time - 1) > 1e-6):
             raise ValueError("Missing segment boundary")
-        if x.start or context(x) != context(previous) or x.target != previous.target:
+        if (
+            x.start
+            or previous is None
+            or context(x) != context(previous)
+            or x.target != previous.target
+        ):
             result.append([])
         result[-1].append(x)
         previous = x
     return result
 
 
-def split(runs):
+def split(runs: Runs) -> tuple[Runs, Runs]:
     """Choose the closest whole-segment boundary to 70% of eligible time."""
     if len(runs) < 2:
         return runs, []
@@ -63,13 +82,19 @@ def split(runs):
     return runs[:i], runs[i:]
 
 
-def response(runs):
+def _ac(x: Point) -> tuple[float, ...]:
+    if x.ac_flow is None:
+        raise ValueError("Missing AC measurements")
+    return x.ac_flow
+
+
+def response(runs: Runs) -> tuple[int | None, int]:
     # Compare step magnitudes on the same support at every candidate lag.
     # Held GX rows retain their actual duration but cannot create new steps.
-    errors = [[] for _ in range(MAX_DELAY + 1)]
+    errors: list[list[float]] = [[] for _ in range(MAX_DELAY + 1)]
     for run in runs:
         demand = [sum(x.loads) - x.pv - x.target for x in run]
-        transfer = [sum(x.ac_flow) for x in run]
+        transfer = [sum(_ac(x)) for x in run]
         for i in range(1, len(run) - MAX_DELAY):
             step = demand[i] - demand[i - 1]
             if abs(step) < 200 or run[i].gx_time == run[i - 1].gx_time:
@@ -86,18 +111,19 @@ def response(runs):
     return best[1] if supported else None, n
 
 
-def efficiency(gx):
+def efficiency(gx: Iterable[Point]) -> tuple[float | None, int]:
     samples = []
     for x in gx:
-        into = sum(max(-w, 0) for w in x.ac_flow)
-        out = sum(max(w, 0) for w in x.ac_flow)
+        assert x.measured_battery is not None
+        into = sum(max(-w, 0) for w in _ac(x))
+        out = sum(max(w, 0) for w in _ac(x))
         if abs(into - out) >= 300:
             samples.append((into, out, x.measured_battery - x.mppt))
     n = len(samples)
     if n < MIN_POLLS:
         return None, n
 
-    def loss(eta):
+    def loss(eta: float) -> float:
         return median(abs(a * eta - b / eta - dc) for a, b, dc in samples)
 
     estimate = min((i / 200 for i in range(160, 201)), key=loss)
@@ -105,10 +131,10 @@ def efficiency(gx):
     return (estimate if 0.8 < estimate < 1 else None), n
 
 
-def fit(runs):
+def fit(runs: Runs) -> Row | None:
     # Use one vote per sensor epoch, independently for GX and the paired meter.
-    gx = {}
-    meter = {}
+    gx: dict[float | None, Point] = {}
+    meter: dict[float | None, Point] = {}
     for run in runs:
         for x in run:
             gx.setdefault(x.gx_time, x)
@@ -118,7 +144,7 @@ def fit(runs):
     lag, count = response(runs)
     eta, n = efficiency(gx.values())
     margin = median(
-        sum(x.loads) - x.pv - sum(x.ac_flow) - x.target for x in meter.values()
+        sum(x.loads) - x.pv - sum(_ac(x)) - x.target for x in meter.values()
     )
     residual = [median(x.outside[i] for x in meter.values()) for i in range(3)]
     return dict(
@@ -135,24 +161,35 @@ def fit(runs):
     )
 
 
-def score(runs, floor, profile, *, guard=False, rolling=False):
+def score(
+    runs: Runs,
+    floor: float,
+    profile: Row | None,
+    *,
+    guard: bool = False,
+    rolling: bool = False,
+) -> Row:
     replay = GridReplay(floor, profile, guard=guard, rolling=rolling)
     for run in runs:
         for index, x in enumerate(run):
             replay.step(x, restart=index == 0)
-    return replay.report()
+    result = replay.report()
+    if result is None:
+        raise ValueError("Empty replay")
+    return result
 
 
-def validate(runs, floor, profile):
-    observed = Counter()
-    export_by_state = Counter()
+def validate(runs: Runs, floor: float, profile: Row) -> Row:
+    observed = Totals()
+    export_by_state = Totals()
     export_pairs = set()
     export_seconds = 0
     outside = 0
     lo, hi = profile["soc_range"]
     for run in runs:
         for x in run:
-            observed.update(energy(x.measured_grid, x.measured_battery))
+            assert x.measured_grid is not None and x.measured_battery is not None
+            observed.add(energy(x.measured_grid, x.measured_battery))
             if x.measured_grid < 0:
                 export_seconds += 1
                 export_pairs.add(x.pair_time)
@@ -164,7 +201,7 @@ def validate(runs, floor, profile):
     guarded = score(runs, floor, profile, guard=True) if outside else calibrated
     rolling = score(runs, floor, profile, guard=True, rolling=True)
 
-    def better(result):
+    def better(result: Row) -> bool:
         return all(result[k] < baseline[k] for k in ("grid_mae_w", "battery_mae_w"))
 
     warnings = []
@@ -194,7 +231,9 @@ def validate(runs, floor, profile):
     )
 
 
-def evaluate(points, validation=None, floor=20):
+def evaluate(
+    points: Iterable[Point], validation: list[Point] | None = None, floor: float = 20
+) -> Row:
     if not 20 <= floor <= 100:
         raise ValueError("Invalid SOC floor")
     train = segments(points)
@@ -204,7 +243,9 @@ def evaluate(points, validation=None, floor=20):
         test = segments(validation)
         if train and test and train[-1][-1].time + 1 > test[0][0].time:
             raise ValueError("Overlapping captures")
-    grouped = defaultdict(lambda: ([], []))
+    grouped: dict[tuple[int, int, str], tuple[Runs, Runs]] = defaultdict(
+        lambda: ([], [])
+    )
     for index, runs in enumerate((train, test)):
         for run in runs:
             grouped[context(run[0])][index].append(run)
@@ -240,7 +281,7 @@ def evaluate(points, validation=None, floor=20):
     )
 
 
-def read(path, trial):
+def read(path: Path, trial: Path | None) -> tuple[list[Point], Capture]:
     with (gzip.open if path.suffix == ".gz" else open)(
         path, "rt", encoding="utf-8"
     ) as f:
@@ -249,7 +290,7 @@ def read(path, trial):
         return points, source
 
 
-def main():
+def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("capture", type=Path)
     parser.add_argument("--validate", type=Path)
@@ -264,7 +305,7 @@ def main():
         later = b = None
         if args.validate:
             later, b = read(args.validate, args.validation_trial_dir)
-            if a.last >= b.first:
+            if a.last is None or b.first is None or a.last >= b.first:
                 raise ValueError("Validation must follow training")
         result = evaluate(points, later, args.soc_floor)
         result.update(input=a.report(), validation_input=b.report() if b else None)

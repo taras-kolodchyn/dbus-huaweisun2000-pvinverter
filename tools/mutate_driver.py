@@ -1,16 +1,17 @@
 """Run first-order mutations against a temporary, offline copy of the driver."""
 
 import ast
-from collections.abc import Iterator, Mapping
-from dataclasses import dataclass
-from copy import copy
 import json
 import os
-from pathlib import Path
 import shutil
 import subprocess
 import sys
+from collections.abc import Iterator, Mapping
+from copy import copy
+from dataclasses import dataclass
+from pathlib import Path
 from tempfile import TemporaryDirectory
+from typing import Any
 from xml.etree import ElementTree
 
 PACKAGE = "dbus_huaweisun2000_pvinverter"
@@ -19,7 +20,7 @@ ROOT = Path(__file__).resolve().parents[1]
 Plan = Mapping[str, tuple[str, tuple[str, ...]]]
 PLAN: Plan = {
     "sun2000_modbus/inverter.py": ("test_inverter.py", ("_checked_payload",)),
-    "connector_modbus.py": ("test_connector_modbus.py", ("_can_reuse_cached_group",)),
+    "modbus_groups.py": ("test_connector_modbus.py", ("fresh",)),
     "pv_metrics.py": (
         "test_connector_modbus.py",
         ("pv_summary", "energy_summary", "ac_summary"),
@@ -159,7 +160,7 @@ def equivalence(module: str, function: str, before: str, after: str) -> str | No
     return None
 
 
-def run(root: Path = ROOT, plan: Plan = PLAN) -> dict:
+def run(root: Path = ROOT, plan: Plan = PLAN) -> dict[str, Any]:
     rows = []
     with TemporaryDirectory(prefix="sun2000-mutants-") as tmp:
         folder = Path(tmp)

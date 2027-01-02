@@ -2,12 +2,12 @@
 """Offline grid replay for a 30 kW Huawei with a five-second request cadence."""
 
 import argparse
-from collections import deque
-from dataclasses import dataclass
-from hashlib import sha256
 import json
-from pathlib import Path
 import sys
+from collections import deque
+from dataclasses import dataclass, field
+from hashlib import sha256
+from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import Any
 
@@ -494,6 +494,224 @@ def dispatch(
     return None
 
 
+@dataclass
+class _Plant:
+    """Electrical state and cumulative scores survive a controller restart."""
+
+    output: int
+    cap: int = RATING
+    previous_demand: int = 0
+    peak_export: int = 0
+    zero_peak: int = 0
+    zero_export: int = 0
+    drop_peak: int = 0
+    export: int = 0
+    discharge: int = 0
+    writes: int = 0
+    hour_peak: int = 0
+    late: int = 0
+    last: int | None = None
+    recent: deque[int] = field(default_factory=deque)
+
+    def apply(self, tick: int, target: int | None, request: int | None) -> None:
+        if target is not None:
+            self.last = tick
+            self.cap = target
+            self.writes += 1
+            while self.recent and self.recent[0] <= tick - 3600:
+                self.recent.popleft()
+            self.recent.append(tick)
+            self.hour_peak = max(self.hour_peak, len(self.recent))
+        if request is not None and self.cap > request:
+            self.late += 1
+
+    def respond(self, available: int, demand: int, rate: int) -> int:
+        # One-second ramp. Cloud loss can reduce PV instantly.
+        self.output = min(
+            available,
+            max(self.output - rate, min(self.output + rate, self.cap, available)),
+        )
+        surplus = max(0, self.output - demand)
+        self.export += surplus
+        self.peak_export = max(self.peak_export, surplus)
+        if demand == 0:
+            self.zero_peak = max(self.zero_peak, self.output)
+            self.zero_export += self.output
+        if demand < self.previous_demand:
+            self.drop_peak = max(self.drop_peak, surplus)
+        self.previous_demand = demand
+        self.discharge += min(
+            DISCHARGE_LIMIT, max(0, demand - GRID_TARGET - self.output)
+        )
+        return surplus
+
+    def scores(self) -> dict[str, Any]:
+        return dict(
+            writes=self.writes,
+            hour_peak=self.hour_peak,
+            peak_export_w=self.peak_export,
+            zero_load_peak_w=self.zero_peak,
+            zero_load_export_ws=self.zero_export,
+            load_drop_peak_w=self.drop_peak,
+            export_ws=self.export,
+            discharge_ws=self.discharge,
+            export_wh=round(self.export / 3600, 3),
+            discharge_wh=round(self.discharge / 3600, 3),
+            cap_above_request_count=self.late,
+        )
+
+
+class _ReplayController:
+    """Limit decisions may use only observations since the last restart."""
+
+    def __init__(
+        self,
+        budget: WriteBudget | None,
+        rate: int,
+        battery_aware: bool,
+        optimize: bool,
+        refine_cuts: bool,
+        protect_zero: bool,
+    ) -> None:
+        self.budget = budget
+        self.rate = rate
+        self.battery_aware = battery_aware or optimize
+        self.optimize = optimize
+        self.refine_cuts = optimize and refine_cuts
+        self.protect_zero = self.refine_cuts and protect_zero
+        self.cycle_rises = self.grouped = self.early = 0
+        self.held = self.paired = 0
+        self._reset(RATING)
+
+    def _reset(self, cap: int) -> None:
+        # The candidate quantizes before the limiter to retain watt precision
+        # on paired reductions without changing the hold or admission.
+        self.limiter = PowerLimiter(
+            RATING,
+            step_watts=1 if self.refine_cuts else STEP_W,
+            fallback_watts=cap,
+            hold_seconds=RISE_HOLD_S,
+        )
+        self.falling = FallingRequests()
+        self.recovery = CycleRecovery(self.rate)
+        self.priority = ReservePriority(self.rate)
+        self.peak_export = 0
+
+    def restart(self, tick: int, checkpoint: Path | None, cap: int) -> None:
+        if self.budget is not None:
+            if checkpoint is None:
+                raise ValueError("A budget restart needs a checkpoint path")
+            self.budget.advance(tick * 1000)
+            self.budget.save(checkpoint)
+            self.budget = WriteBudget.resume(
+                checkpoint, now_ms=tick * 1000, readback=cap
+            )
+        self.paired += self.falling.paired_cuts
+        self.held += self.priority.held
+        self._reset(cap)
+
+    def _proposal(self, tick: int, sample: BatterySample) -> tuple[int, int | None]:
+        cycle_cap = None
+        conserve = False
+        if self.optimize and self.budget is not None:
+            self.budget.advance(sample.ms)
+            cycle_cap = self.recovery.observe(sample, self.budget)
+            conserve = self.budget.should_conserve() or cycle_cap is not None
+        proposed = self.falling.filter(
+            tick,
+            sample.request,
+            min(sample.limit, sample.output),
+            self.rate,
+            conserve=conserve,
+        )
+        self.grouped += int(proposed != sample.request)
+        if cycle_cap is not None:
+            proposed = min(proposed, cycle_cap)
+        if self.refine_cuts:
+            proposed = self.falling.refine(
+                sample,
+                proposed,
+                self.rate,
+                self.peak_export,
+                conserve,
+                protect_zero=self.protect_zero,
+            )
+        if self.protect_zero and self.budget is not None:
+            plateau = self.recovery.plateau_limit(
+                sample, conserve, self.peak_export, self.budget
+            )
+            if plateau is not None:
+                proposed = plateau
+        return proposed, cycle_cap
+
+    def decide(
+        self, tick: int, plant: _Plant, available: int, request: int | None
+    ) -> int | None:
+        now_ms = tick * 1000
+        proposed = request
+        sample = cycle_cap = None
+        ceiling = RATING
+        if self.battery_aware and request is not None:
+            actual = min(available, plant.output)
+            sample = BatterySample(
+                ms=now_ms,
+                limit=plant.cap,
+                output=actual,
+                available=available,
+                discharge=min(DISCHARGE_LIMIT, max(0, request - actual)),
+                request=request,
+            )
+            proposed, cycle_cap = self._proposal(tick, sample)
+        elif self.protect_zero and request is None:
+            cut = self.recovery.lead_cut(now_ms, plant.cap, plant.output, available)
+            if cut is not None:
+                ceiling = cut
+                self.early += 1
+        wish = self.limiter.update(tick, proposed, ceiling_watts=ceiling).limit_watts
+        budget = self.budget
+        if self.optimize and sample is not None and budget is not None:
+            using_reserve = budget.utilization() >= 1 and not budget.reserve_pressure()
+            wish = self.priority.filter(sample, wish, using_reserve)
+        renew = (
+            plant.last is not None
+            and (tick - plant.last) * 1000 >= RENEWAL_MS
+            and plant.cap < RATING
+        )
+        target = dispatch(
+            budget, now_ms, plant.cap, wish, renew, self.battery_aware, sample
+        )
+        if target is not None and target > plant.cap and target == cycle_cap:
+            self.cycle_rises += 1
+        return target
+
+    def scores(self, seconds: int) -> dict[str, Any]:
+        result: dict[str, Any] = {}
+        if self.budget:
+            self.budget.advance((seconds - 1) * 1000)
+            result.update(self.budget.status())
+        if self.battery_aware:
+            result["grouped_cuts"] = self.grouped
+        if self.optimize:
+            result["reserve_holds"] = self.held + self.priority.held
+            result["cycle_rises"] = self.cycle_rises
+            result["paired_cuts"] = self.paired + self.falling.paired_cuts
+            result["early_cuts"] = self.early
+        return result
+
+
+def _reference_limit(
+    upstream: Any, tick: int, output: int, request: int | None
+) -> int | None:
+    if request is not None:
+        upstream.request(request, tick)
+    proposal = upstream.decide(tick, output)
+    if proposal is None:
+        return None
+    target: int = round(upstream.watt(proposal.level))
+    upstream.written(proposal.level, tick)
+    return target
+
+
 def replay(
     scenario: str,
     seconds: int,
@@ -510,163 +728,25 @@ def replay(
 ) -> dict[str, Any]:
     if optimize and (budget is None or reference is not None):
         raise ValueError("Reserve optimization requires a local write budget")
-    battery_aware = battery_aware or optimize
-    # The candidate quantizes before the limiter so a paired reduction
-    # can retain watt precision without changing the hold or admission.
-    refine_cuts = optimize and refine_cuts
-    protect_zero = refine_cuts and protect_zero
-    step = 1 if refine_cuts else STEP_W
-    limiter = PowerLimiter(RATING, step_watts=step, hold_seconds=RISE_HOLD_S)
-    falling = FallingRequests()
-    recovery = CycleRecovery(rate)
-    cycle_rises = 0
-    priority = ReservePriority(rate)
-    held = peak_export = prior_peak = 0
-    grouped = paired = early = 0
+    controller = _ReplayController(
+        budget, rate, battery_aware, optimize, refine_cuts, protect_zero
+    )
     upstream = reference(RATING) if reference else None
-    cap = RATING
-    output = conditions(scenario, 0)[0]
-    writes = peak = late = export = discharge = 0
-    zero_peak = zero_export = drop_peak = 0
-    previous_demand = 0
-    last = None
-    recent: deque[int] = deque()
+    plant = _Plant(conditions(scenario, 0)[0])
     for tick in range(seconds):
         if tick == restart_at:
-            # Restart the simulated controller only. The plant and its last
-            # effective limit continue while the journal is reloaded.
-            if budget is not None:
-                if checkpoint is None:
-                    raise ValueError("A budget restart needs a checkpoint path")
-                budget.advance(tick * 1000)
-                budget.save(checkpoint)
-                budget = WriteBudget.resume(
-                    checkpoint, now_ms=tick * 1000, readback=cap
-                )
-            limiter = PowerLimiter(
-                RATING, step_watts=step, fallback_watts=cap, hold_seconds=RISE_HOLD_S
-            )
-            paired += falling.paired_cuts
-            # Keep the peak for scoring only. Relearn it after a restart.
-            prior_peak, peak_export = peak_export, 0
-            falling = FallingRequests()
-            recovery = CycleRecovery(rate)
-            held += priority.held
-            priority = ReservePriority(rate)
+            controller.restart(tick, checkpoint, plant.cap)
         available, demand = conditions(scenario, tick)
-        now_ms = tick * 1000
-        request = max(0, demand - GRID_TARGET) if now_ms % SAMPLE_MS == 0 else None
-        target = None
-        cycle_cap = None
-        if upstream:
-            if request is not None:
-                upstream.request(request, tick)
-            proposal = upstream.decide(tick, output)
-            if proposal is not None:
-                target = round(upstream.watt(proposal.level))
-                upstream.written(proposal.level, tick)
-        else:
-            proposed = request
-            sample = None
-            if battery_aware and request is not None:
-                actual = min(available, output)
-                sample = BatterySample(
-                    ms=now_ms,
-                    limit=cap,
-                    output=actual,
-                    available=available,
-                    discharge=min(DISCHARGE_LIMIT, max(0, request - actual)),
-                    request=request,
-                )
-                conserve = False
-                if optimize and budget is not None:
-                    budget.advance(now_ms)
-                    cycle_cap = recovery.observe(sample, budget)
-                    conserve = budget.should_conserve() or cycle_cap is not None
-                proposed = falling.filter(
-                    tick, request, min(cap, actual), rate, conserve=conserve
-                )
-                grouped += int(proposed != request)
-                if cycle_cap is not None:
-                    proposed = min(proposed, cycle_cap)
-                if refine_cuts:
-                    proposed = falling.refine(
-                        sample,
-                        proposed,
-                        rate,
-                        peak_export,
-                        conserve,
-                        protect_zero=protect_zero,
-                    )
-                if protect_zero and budget is not None:
-                    plateau = recovery.plateau_limit(
-                        sample, conserve, peak_export, budget
-                    )
-                    if plateau is not None:
-                        proposed = plateau
-            ceiling = RATING
-            if protect_zero and request is None:
-                cut = recovery.lead_cut(now_ms, cap, output, available)
-                if cut is not None:
-                    ceiling = cut
-                    early += 1
-            wish = limiter.update(tick, proposed, ceiling_watts=ceiling).limit_watts
-            if optimize and sample is not None and budget is not None:
-                using_reserve = (
-                    budget.utilization() >= 1 and not budget.reserve_pressure()
-                )
-                wish = priority.filter(sample, wish, using_reserve)
-            renew = (
-                last is not None and (tick - last) * 1000 >= RENEWAL_MS and cap < RATING
-            )
-            target = dispatch(budget, now_ms, cap, wish, renew, battery_aware, sample)
-        if request is not None and (target if target is not None else cap) > request:
-            late += 1
-        if target is not None:
-            if target > cap and target == cycle_cap:
-                cycle_rises += 1
-            last = tick
-            cap = target
-            writes += 1
-            while recent and recent[0] <= tick - 3600:
-                recent.popleft()
-            recent.append(tick)
-            peak = max(peak, len(recent))
-        # One-second response model. Cloud loss can reduce PV instantly.
-        output = min(available, max(output - rate, min(output + rate, cap, available)))
-        export += max(0, output - demand)
-        peak_export = max(peak_export, output - demand)
-        if demand == 0:
-            zero_peak = max(zero_peak, output)
-            zero_export += output
-        if demand < previous_demand:
-            drop_peak = max(drop_peak, output - demand)
-        previous_demand = demand
-        discharge += min(DISCHARGE_LIMIT, max(0, demand - GRID_TARGET - output))
-    result = dict(
-        writes=writes,
-        hour_peak=peak,
-        peak_export_w=max(prior_peak, peak_export),
-        zero_load_peak_w=zero_peak,
-        zero_load_export_ws=zero_export,
-        load_drop_peak_w=drop_peak,
-        export_ws=export,
-        discharge_ws=discharge,
-        export_wh=round(export / 3600, 3),
-        discharge_wh=round(discharge / 3600, 3),
-        cap_above_request_count=late,
-    )
-    if budget:
-        budget.advance((seconds - 1) * 1000)
-        result.update(budget.status())
-    if battery_aware:
-        result["grouped_cuts"] = grouped
-    if optimize:
-        result["reserve_holds"] = held + priority.held
-        result["cycle_rises"] = cycle_rises
-        result["paired_cuts"] = paired + falling.paired_cuts
-        result["early_cuts"] = early
-    return result
+        request = max(0, demand - GRID_TARGET) if tick * 1000 % SAMPLE_MS == 0 else None
+        target = (
+            _reference_limit(upstream, tick, plant.output, request)
+            if upstream
+            else controller.decide(tick, plant, available, request)
+        )
+        plant.apply(tick, target, request)
+        surplus = plant.respond(available, demand, rate)
+        controller.peak_export = max(controller.peak_export, surplus)
+    return {**plant.scores(), **controller.scores(seconds)}
 
 
 def run(

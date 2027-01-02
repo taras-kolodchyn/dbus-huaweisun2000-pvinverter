@@ -1,18 +1,26 @@
 """Compare synthetic command leases. Never selects a device setting."""
 
+from __future__ import annotations
+
 import argparse
-from dataclasses import replace
 import json
-from pathlib import Path
 import sys
+from dataclasses import replace
+from pathlib import Path
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from collections.abc import Iterator
+    from simulation_types import Row
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from ess_watchdog import DEVICE_TIMERS, ESS_TIMEOUT  # noqa: E402
-from simulate_ac_emergency import Emergency, RATING, SOURCES, simulate  # noqa: E402
+from simulate_ac_coupling import PV_RATING_W as RATING  # noqa: E402
+from simulate_ac_emergency import Emergency, SOURCES, simulate  # noqa: E402
 
 
-def cases(source, gradient, cut):
+def cases(source: str, gradient: float, cut: int) -> Iterator[tuple[str, Emergency]]:
     # All cases run through expiry of the longest renewed lease. A short
     # interruption also probes handoff before/after an assumed expiry.
     base = Emergency(policy="source", source=source, gradient=gradient, seconds=180)
@@ -30,7 +38,7 @@ def cases(source, gradient, cut):
         )
 
 
-def measure(name, case):
+def measure(name: str, case: Emergency) -> Row:
     r = simulate(case, trace=True)
     commands = r["commands"]
     grid = case.source == "grid"
@@ -73,12 +81,12 @@ def measure(name, case):
     )
 
 
-def compare(gradient=5, cut=16):
+def compare(gradient: float = 5, cut: int = 16) -> Row:
     if type(cut) is not int or not 6 <= cut <= 59:
         raise ValueError("Choose a loss time from 6 to 59 seconds")
     results = {}
     for source in SOURCES:
-        rows = []
+        rows: list[Row] = []
         for ttl in (*DEVICE_TIMERS, 0):
             for retained in ((False, True) if ttl else (False,)):
                 tests = [

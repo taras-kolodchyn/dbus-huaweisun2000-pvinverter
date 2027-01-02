@@ -1,20 +1,29 @@
 """Match meter exports to nearby recorded GX observations. No device I/O."""
 
+from __future__ import annotations
+
 import argparse
-from collections import Counter
 import gzip
 import json
-from pathlib import Path
 import sys
 import zlib
+from collections import Counter
+from pathlib import Path
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from collections.abc import Iterable, Iterator, Sequence
+    from simulation_types import Row, ShadowSample, Windows
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from replay_victron_shadow import inputs, number  # noqa: E402
 from shadow_daily import overlaps_trial, trial_windows  # noqa: E402
+from dbus_huaweisun2000_pvinverter.shadow_targets import (  # noqa: E402
+    charge_budget as _charge_budget,
+)
 from dbus_huaweisun2000_pvinverter.power_shadow import MAX_SKEW  # noqa: E402
 from dbus_huaweisun2000_pvinverter.victron_shadow import (  # noqa: E402
     GX_MAX_AGE,
-    _charge_budget,
 )
 
 # Diagnostic thresholds for this capture, not control limits.
@@ -23,7 +32,7 @@ CHANGE_W = 200
 MAX_PAIR_INTERVAL = 12
 
 
-def observation(sample):
+def observation(sample: ShadowSample) -> Row | None:
     _, pv, pair, gx_time, gx, position = sample
     incoming = [gx[f"L{i}/InputPower"] for i in range(1, 4)]
     outgoing = [gx[f"L{i}/OutputPower"] for i in range(1, 4)]
@@ -62,18 +71,20 @@ def observation(sample):
     )
 
 
-def alignment(row):
+def alignment(row: Row) -> tuple[bool, int]:
     # Prefer a complete three-way match before comparing meter/GX distances.
     skewed = row["pv_start"] is not None and abs(row["pv_start"] - row["gx"]) > MAX_SKEW
     return skewed, row["skew_s"]
 
 
-def matched(lines, windows, rejected):
+def matched(
+    lines: Iterable[str], windows: Windows, rejected: Counter[str]
+) -> Iterator[Row]:
     """One closest valid GX per distinct meter timestamp within one segment."""
     last = None
     last_meter = None
     segment = 0
-    groups = {}
+    groups: dict[float, Row] = {}
     for index, line in enumerate(lines, 1):
         try:
             rec = json.loads(line)
@@ -163,7 +174,7 @@ def matched(lines, windows, rejected):
         previous = row
 
 
-def signals(row, previous, following):
+def signals(row: Row, previous: Row | None, following: Row | None) -> Sequence[str]:
     tags = []
     if not row["excess_w"]:
         tags.append("pv-covers-export")
@@ -191,20 +202,22 @@ def signals(row, previous, following):
     return tags
 
 
-def analyze(lines, windows=()):
-    rejected = Counter()
+def analyze(lines: Iterable[str], windows: Windows = ()) -> Row:
+    rejected: Counter[str] = Counter()
     rows = list(matched(lines, windows, rejected))
-    exports = []
+    exports: list[Row] = []
     episodes = above_episodes = 0
-    counts = Counter()
+    counts: Counter[str] = Counter()
     for i, row in enumerate(rows):
         if row["grid_w"] >= 0:
             continue
         prev = rows[i - 1] if i else None
         nxt = rows[i + 1] if i + 1 < len(rows) else None
-        if not row["continuous"] or prev["grid_w"] >= 0:
+        if not row["continuous"] or prev is None or prev["grid_w"] >= 0:
             episodes += 1
-        if row["excess_w"] and (not row["continuous"] or not prev["excess_w"]):
+        if row["excess_w"] and (
+            not row["continuous"] or prev is None or not prev["excess_w"]
+        ):
             above_episodes += 1
         tags = signals(row, prev, nxt)
         row.pop("segment")
@@ -238,7 +251,7 @@ def analyze(lines, windows=()):
     )
 
 
-def main():
+def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("capture", type=Path)
     parser.add_argument("--trial-dir", type=Path)

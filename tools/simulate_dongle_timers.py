@@ -1,9 +1,16 @@
 """One synthetic FC16 limit, four timer hypotheses, no control renewals."""
 
+from __future__ import annotations
+
 import argparse
 import json
-from pathlib import Path
 import sys
+from pathlib import Path
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from collections.abc import Sequence
+    from simulation_types import Row
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from analyze_ess_trial import analyze  # noqa: E402
@@ -25,7 +32,7 @@ CASES = (
 )
 
 
-def measure(mode, case, ttl=90, target=9000):
+def measure(mode: str, case: str, ttl: int = 90, target: int = 9000) -> Row:
     if type(target) is not int or not 0 <= target < RATING:
         raise ValueError("Invalid synthetic watt limit")
     if case not in CASES or type(ttl) is not int or ttl not in DEVICE_TIMERS:
@@ -78,7 +85,7 @@ def measure(mode, case, ttl=90, target=9000):
     )
 
 
-def compare(timers=DEVICE_TIMERS):
+def compare(timers: Sequence[int] = DEVICE_TIMERS) -> list[Row]:
     return [
         measure(mode, case, ttl)
         for ttl in timers
@@ -87,7 +94,7 @@ def compare(timers=DEVICE_TIMERS):
     ]
 
 
-def replay_trial(directory):
+def replay_trial(directory: Path) -> Row:
     report = analyze(directory)
     if "hypotheses" not in report:
         raise ValueError("Expected a local T trial copy")
@@ -119,6 +126,7 @@ if __name__ == "__main__":
         "--trial", type=Path, help="Local copy of a continuous polling trial"
     )
     args = parser.parse_args()
+    output: Row | list[Row]
     if args.trial:
         try:
             output = replay_trial(args.trial)
