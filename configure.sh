@@ -10,12 +10,23 @@ Usage:
   configure.sh [--host HOST] [--port PORT] [--unit UNIT] [--position POSITION]
                [--custom-name NAME] [--phase-type {auto,single-phase,three-phase}]
                [--update-ms MS] [--power-correction FACTOR]
-               [--vrm-instance INSTANCE]
+               [--smart-meter {0,1,indicators}] [--shadow-mode {0,1}]
+               [--power-probe {0,1}] [--vrm-instance INSTANCE]
+
+Smart Meter modes:
+  0             Off (default)
+  1             Local D-Bus diagnostics
+  indicators    Diagnostics and read-only GX/VRM indicators (2)
+
+Shadow mode uses existing three-phase Smart Meter readings. Off by default.
+Power probe adds seven optional FC03 register reads per scan. Off by default.
 
 Examples:
   sh configure.sh --host 192.168.211.50 --port 502 --unit 3
   sh configure.sh --position 2 --custom-name "Huawei SUN2000"
   sh configure.sh --vrm-instance 20
+  sh configure.sh --smart-meter indicators
+  sh configure.sh --shadow-mode 1
   sh configure.sh --show
 EOF
 }
@@ -37,6 +48,15 @@ show_settings() {
     printf 'Position: %s\n' "$(dbus_get /Settings/HuaweiSUN2000/Position)"
     printf 'Update time (ms): %s\n' "$(dbus_get /Settings/HuaweiSUN2000/UpdateTimeMS)"
     printf 'Power correction factor: %s\n' "$(dbus_get /Settings/HuaweiSUN2000/PowerCorrectionFactor)"
+    meter_mode=$(dbus_get /Settings/HuaweiSUN2000/SmartMeter)
+    case "$meter_mode" in
+        0) meter_mode='0 (off)' ;;
+        1) meter_mode='1 (diagnostics)' ;;
+        2) meter_mode='2 (diagnostics and GX/VRM indicators)' ;;
+    esac
+    printf 'Smart Meter monitoring: %s\n' "$meter_mode"
+    printf 'Shadow mode: %s\n' "$(dbus_get /Settings/HuaweiSUN2000/ShadowMode)"
+    printf 'Power probe: %s\n' "$(dbus_get /Settings/HuaweiSUN2000/PowerProbe)"
     printf 'VRM instance: %s\n' \
         "$(dbus_get /Settings/Devices/HuaweiSUN2000/ClassAndVrmInstance)"
 }
@@ -107,6 +127,40 @@ while [ $# -gt 0 ]; do
             ;;
         --power-correction)
             dbus_set /Settings/HuaweiSUN2000/PowerCorrectionFactor "$2"
+            show_after_update=1
+            shift 2
+            ;;
+        --smart-meter)
+            case "${2-}" in
+                0|1) dbus_set /Settings/HuaweiSUN2000/SmartMeter "$2" ;;
+                2|indicators) dbus_set /Settings/HuaweiSUN2000/SmartMeter 2 ;;
+                *)
+                    echo "ERROR: --smart-meter must be 0, 1 or indicators (2)" >&2
+                    exit 1
+                    ;;
+            esac
+            show_after_update=1
+            shift 2
+            ;;
+        --power-probe)
+            case "${2-}" in
+                0|1) dbus_set /Settings/HuaweiSUN2000/PowerProbe "$2" ;;
+                *)
+                    echo "ERROR: --power-probe must be 0 or 1" >&2
+                    exit 1
+                    ;;
+            esac
+            show_after_update=1
+            shift 2
+            ;;
+        --shadow-mode)
+            case "${2-}" in
+                0|1) dbus_set /Settings/HuaweiSUN2000/ShadowMode "$2" ;;
+                *)
+                    echo "ERROR: --shadow-mode must be 0 or 1" >&2
+                    exit 1
+                    ;;
+            esac
             show_after_update=1
             shift 2
             ;;

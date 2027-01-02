@@ -11,6 +11,10 @@ DEFAULT_CUSTOM_NAME = "Huawei SUN2000"
 DEFAULT_POSITION = 0
 DEFAULT_UPDATE_TIME_MS = 3000
 DEFAULT_POWER_CORRECTION_FACTOR = 0.995
+DEFAULT_SMART_METER = 0
+DEFAULT_SHADOW_MODE = 0
+DEFAULT_POWER_PROBE = 0
+SMART_METER_INDICATORS = 2
 ADAPTIVE_POLLING_IDLE_POWER_THRESHOLD_W = 50.0
 ADAPTIVE_POLLING_IDLE_CONFIRM_CYCLES = 3
 ADAPTIVE_POLLING_IDLE_INTERVAL_MULTIPLIER = 5
@@ -28,7 +32,7 @@ def _resolve_log_level(value: str) -> int:
     level = logging.getLevelName(value.upper())
     if isinstance(level, int):
         return level
-    return logging.getLevelName(DEFAULT_LOGLEVEL)
+    return logging.INFO
 
 
 LOGGING = _resolve_log_level(os.getenv(ENV_LOGLEVEL, DEFAULT_LOGLEVEL))

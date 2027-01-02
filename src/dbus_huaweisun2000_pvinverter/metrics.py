@@ -1,44 +1,55 @@
-from .sun2000_modbus import registers
+"""D-Bus metric schema and the subset populated from numeric registers."""
+
+from typing import NotRequired, TypedDict
+
+from .sun2000_modbus.registers import InverterEquipmentRegister as Register
 
 
-def _metric(initial, formatter=None, register=None):
-    spec = {"initial": initial}
+class RegisterMetric(TypedDict):
+    initial: float
+    formatter: str
+    register: Register
+
+
+class DerivedMetric(TypedDict):
+    initial: float | str | None
+    formatter: NotRequired[str]
+
+
+def _metric(initial: float | str | None, formatter: str | None = None) -> DerivedMetric:
+    spec: DerivedMetric = {"initial": initial}
     if formatter is not None:
         spec["formatter"] = formatter
-    if register is not None:
-        spec["register"] = register
     return spec
 
 
 DIRECT_REGISTER_METRICS = {
-    "/Ac/Power": _metric(
-        0, formatter="w", register=registers.InverterEquipmentRegister.ActivePower
+    "/Ac/Power": RegisterMetric(
+        initial=0, formatter="w", register=Register.ActivePower
     ),
-    "/Ac/L1/Current": _metric(
-        0, formatter="a", register=registers.InverterEquipmentRegister.PhaseACurrent
+    "/Ac/L1/Current": RegisterMetric(
+        initial=0, formatter="a", register=Register.PhaseACurrent
     ),
-    "/Ac/L1/Voltage": _metric(
-        0, formatter="v", register=registers.InverterEquipmentRegister.PhaseAVoltage
+    "/Ac/L1/Voltage": RegisterMetric(
+        initial=0, formatter="v", register=Register.PhaseAVoltage
     ),
-    "/Ac/L2/Current": _metric(
-        0, formatter="a", register=registers.InverterEquipmentRegister.PhaseBCurrent
+    "/Ac/L2/Current": RegisterMetric(
+        initial=0, formatter="a", register=Register.PhaseBCurrent
     ),
-    "/Ac/L2/Voltage": _metric(
-        0, formatter="v", register=registers.InverterEquipmentRegister.PhaseBVoltage
+    "/Ac/L2/Voltage": RegisterMetric(
+        initial=0, formatter="v", register=Register.PhaseBVoltage
     ),
-    "/Ac/L3/Current": _metric(
-        0, formatter="a", register=registers.InverterEquipmentRegister.PhaseCCurrent
+    "/Ac/L3/Current": RegisterMetric(
+        initial=0, formatter="a", register=Register.PhaseCCurrent
     ),
-    "/Ac/L3/Voltage": _metric(
-        0, formatter="v", register=registers.InverterEquipmentRegister.PhaseCVoltage
+    "/Ac/L3/Voltage": RegisterMetric(
+        initial=0, formatter="v", register=Register.PhaseCVoltage
     ),
-    "/Dc/Power": _metric(
-        0, formatter="w", register=registers.InverterEquipmentRegister.InputPower
-    ),
-    "/Ac/MaxPower": _metric(
-        20000,
+    "/Dc/Power": RegisterMetric(initial=0, formatter="w", register=Register.InputPower),
+    "/Ac/MaxPower": RegisterMetric(
+        initial=20000,
         formatter="w",
-        register=registers.InverterEquipmentRegister.MaximumActivePower,
+        register=Register.MaximumActivePower,
     ),
 }
 
@@ -57,7 +68,7 @@ DERIVED_SERVICE_METRICS = {
     "/Ac/L1/Frequency": _metric(None, formatter="hz"),
     "/Ac/L1/Energy/Forward": _metric(None, formatter="kwh"),
     "/Ac/L1/Energy/Today": _metric(None, formatter="wh"),
-    "/Ac/StatusCode": _metric(0, formatter="n"),
+    "/Ac/StatusCode": _metric(None, formatter="n"),
     "/Ac/L2/Power": _metric(0, formatter="w"),
     "/Ac/L2/Frequency": _metric(None, formatter="hz"),
     "/Ac/L2/Energy/Forward": _metric(None, formatter="kwh"),
@@ -69,7 +80,25 @@ DERIVED_SERVICE_METRICS = {
     "/Status": _metric(""),
 }
 
-SERVICE_METRICS = {
+SERVICE_METRICS: dict[str, RegisterMetric | DerivedMetric] = {
     **DIRECT_REGISTER_METRICS,
     **DERIVED_SERVICE_METRICS,
 }
+
+# Every new measurement expires with its sample unless explicitly retained.
+# Status text is set separately so it can describe an offline transition.
+RETAINED_METRICS = frozenset(
+    {
+        "/Ac/NumberOfPhases",
+        *(
+            f"/Ac/{prefix}Energy/{period}"
+            for prefix in ("", "L1/", "L2/", "L3/")
+            for period in ("Forward", "Today")
+        ),
+    }
+)
+LIVE_METRICS = tuple(
+    path
+    for path in SERVICE_METRICS
+    if path not in RETAINED_METRICS and path != "/Status"
+) + ("/StatusCode", "/Diagnostics/DeviceStatus", "/Latency")

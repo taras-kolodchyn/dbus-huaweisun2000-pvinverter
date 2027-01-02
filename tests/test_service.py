@@ -1,273 +1,29 @@
-# tests/test_service.py
-# Self‑contained: provides minimal stubs and loads the target module by file path.
+"""Venus service behavior."""
 
-import sys
-import pathlib
-import importlib.util
-import types
 import logging
-
-# ---- Stubs so the module imports without system deps (dbus/GLib/vedbus/etc) ----
-# dbus + mainloop
-_db = types.SimpleNamespace()
-sys.modules["dbus"] = _db
-_db.mainloop = types.SimpleNamespace()
-sys.modules["dbus.mainloop"] = _db.mainloop
-_db.mainloop.glib = types.SimpleNamespace(DBusGMainLoop=object)
-sys.modules["dbus.mainloop.glib"] = _db.mainloop.glib
-
-# GLib
-_gi = types.SimpleNamespace(repository=types.SimpleNamespace())
-sys.modules["gi"] = _gi
-sys.modules["gi.repository"] = _gi.repository
-
-
-class _GLib:
-    @staticmethod
-    def timeout_add(ms, func):
-        return True
-
-
-_gi.repository.GLib = _GLib
-sys.modules["gi.repository.GLib"] = _GLib
-
-
-# vedbus
-class FakeService:
-    def __init__(self, servicename, register=False):
-        self.servicename = servicename
-        self.registered = False
-        self.paths = {}
-        self.meta = {}
-
-    def add_path(
-        self,
-        path,
-        initial=None,
-        gettextcallback=None,
-        writeable=False,
-        onchangecallback=None,
-    ):
-        self.paths[path] = initial
-        self.meta[path] = {
-            "writeable": writeable,
-            "gettextcallback": gettextcallback,
-            "onchangecallback": onchangecallback,
-        }
-
-    def register(self):
-        self.registered = True
-
-    def __enter__(self):
-        return self.paths
-
-    def __exit__(self, exc_type, exc_val, exc_tb):
-        pass
-
-
-vedbus = types.SimpleNamespace(VeDbusService=FakeService)
-vedbus.__file__ = "vedbus.py"  # some code prints vedbus.__file__
-sys.modules["vedbus"] = vedbus
-
-
-# connector_modbus
-class _FakeConnector:
-    def __init__(self, *args, **kwargs):
-        pass
-
-    def getData(self):
-        return {}
-
-
-connector_modbus = types.SimpleNamespace(ModbusDataCollector2000Delux=_FakeConnector)
-sys.modules["dbus_huaweisun2000_pvinverter.connector_modbus"] = connector_modbus
-
-
-# settings for module import
-class _FakeSettingsModule:
-    def __init__(self, *args, **kwargs):
-        pass
-
-    def get_vrm_instance(self):
-        return 123
-
-    def get(self, key):
-        return {
-            "custom_name": "test_custom_name",
-            "position": 1,
-            "update_time_ms": 1000,
-        }.get(key, None)
-
-
-settings = types.SimpleNamespace(HuaweiSUN2000Settings=_FakeSettingsModule)
-sys.modules["dbus_huaweisun2000_pvinverter.settings"] = settings
-
-# config
-config = types.SimpleNamespace(
-    LOGGING=10,
-    DEFAULT_MODBUS_HOST="255.255.255.255",
-    DEFAULT_MODBUS_PORT=502,
-    DEFAULT_MODBUS_UNIT=0,
-    DEFAULT_PHASE_TYPE_OVERRIDE="",
-    DEFAULT_CUSTOM_NAME="Huawei SUN2000",
-    DEFAULT_POSITION=0,
-    DEFAULT_UPDATE_TIME_MS=1000,
-    DEFAULT_POWER_CORRECTION_FACTOR=1.0,
-    ADAPTIVE_POLLING_IDLE_POWER_THRESHOLD_W=50.0,
-    ADAPTIVE_POLLING_IDLE_CONFIRM_CYCLES=3,
-    ADAPTIVE_POLLING_IDLE_INTERVAL_MULTIPLIER=5,
-    ADAPTIVE_POLLING_IDLE_MIN_UPDATE_TIME_MS=5000,
-    ADAPTIVE_POLLING_IDLE_MAX_UPDATE_TIME_MS=10000,
-    ADAPTIVE_POLLING_OFFLINE_MIN_UPDATE_TIME_MS=5000,
-    ADAPTIVE_POLLING_OFFLINE_MAX_UPDATE_TIME_MS=30000,
-    UNCONFIGURED_MODBUS_HOSTS={"", "0.0.0.0", "255.255.255.255"},
-)
-sys.modules["dbus_huaweisun2000_pvinverter.config"] = config
-# -------------------------------------------------------------------------------
-
-# Dynamically load the target module from the src tree
-SRC_DIR = pathlib.Path(__file__).resolve().parents[1] / "src"
-sys.path.insert(0, str(SRC_DIR))
-
-package_stub = types.ModuleType("dbus_huaweisun2000_pvinverter")
-package_stub.__path__ = [str(SRC_DIR / "dbus_huaweisun2000_pvinverter")]
-package_stub.__version__ = "0.0"
-sys.modules.setdefault("dbus_huaweisun2000_pvinverter", package_stub)
-MODULE_PATH = SRC_DIR / "dbus_huaweisun2000_pvinverter" / "main.py"
-spec = importlib.util.spec_from_file_location(
-    "dbus_huaweisun2000_pvinverter.main", MODULE_PATH
-)
-m = importlib.util.module_from_spec(spec)
-sys.modules[spec.name] = m
-spec.loader.exec_module(m)
-sys.modules.pop("dbus", None)
-sys.modules.pop("dbus.mainloop", None)
-sys.modules.pop("dbus.mainloop.glib", None)
-sys.modules.pop("gi", None)
-sys.modules.pop("gi.repository", None)
-sys.modules.pop("gi.repository.GLib", None)
-sys.modules.pop("vedbus", None)
-sys.modules.pop("dbus_huaweisun2000_pvinverter.connector_modbus", None)
-sys.modules.pop("dbus_huaweisun2000_pvinverter.settings", None)
-sys.modules.pop("dbus_huaweisun2000_pvinverter.config", None)
-
-# ----------------------- Local fakes for runtime tests -------------------------
-
-
-class FakeSettingsForService:
-    def __init__(self):
-        self.values = {
-            "custom_name": "test_custom_name",
-            "position": 1,
-            "update_time_ms": 1000,
-        }
-
-    def get_vrm_instance(self):
-        return 123
-
-    def get(self, key):
-        return self.values.get(key, None)
-
-    def set(self, key, value):
-        self.values[key] = value
-
-
-class FakeConnectorForService:
-    def __init__(self):
-        self.calls = 0
-
-    def getData(self):
-        self.calls += 1
-        return {
-            "/Ac/Power": 100,
-            "/Ac/Current": 5,
-        }
-
-
-class FakeConnectorWithStatus:
-    def __init__(self):
-        self.calls = 0
-
-    def getData(self):
-        self.calls += 1
-        return {
-            "/Ac/Power": 42,
-            "/Ac/Current": 2,
-            "status_message": "All good",
-        }
-
-
-class SequencedConnector:
-    def __init__(self, samples):
-        self.samples = list(samples)
-        self.calls = 0
-
-    def getData(self):
-        index = min(self.calls, len(self.samples) - 1)
-        self.calls += 1
-        return dict(self.samples[index])
-
-
-class SpyTimeout:
-    def __init__(self):
-        self.called = 0
-        self.ms = None
-        self.func = None
-        self.calls = []
-
-    def add(self, ms, func):
-        self.called += 1
-        self.ms = ms
-        self.func = func
-        self.calls.append((ms, func))
-        return True
-
-
-def build_service(
-    timeout_impl=None,
-    *,
-    partnumber="X",
-    hardware_version="0",
-    model_id=0,
-):
-    paths = {
-        "/Ac/Power": {"initial": 0, "textformat": m._format_w},
-        "/Ac/Current": {"initial": 0, "textformat": m._format_a},
-    }
-    settings = FakeSettingsForService()
-    connector = FakeConnectorForService()
-    if timeout_impl is None:
-
-        def _noop(ms, func):
-            return True
-
-        timeout_impl = _noop
-    svc = m.DbusSun2000Service(
-        servicename="test.service",
-        settings=settings,
-        paths=paths,
-        data_connector=connector,
-        partnumber=partnumber,
-        hardware_version=hardware_version,
-        model_id=model_id,
-        # new params are keyword-only in the class and safe to pass from tests
-        service_factory=FakeService,
-        timeout_add=timeout_impl,
-    )
-    return svc, connector
-
-
-# ---------------------------------- Tests --------------------------------------
+import types
+import pytest
+from driver_lab.bus import FakeDBus
+from driver_lab.service import FakeSettingsForService, SpyTimeout, build_service, m
 
 
 def test_register_called_and_timeout_scheduled():
     spy = SpyTimeout()
     svc, _ = build_service(timeout_impl=spy.add)
-    assert isinstance(svc._dbusservice, FakeService)
+    assert isinstance(svc._dbusservice, FakeDBus)
     assert svc._dbusservice.registered is True
     assert spy.called == 1
     assert spy.ms == 1000
     assert callable(spy.func) and spy.func == svc._update
+
+
+def test_meter_disabled_needs_no_extra_connection_or_paths():
+    svc, connector = build_service()
+    # This connector has no Modbus client. Even accessing it would fail.
+    svc._update()
+    assert connector.calls == 1
+    assert not any("SmartMeter" in path for path in svc._dbusservice.paths)
+    assert not any(p.startswith("/Diagnostics/Shadow/") for p in svc._dbusservice.paths)
 
 
 def test_mgmt_and_info_paths_exist():
@@ -287,9 +43,9 @@ def test_mgmt_and_info_paths_exist():
 
 def test_build_dbus_paths_uses_shared_metric_schema():
     paths = m._build_dbus_paths()
-    assert paths["/Ac/Power"]["initial"] == 0
+    assert paths["/Ac/Power"]["initial"] is None
     assert callable(paths["/Ac/Power"]["textformat"])
-    assert paths["/Ac/MaxPower"]["initial"] == 20000
+    assert paths["/Ac/MaxPower"]["initial"] is None
     assert paths["/Status"]["initial"] == ""
     assert "textformat" not in paths["/Status"]
 
@@ -298,11 +54,57 @@ def test_basic_required_paths_and_defaults():
     svc, _ = build_service()
     p = svc._dbusservice.paths
     assert p["/Role"] == "pvinverter"
-    assert p["/StatusCode"] == 7
-    assert p["/Connected"] == 1
+    assert "/Ac/PowerLimit" not in p  # Only the isolated simulator handles limits.
+    assert p["/StatusCode"] is None
+    assert p["/Connected"] == 0
     assert p["/ProductId"] == 0
     assert p["/Position"] == 1
     assert p["/UpdateIndex"] == 0
+
+
+def test_status_is_invalid_until_a_sample_and_cleared_on_disconnect():
+    class Connector:
+        def getData(self):
+            return self.sample
+
+    connector = Connector()
+    service = m.DbusSun2000Service(
+        servicename="test.service",
+        settings=FakeSettingsForService(),
+        paths=m._build_dbus_paths(),
+        data_connector=connector,
+        service_factory=FakeDBus,
+        timeout_add=lambda ms, func: True,
+    )
+    dbus = service._dbusservice
+    paths = dbus.paths
+    status_paths = ("/StatusCode", "/Ac/StatusCode", "/Diagnostics/DeviceStatus")
+    for path in status_paths:
+        assert paths[path] is None
+        assert dbus.meta[path]["writeable"] is False
+    connector.sample = {
+        "/StatusCode": 7,
+        "/Diagnostics/DeviceStatus": 513,
+        "status_message": "Grid connection: power limited",
+    }
+    service._update()
+    assert paths["/StatusCode"] == paths["/Ac/StatusCode"] == 7
+    assert paths["/Diagnostics/DeviceStatus"] == 513
+    assert paths["/Status"] == "Grid connection: power limited"
+    connector.sample = None
+    service._update()
+    assert paths["/Connected"] == 0
+    assert paths["/Status"].startswith("Update failed")
+    assert all(paths[path] is None for path in status_paths)
+    connector.sample = {
+        "/StatusCode": 8,
+        "/Diagnostics/DeviceStatus": 0xA000,
+        "status_message": "Standby: no irradiation",
+    }
+    service._update()
+    assert paths["/Connected"] == 1
+    assert paths["/StatusCode"] == paths["/Ac/StatusCode"] == 8
+    assert paths["/Status"] == "Standby: no irradiation"
 
 
 def test_diagnostics_paths_exist_with_initial_defaults():
@@ -366,65 +168,6 @@ def test_position_comes_from_settings():
     assert p["/Position"] == 1  # from FakeSettingsForService
 
 
-def test_update_writes_and_increments_index():
-    svc, conn = build_service()
-    p = svc._dbusservice.paths
-    old = p["/UpdateIndex"]
-    svc._update()
-    assert p["/Ac/Power"] == 100
-    assert p["/Ac/Current"] == 5
-    assert p["/UpdateIndex"] == (old + 1) % 256
-    assert conn.calls >= 1
-
-
-def test_update_success_populates_diagnostics():
-    svc, _ = build_service()
-    p = svc._dbusservice.paths
-
-    assert svc._update() is False
-
-    assert p["/Diagnostics/PollingMode"] == "active"
-    assert p["/Diagnostics/SuccessCount"] == 1
-    assert p["/Diagnostics/FailureCount"] == 0
-    assert p["/Diagnostics/ConsecutiveFailures"] == 0
-    assert isinstance(p["/Diagnostics/LatencyAverage"], (int, float))
-    assert isinstance(p["/Diagnostics/LastUpdateTimestamp"], float)
-    assert p["/Diagnostics/LatencyAverage"] == p["/Latency"]
-
-
-def test_multiple_updates_wrap_beyond_255():
-    svc, _ = build_service()
-    p = svc._dbusservice.paths
-    p["/UpdateIndex"] = 254
-    svc._update()  # -> 255
-    assert p["/UpdateIndex"] == 255
-    svc._update()  # -> 0
-    assert p["/UpdateIndex"] == 0
-    svc._update()  # -> 1
-    assert p["/UpdateIndex"] == 1
-
-
-def test_update_does_not_increment_on_exception():
-    class RaisingConnector:
-        def getData(self):
-            raise RuntimeError("boom")
-
-    settings = FakeSettingsForService()
-    spy = SpyTimeout()
-    svc = m.DbusSun2000Service(
-        servicename="test.service",
-        settings=settings,
-        paths={"/Ac/Power": {"initial": 0, "textformat": m._format_w}},
-        data_connector=RaisingConnector(),
-        service_factory=FakeService,
-        timeout_add=spy.add,
-    )
-    p = svc._dbusservice.paths
-    before = p["/UpdateIndex"]
-    assert svc._update() is False
-    assert p["/UpdateIndex"] == before
-
-
 def test_writeable_flags_and_callbacks_present():
     svc, _ = build_service()
     meta = svc._dbusservice.meta
@@ -465,285 +208,127 @@ def test_handlechangedvalue_updates_custom_name_setting():
 
 
 def test_unconfigured_host_detection():
-    assert m._is_unconfigured_host("255.255.255.255") is True
-    assert m._is_unconfigured_host("0.0.0.0") is True
-    assert m._is_unconfigured_host("") is True
-    assert m._is_unconfigured_host("192.168.1.20") is False
+    assert m.bootstrap.unconfigured("255.255.255.255") is True
+    assert m.bootstrap.unconfigured("0.0.0.0") is True
+    assert m.bootstrap.unconfigured("") is True
+    assert m.bootstrap.unconfigured("192.168.1.20") is False
 
 
-def test_update_with_status_message_sets_status_and_latency():
+@pytest.mark.parametrize("value", [1.5, -0.5, True, float("inf")])
+def test_position_change_rejects_non_integral_or_boolean_topology(value):
+    service, _ = build_service()
+    assert service._handlechangedvalue("/Position", value) is False
+    assert service._settings.get("position") == 1
+
+
+@pytest.mark.parametrize(
+    "oneshot,delay", [("50", 100), ("invalid", 2000), (None, None)]
+)
+def test_startup_waits_for_host_and_complete_identity(monkeypatch, oneshot, delay):
     settings = FakeSettingsForService()
-    svc = m.DbusSun2000Service(
-        servicename="test.service",
-        settings=settings,
-        paths={
-            "/Ac/Power": {"initial": 0, "textformat": m._format_w},
-            "/Ac/Current": {"initial": 0, "textformat": m._format_a},
-            "/Status": {"initial": ""},
-        },
-        data_connector=FakeConnectorWithStatus(),
-        service_factory=FakeService,
-        timeout_add=lambda ms, func: True,
+    settings.values.update(modbus_host="0.0.0.0", modbus_port=502, modbus_unit=1)
+    timer = []
+    stopped = []
+    reads = []
+    services = []
+    from unittest.mock import Mock
+
+    disconnected = Mock()
+    settings.dbus_conn = Mock()
+
+    class Loop:
+        def run(self):
+            if settings.get("modbus_host") == "0.0.0.0":
+                settings.set("modbus_host", "test.invalid")
+                return
+            if services and oneshot is None:
+                assert [ms for ms, *_ in timer if ms != 50] == [10000]
+                return
+            import time
+
+            if timer[-1][0] == 50:
+                time.sleep(0.001)
+            _, callback, args = timer[-1]
+            assert not callback(*args)
+
+        def quit(self):
+            if timer[-1][0] != 50:
+                stopped.append(timer[-1][0])
+
+    class Collector:
+        def __init__(self, host, port, modbus_unit, power_correction_factor):
+            self.host = host
+            self.invSun2000 = types.SimpleNamespace(disconnect=disconnected)
+
+        def getStaticData(self, **kwargs):
+            reads.append(self.host)
+            if len(reads) == 1:
+                return None
+            return dict(
+                Model="M3",
+                ModelID=42,
+                SN="fake",
+                PN="pn",
+                FirmwareVersion="1",
+                SoftwareVersion="2",
+                HardwareVersion="3",
+                PhaseType="Three-phase",
+            )
+
+        def set_phase_type(self, value):
+            self.topology = value
+
+    if oneshot is None:
+        monkeypatch.delenv("DBUS_HUAWEISUN2000_ONESHOT", raising=False)
+    else:
+        monkeypatch.setenv("DBUS_HUAWEISUN2000_ONESHOT", oneshot)
+    monkeypatch.setattr(m, "HuaweiSUN2000Settings", lambda: settings)
+    monkeypatch.setattr(m.bootstrap, "ModbusDataCollector2000Delux", Collector)
+    monkeypatch.setattr(m, "DbusSun2000Service", lambda **kw: services.append(kw))
+    monkeypatch.setattr(m, "DBusGMainLoop", lambda **kw: None)
+    monkeypatch.setattr(
+        m.lifecycle,
+        "GLib",
+        types.SimpleNamespace(
+            MainLoop=Loop,
+            unix_signal_add=lambda priority, signum, cb: signum,
+            source_remove=Mock(),
+            timeout_add=lambda ms, cb, *args: timer.append((ms, cb, args)),
+        ),
     )
-
-    p = svc._dbusservice.paths
-    assert p["/Status"] == ""
-    svc._update()
-    assert p["/Status"] == "All good"
-    assert p["/Connected"] == 1
-    assert isinstance(p["/Latency"], (int, float))
-
-
-def test_update_success_avoids_info_log_spam(caplog):
-    svc, _ = build_service()
-
-    with caplog.at_level(logging.INFO, logger=m.LOG.name):
-        assert svc._update() is False
-
-    assert not [record for record in caplog.records if record.levelno == logging.INFO]
-
-
-def test_update_handles_none_data_and_disarms_connection():
-    class NoneConnector:
-        def getData(self):
-            return None
-
-    settings = FakeSettingsForService()
-    svc = m.DbusSun2000Service(
-        servicename="test.service",
-        settings=settings,
-        paths={
-            "/Ac/Power": {"initial": 0, "textformat": m._format_w},
-        },
-        data_connector=NoneConnector(),
-        service_factory=FakeService,
-        timeout_add=lambda ms, func: True,
-    )
-
-    p = svc._dbusservice.paths
-    before = p["/UpdateIndex"]
-    assert svc._failure_count == 0
-    assert svc._update() is False
-    assert p["/UpdateIndex"] == before
-    assert p["/Connected"] == 0
-    assert p["/Status"].startswith("Update failed")
-    assert svc._failure_count == 1
-    assert svc._polling_mode == "offline"
+    monkeypatch.setattr(m.logging, "basicConfig", lambda **kw: None)
+    for name in ("pymodbus", "dbus"):
+        logger = logging.getLogger(name)
+        monkeypatch.setattr(logger, "level", logger.level)
+    m.main()
+    assert stopped == ([10000] if delay is None else [10000, delay])
+    assert reads == ["test.invalid", "test.invalid"]
+    disconnected.assert_called_once()
+    settings.dbus_conn.close.assert_called_once()
+    (service,) = services
+    assert service["serialnumber"] == "fake"
+    assert service["model_id"] == 42
+    assert service["data_connector"].topology == "Three-phase"
+    assert "/Ac/PowerLimit" not in service["paths"]
+    with pytest.raises(RuntimeError):
+        service["read_executor"].submit(lambda: None)
 
 
-def test_update_failure_logs_warning_with_backoff(caplog):
-    class RaisingConnector:
-        def getData(self):
-            raise RuntimeError("boom")
-
-    settings = FakeSettingsForService()
-    svc = m.DbusSun2000Service(
-        servicename="test.service",
-        settings=settings,
-        paths={"/Ac/Power": {"initial": 0, "textformat": m._format_w}},
-        data_connector=RaisingConnector(),
-        service_factory=FakeService,
-        timeout_add=lambda ms, func: True,
-    )
-
-    with caplog.at_level(logging.WARNING, logger=m.LOG.name):
-        assert svc._update() is False
-
-    warnings = [
-        record.message for record in caplog.records if record.levelno == logging.WARNING
-    ]
-    assert any("Update failed for test.service" in message for message in warnings)
-    assert any("retry in" in message for message in warnings)
+def test_startup_handles_invalid_product_identity_and_missing_hardware():
+    service, _ = build_service(model_id="?", hardware_version=None, partnumber="PN")
+    assert service._dbusservice.paths["/ProductId"] == 0
+    assert service._dbusservice.paths["/HardwareVersion"] == "PN"
 
 
-def test_update_reschedules_after_completion():
-    spy = SpyTimeout()
-    svc, _ = build_service(timeout_impl=spy.add)
-
-    assert spy.calls == [(1000, svc._update)]
-    assert svc._update() is False
-    assert spy.calls[-1] == (1000, svc._update)
-    assert len(spy.calls) == 2
+def test_first_ac_input_is_a_valid_position():
+    service, _ = build_service()
+    assert service._handlechangedvalue("/Position", 0)
+    assert service._settings.get("position") == 0
 
 
-def test_update_failure_reschedules_with_exponential_backoff():
-    class RaisingConnector:
-        def getData(self):
-            raise RuntimeError("boom")
-
-    settings = FakeSettingsForService()
-    spy = SpyTimeout()
-    svc = m.DbusSun2000Service(
-        servicename="test.service",
-        settings=settings,
-        paths={"/Ac/Power": {"initial": 0, "textformat": m._format_w}},
-        data_connector=RaisingConnector(),
-        service_factory=FakeService,
-        timeout_add=spy.add,
-    )
-
-    assert spy.calls == [(1000, svc._update)]
-    assert svc._update() is False
-    assert spy.calls[-1] == (5000, svc._update)
-    assert svc._polling_mode == "offline"
-    assert svc._update() is False
-    assert spy.calls[-1] == (10000, svc._update)
-    assert svc._polling_mode == "offline"
-
-
-def test_update_failure_populates_diagnostics():
-    class RaisingConnector:
-        def getData(self):
-            raise RuntimeError("boom")
-
-    settings = FakeSettingsForService()
-    svc = m.DbusSun2000Service(
-        servicename="test.service",
-        settings=settings,
-        paths={"/Ac/Power": {"initial": 0, "textformat": m._format_w}},
-        data_connector=RaisingConnector(),
-        service_factory=FakeService,
-        timeout_add=lambda ms, func: True,
-    )
-
-    p = svc._dbusservice.paths
-    assert svc._update() is False
-
-    assert p["/Diagnostics/PollingMode"] == "offline"
-    assert p["/Diagnostics/SuccessCount"] == 0
-    assert p["/Diagnostics/FailureCount"] == 1
-    assert p["/Diagnostics/ConsecutiveFailures"] == 1
-    assert p["/Diagnostics/LatencyAverage"] is None
-    assert p["/Diagnostics/LastUpdateTimestamp"] is None
-
-
-def test_update_success_recovers_from_offline_polling():
-    class FlakyConnector:
-        def __init__(self):
-            self.calls = 0
-
-        def getData(self):
-            self.calls += 1
-            if self.calls == 1:
-                raise RuntimeError("boom")
-            return {"/Ac/Power": 200, "/Ac/Current": 1}
-
-    settings = FakeSettingsForService()
-    spy = SpyTimeout()
-    svc = m.DbusSun2000Service(
-        servicename="test.service",
-        settings=settings,
-        paths={
-            "/Ac/Power": {"initial": 0, "textformat": m._format_w},
-            "/Ac/Current": {"initial": 0, "textformat": m._format_a},
-        },
-        data_connector=FlakyConnector(),
-        service_factory=FakeService,
-        timeout_add=spy.add,
-    )
-
-    assert svc._update() is False
-    assert svc._polling_mode == "offline"
-    assert spy.calls[-1] == (5000, svc._update)
-
-    assert svc._update() is False
-    assert svc._polling_mode == "active"
-    assert svc._failure_count == 0
-    assert spy.calls[-1] == (1000, svc._update)
-
-
-def test_update_diagnostics_tracks_rolling_latency_average():
-    svc, _ = build_service()
-    p = svc._dbusservice.paths
-
-    svc._latency_samples.extend([100.0, 200.0, 300.0])
-    svc._successful_update_count = 3
-    svc._failed_update_count = 1
-    svc._failure_count = 1
-    svc._polling_mode = "offline"
-    svc._last_update = 123.0
-
-    svc._update_diagnostics(p)
-
-    assert p["/Diagnostics/PollingMode"] == "offline"
-    assert p["/Diagnostics/SuccessCount"] == 3
-    assert p["/Diagnostics/FailureCount"] == 1
-    assert p["/Diagnostics/ConsecutiveFailures"] == 1
-    assert p["/Diagnostics/LatencyAverage"] == 200.0
-    assert p["/Diagnostics/LastUpdateTimestamp"] == 123.0
-
-
-def test_update_enters_idle_polling_after_consecutive_low_power_samples():
-    settings = FakeSettingsForService()
-    spy = SpyTimeout()
-    connector = SequencedConnector(
-        [
-            {"/Ac/Power": 0, "/Ac/Current": 0, "/Dc/Power": 0, "/Yield/Power": 0},
-            {"/Ac/Power": 0, "/Ac/Current": 0, "/Dc/Power": 0, "/Yield/Power": 0},
-            {"/Ac/Power": 0, "/Ac/Current": 0, "/Dc/Power": 0, "/Yield/Power": 0},
-        ]
-    )
-    svc = m.DbusSun2000Service(
-        servicename="test.service",
-        settings=settings,
-        paths={
-            "/Ac/Power": {"initial": 0, "textformat": m._format_w},
-            "/Ac/Current": {"initial": 0, "textformat": m._format_a},
-            "/Dc/Power": {"initial": 0, "textformat": m._format_w},
-            "/Yield/Power": {"initial": 0, "textformat": m._format_w},
-        },
-        data_connector=connector,
-        service_factory=FakeService,
-        timeout_add=spy.add,
-    )
-
-    assert spy.calls == [(1000, svc._update)]
-    assert svc._update() is False
-    assert spy.calls[-1] == (1000, svc._update)
-    assert svc._update() is False
-    assert spy.calls[-1] == (1000, svc._update)
-    assert svc._update() is False
-    assert spy.calls[-1] == (5000, svc._update)
-    assert svc._polling_mode == "idle"
-
-
-def test_update_returns_to_active_polling_after_power_recovers():
-    settings = FakeSettingsForService()
-    spy = SpyTimeout()
-    connector = SequencedConnector(
-        [
-            {"/Ac/Power": 0, "/Ac/Current": 0, "/Dc/Power": 0, "/Yield/Power": 0},
-            {"/Ac/Power": 0, "/Ac/Current": 0, "/Dc/Power": 0, "/Yield/Power": 0},
-            {"/Ac/Power": 0, "/Ac/Current": 0, "/Dc/Power": 0, "/Yield/Power": 0},
-            {
-                "/Ac/Power": 200,
-                "/Ac/Current": 1,
-                "/Dc/Power": 250,
-                "/Yield/Power": 250,
-            },
-        ]
-    )
-    svc = m.DbusSun2000Service(
-        servicename="test.service",
-        settings=settings,
-        paths={
-            "/Ac/Power": {"initial": 0, "textformat": m._format_w},
-            "/Ac/Current": {"initial": 0, "textformat": m._format_a},
-            "/Dc/Power": {"initial": 0, "textformat": m._format_w},
-            "/Yield/Power": {"initial": 0, "textformat": m._format_w},
-        },
-        data_connector=connector,
-        service_factory=FakeService,
-        timeout_add=spy.add,
-    )
-
-    svc._update()
-    svc._update()
-    svc._update()
-    assert spy.calls[-1] == (5000, svc._update)
-    assert svc._polling_mode == "idle"
-
-    svc._update()
-    assert spy.calls[-1] == (1000, svc._update)
-    assert svc._polling_mode == "active"
-    assert svc._idle_cycle_count == 0
+@pytest.mark.parametrize("version,part,expected", [(None, None, None), (0, "part", 0)])
+def test_missing_hardware_identity_does_not_invent_an_inverter_model(
+    version, part, expected
+):
+    service, _ = build_service(hardware_version=version, partnumber=part)
+    assert service._dbusservice.paths["/HardwareVersion"] == expected

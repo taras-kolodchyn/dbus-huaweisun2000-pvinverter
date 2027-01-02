@@ -14,7 +14,8 @@ on:
 jobs:
   ci:
     runs-on: ubuntu-24.04
-    timeout-minutes: 20
+    # Allow two full coverage runs plus mutation and container tests.
+    timeout-minutes: 25
     steps:
       - name: Checkout code
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -25,8 +26,8 @@ jobs:
       - name: Prepare toolcache for act
         if: ${{ env.ACT }}
         run: |
-          echo "RUNNER_TOOL_CACHE=$PWD/.toolcache" >> $GITHUB_ENV
-          echo "RUNNER_TEMP=$PWD/.tmp" >> $GITHUB_ENV
+          echo "RUNNER_TOOL_CACHE=$PWD/.toolcache" >> "$GITHUB_ENV"
+          echo "RUNNER_TEMP=$PWD/.tmp" >> "$GITHUB_ENV"
           mkdir -p "$PWD/.toolcache" "$PWD/.tmp"
 
       - name: Set up Python
@@ -46,17 +47,70 @@ jobs:
         run: black --check .
 
       - name: Lint with flake8
-        run: flake8 .
+        run: |
+          flake8 .
+          flake8 --select=C901 --max-complexity=10 src tools ci service/manage.py
+
+      - name: Check strict typing
+        run: python -m mypy --strict src tools ci service/manage.py
 
       - name: Test driver with real pymodbus over TCP
         run: python tests/integration/check_pymodbus.py
 
-      - name: Run tests with coverage
-        run: pytest --maxfail=1 --disable-warnings -q --cov=. --cov-report=xml --cov-report=term
+      - name: Run tests with branch coverage
+        run: |
+          python -m coverage run --branch --source=src,tools,service -m pytest -q -x --shuffle-seed="${GITHUB_RUN_ID:-1}"
+          python -m coverage report --include=service/manage.py --precision=2 --fail-under=95
+          python -m coverage xml -o coverage.xml
+          python -m coverage json -o coverage.json
+
+      - name: Measure previous commit for comparison
+        id: baseline
+        if: ${{ !env.ACT && !startsWith(github.ref, 'refs/tags/') }}
+        continue-on-error: true
+        timeout-minutes: 10
+        env:
+          TARGET: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: bash ci/previous-coverage.sh "$TARGET"
+
+      - name: Enforce driver and tool coverage independently
+        env:
+          BASELINE: ${{ steps.baseline.outcome }}
+        shell: bash
+        run: |
+          options=()
+          if [[ "$BASELINE" == success ]]; then
+            options+=(--previous previous-coverage.json)
+          else
+            if [[ "$BASELINE" == failure ]]; then
+              echo "::warning::Previous coverage run failed. The report will omit coverage changes."
+            fi
+            echo "Previous coverage unavailable. Current thresholds still apply." >> "$GITHUB_STEP_SUMMARY"
+          fi
+          python ci/quality.py coverage.json "${options[@]}" | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: Reject unreviewed surviving mutations
+        run: |
+          python tools/mutate_driver.py > mutations.json
+          python - <<'PY' >> "$GITHUB_STEP_SUMMARY"
+          import json
+          from pathlib import Path
+
+          result = json.loads(Path("mutations.json").read_text())
+          print(f"Detected {result['killed']} of {len(result['mutations'])} selected mutations. "
+                f"Reviewed equivalents: {result['reviewed']}. Unreviewed: {result['unreviewed']}.")
+          PY
+
+      - name: Simulate 30 days of polling with 10,000 failures
+        shell: bash
+        run: python -IB tests/soak_monitoring.py | tee monitoring-soak.json
 
       - name: Install/uninstall smoke test
         if: ${{ !env.ACT }}
-        run: bash docker/test_install_uninstall.sh
+        shell: bash
+        run: |
+          bash docker/test_install_uninstall.sh | tee "$RUNNER_TEMP/install-test.log"
+          grep -Fx "Verified configuration, installation, boot and uninstall" "$RUNNER_TEMP/install-test.log"
 
       - name: Docker Compose smoke test
         if: ${{ !env.ACT }}
@@ -81,6 +135,10 @@ jobs:
           name: ci-reports
           path: |
             coverage.xml
+            coverage.json
+            previous-coverage.json
+            mutations.json
+            monitoring-soak.json
             pip-audit.json
             ci-artifacts/
           if-no-files-found: ignore
@@ -91,8 +149,20 @@ jobs:
           test -f README.md
           test -f LICENSE
 
+  monitoring:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Exercise GLib, D-Bus and the read-only Modbus stack
+        if: ${{ !env.ACT }}
+        run: bash ci/monitoring.sh --pull
+
   release:
-    needs: ci
+    needs: [ci, monitoring]
     if: startsWith(github.ref, 'refs/tags/v')
     permissions:
       contents: write
@@ -118,7 +188,7 @@ jobs:
       - name: Get version from git tag
         id: get_version
         run: |
-          echo "VERSION=${GITHUB_REF#refs/tags/v}" >> $GITHUB_ENV
+          echo "VERSION=${GITHUB_REF#refs/tags/v}" >> "$GITHUB_ENV"
 
       - name: Verify package version matches git tag
         run: |
@@ -142,7 +212,7 @@ jobs:
           cp "$ARCHIVE_NAME" "$LATEST_ARCHIVE_NAME"
 
       - name: Create GitHub Release and Upload Asset
-        uses: softprops/action-gh-release@8a0cd651e5b2365bd640854a3fa5dfc70e4875f3 # v3.0.4
+        uses: softprops/action-gh-release@4b16ca36ffa01f3b44351ceb81325d21f48602d5 # v3.1.1
         with:
           fail_on_unmatched_files: true
           files: |

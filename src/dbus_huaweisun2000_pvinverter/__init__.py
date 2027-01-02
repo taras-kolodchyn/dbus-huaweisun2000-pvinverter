@@ -9,7 +9,7 @@ except PackageNotFoundError:
     __version__ = "0+unknown"
 
 
-def main(*args: Any, **kwargs: Any):
+def main(*args: Any, **kwargs: Any) -> None:
     """Lazy-import the CLI entry point to avoid hard dependencies at import time."""
 
     from .main import main as _main

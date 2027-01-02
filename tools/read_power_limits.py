@@ -1,5 +1,7 @@
 """Read SUN2000 active power limits over Modbus TCP using only FC03."""
 
+from __future__ import annotations
+
 import argparse
 import logging
 import socket
@@ -19,7 +21,7 @@ ERRORS = {
 }
 
 
-def exact(conn, size):
+def exact(conn: socket.socket, size: int) -> bytes:
     data = bytearray()
     deadline = time.monotonic() + 5
     while len(data) < size:
@@ -31,7 +33,7 @@ def exact(conn, size):
     return bytes(data)
 
 
-def read(conn, unit, tid, address):
+def read(conn: socket.socket, unit: int, tid: int, address: int) -> bytes | None:
     count = WORDS[address]
     conn.sendall(struct.pack(">HHHBBHH", tid, 0, 6, unit, 3, address, count))
     tx, proto, length, uid = struct.unpack(">HHHB", exact(conn, 7))
@@ -49,7 +51,7 @@ def read(conn, unit, tid, address):
     return pdu[2:]
 
 
-def describe(address, data):
+def describe(address: int, data: bytes) -> str | None:
     """Return a scaled value or flag a response without a usable limit."""
     if address == 40125:
         tenths = int.from_bytes(data, "big", signed=True)
@@ -62,7 +64,7 @@ def describe(address, data):
     return None
 
 
-def probe(host, port, unit):
+def probe(host: str, port: int, unit: int) -> int:
     step = "TCP connect"
     try:
         with socket.create_connection((host, port), timeout=5) as conn:
@@ -93,7 +95,7 @@ def probe(host, port, unit):
         return 1
 
 
-def main():
+def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--host", required=True, help="Dongle address")
     parser.add_argument("--port", type=int, default=502)

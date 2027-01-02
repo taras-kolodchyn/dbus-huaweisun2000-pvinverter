@@ -1,0 +1,3 @@
+from typing import Any
+
+def unwrap_dbus_value(value: Any) -> Any: ...

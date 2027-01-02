@@ -1,0 +1,9 @@
+from . import bus as bus
+from typing import Any
+
+class DBusException(Exception): ...
+
+def SystemBus() -> bus.BusConnection: ...
+def Interface(obj: Any, interface: str) -> Any: ...
+
+from . import service as service

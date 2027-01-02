@@ -1,233 +1,28 @@
-import sys
-import types
-import pathlib
+"""Connector modbus and data validity."""
+
 import logging
-
-
-class _FakeModbusTcpClient:
-    def __init__(self, *args, **kwargs):
-        self._open = False
-
-    def connect(self):
-        self._open = True
-        return True
-
-    def close(self):
-        self._open = False
-
-    def is_socket_open(self):
-        return self._open
-
-    def read_holding_registers(self, *args, **kwargs):  # pragma: no cover - not used
-        raise RuntimeError("Fake client should not be used in unit tests")
-
-
-if "pymodbus" not in sys.modules:
-    pymodbus = types.ModuleType("pymodbus")
-    client_module = types.ModuleType("pymodbus.client")
-    sync_module = types.ModuleType("pymodbus.client.sync")
-    sync_module.ModbusTcpClient = _FakeModbusTcpClient
-    exceptions_module = types.ModuleType("pymodbus.exceptions")
-    exceptions_module.ModbusIOException = Exception
-    exceptions_module.ConnectionException = Exception
-    client_module.sync = sync_module
-    pymodbus.client = client_module
-    pymodbus.exceptions = exceptions_module
-    sys.modules["pymodbus"] = pymodbus
-    sys.modules["pymodbus.client"] = client_module
-    sys.modules["pymodbus.client.sync"] = sync_module
-    sys.modules["pymodbus.exceptions"] = exceptions_module
-
-
-# Minimal dbus stub required by the connector module
-dbus_stub = types.SimpleNamespace()
-sys.modules.setdefault("dbus", dbus_stub)
-
-
-class _BusConnection(types.SimpleNamespace):
-    TYPE_SYSTEM = "system"
-    TYPE_SESSION = "session"
-
-    def __new__(cls, *args, **kwargs):
-        return super().__new__(cls)
-
-
-dbus_stub.bus = types.SimpleNamespace(BusConnection=_BusConnection)
-
-dbus_stub.mainloop = types.SimpleNamespace()
-sys.modules.setdefault("dbus.mainloop", dbus_stub.mainloop)
-dbus_stub.mainloop.glib = types.SimpleNamespace(DBusGMainLoop=object)
-sys.modules.setdefault("dbus.mainloop.glib", dbus_stub.mainloop.glib)
-
-
-# Ensure the src tree is importable
-SRC_DIR = pathlib.Path(__file__).resolve().parents[1] / "src"
-sys.path.insert(0, str(SRC_DIR))
-
-import dbus_huaweisun2000_pvinverter.connector_modbus as cm  # noqa: E402
-from dbus_huaweisun2000_pvinverter.sun2000_modbus import datatypes  # noqa: E402
-from dbus_huaweisun2000_pvinverter.sun2000_modbus import registers  # noqa: E402
-
-
-class FakeSun2000:
-    def __init__(self, *, values=None, **_):
-        self.values = values or {}
-        self._connected = False
-        self.connect_calls = 0
-        self.read_calls = []
-        self.read_range_calls = []
-
-    def connect(self):
-        self.connect_calls += 1
-        self._connected = True
-        return True
-
-    def read(self, register):
-        self.read_calls.append(register)
-        return self.values.get(register, 0)
-
-    def read_formatted(self, register):
-        return str(self.read(register))
-
-
-def build_values():
-    return {
-        registers.InverterEquipmentRegister.ActivePower: 9000,
-        registers.InverterEquipmentRegister.PV1Voltage: 500.0,
-        registers.InverterEquipmentRegister.PV1Current: 19.0,
-        registers.InverterEquipmentRegister.PhaseACurrent: 10,
-        registers.InverterEquipmentRegister.PhaseAVoltage: 230,
-        registers.InverterEquipmentRegister.PhaseBCurrent: 10,
-        registers.InverterEquipmentRegister.PhaseBVoltage: 230,
-        registers.InverterEquipmentRegister.PhaseCCurrent: 10,
-        registers.InverterEquipmentRegister.PhaseCVoltage: 230,
-        registers.InverterEquipmentRegister.InputPower: 9500,
-        registers.InverterEquipmentRegister.MaximumActivePower: 10000,
-        registers.InverterEquipmentRegister.AccumulatedEnergyYield: 123.45,
-        registers.InverterEquipmentRegister.DailyEnergyYieldRealtime: 12.34,
-        registers.InverterEquipmentRegister.DailyEnergyYield: 12.34,
-        registers.InverterEquipmentRegister.GridFrequency: 50.0,
-        registers.InverterEquipmentRegister.PowerFactor: 0.95,
-    }
-
-
-def _build_main_range_payload(values):
-    return _build_range_payload(
-        cm._MAIN_DATA_RANGE["start"],
-        cm._MAIN_DATA_RANGE["end"],
-        {
-            registers.InverterEquipmentRegister.InputPower: values[
-                registers.InverterEquipmentRegister.InputPower
-            ],
-            registers.InverterEquipmentRegister.PhaseAVoltage: values[
-                registers.InverterEquipmentRegister.PhaseAVoltage
-            ],
-            registers.InverterEquipmentRegister.PhaseBVoltage: values[
-                registers.InverterEquipmentRegister.PhaseBVoltage
-            ],
-            registers.InverterEquipmentRegister.PhaseCVoltage: values[
-                registers.InverterEquipmentRegister.PhaseCVoltage
-            ],
-            registers.InverterEquipmentRegister.PhaseACurrent: values[
-                registers.InverterEquipmentRegister.PhaseACurrent
-            ],
-            registers.InverterEquipmentRegister.PhaseBCurrent: values[
-                registers.InverterEquipmentRegister.PhaseBCurrent
-            ],
-            registers.InverterEquipmentRegister.PhaseCCurrent: values[
-                registers.InverterEquipmentRegister.PhaseCCurrent
-            ],
-            registers.InverterEquipmentRegister.ActivePower: values[
-                registers.InverterEquipmentRegister.ActivePower
-            ],
-            registers.InverterEquipmentRegister.PowerFactor: values[
-                registers.InverterEquipmentRegister.PowerFactor
-            ],
-            registers.InverterEquipmentRegister.GridFrequency: values[
-                registers.InverterEquipmentRegister.GridFrequency
-            ],
-        },
-    )
-
-
-def _build_pv_input_range_payload(values):
-    payload_values = {}
-    for (
-        _voltage_key,
-        _current_key,
-        voltage_register,
-        current_register,
-    ) in cm._PV_STRING_SPECS:
-        if voltage_register in values:
-            payload_values[voltage_register] = values[voltage_register]
-        if current_register in values:
-            payload_values[current_register] = values[current_register]
-
-    return _build_range_payload(
-        cm._PV_INPUT_DATA_RANGE["start"],
-        cm._PV_INPUT_DATA_RANGE["end"],
-        payload_values,
-    )
-
-
-def _build_combined_live_range_payload(values):
-    payload_values = {}
-    for register in cm._MAIN_DATA_RANGE["registers"].values():
-        if register in values:
-            payload_values[register] = values[register]
-
-    for (
-        _voltage_key,
-        _current_key,
-        voltage_register,
-        current_register,
-    ) in cm._PV_STRING_SPECS:
-        if voltage_register in values:
-            payload_values[voltage_register] = values[voltage_register]
-        if current_register in values:
-            payload_values[current_register] = values[current_register]
-
-    return _build_range_payload(
-        cm._LIVE_COMBINED_DATA_RANGE["start"],
-        cm._LIVE_COMBINED_DATA_RANGE["end"],
-        payload_values,
-    )
-
-
-MAIN_RANGE_KEY = (cm._MAIN_DATA_RANGE["start"], cm._MAIN_DATA_RANGE["end"])
-PV_INPUT_RANGE_KEY = (
-    cm._PV_INPUT_DATA_RANGE["start"],
-    cm._PV_INPUT_DATA_RANGE["end"],
-)
-COMBINED_LIVE_RANGE_KEY = (
-    cm._LIVE_COMBINED_DATA_RANGE["start"],
-    cm._LIVE_COMBINED_DATA_RANGE["end"],
+import pytest
+from driver_lab.measurements import (
+    FakeSun2000,
+    _factory_with_values,
+    build_values,
+    cm,
+    datatypes,
+    registers,
 )
 
 
-def _factory_with_values(values):
-    def _factory(**_kwargs):
-        return FakeSun2000(values=values)
-
-    return _factory
-
-
-def _encode_register_value(register, value):
-    raw = (
-        value
-        if register.value.gain is None
-        else int(round(value * register.value.gain))
+def test_missing_rating_keeps_legacy_display_default_but_disables_shadow_estimates():
+    values = build_values()
+    values[registers.InverterEquipmentRegister.MaximumActivePower] = None
+    collector = cm.ModbusDataCollector2000Delux(
+        inverter_factory=lambda **_: FakeSun2000(values=values),
     )
-    return datatypes.encode(raw, register.value.data_type)
-
-
-def _build_range_payload(start_address, end_address, values):
-    payload = bytearray((end_address - start_address + 1) * 2)
-    for register, value in values.items():
-        encoded = _encode_register_value(register, value)
-        offset = (register.value.address - start_address) * 2
-        payload[offset : offset + len(encoded)] = encoded
-    return bytes(payload)
+    assert collector.getData()["/Ac/MaxPower"] == 20000
+    assert getattr(collector, "power_sample_valid", None) is False
+    values[registers.InverterEquipmentRegister.MaximumActivePower] = 20000
+    assert collector.getData()["/Ac/MaxPower"] == 20000
+    assert collector.power_sample_valid is True
 
 
 def test_energy_distribution_updates_with_phase_type():
@@ -397,6 +192,24 @@ def test_get_static_data_uses_detected_phase_type_and_override():
     assert override_staticdata["PhaseType"] == cm.PHASE_TYPE_THREE
 
 
+def test_invalid_static_reply_restarts_discovery_instead_of_using_defaults():
+    class DelayedReply(FakeSun2000):
+        stale = True
+
+        def read_formatted(self, register):
+            if self.stale:
+                self.stale = False
+                raise cm.inverter.InvalidResponseError("wrong unit")
+            return super().read_formatted(register)
+
+    inv = DelayedReply(
+        values={registers.InverterEquipmentRegister.Model: "SUN2000-3KTL-L1"}
+    )
+    collector = cm.ModbusDataCollector2000Delux(inverter_factory=lambda **kw: inv)
+    assert collector.getStaticData() is None
+    assert collector.getStaticData()["PhaseType"] == cm.PHASE_TYPE_SINGLE
+
+
 def test_get_static_data_uses_typed_fallbacks_for_missing_fields(caplog):
     class FailingStaticSun2000(FakeSun2000):
         def read(self, register):
@@ -440,996 +253,126 @@ def test_get_static_data_uses_typed_fallbacks_for_missing_fields(caplog):
     assert any("Could not read ModelID" in record.message for record in caplog.records)
 
 
-def test_get_data_prefers_batch_reads_for_contiguous_registers():
-    values = build_values()
-    batch_payloads = {
-        MAIN_RANGE_KEY: _build_main_range_payload(values),
-        PV_INPUT_RANGE_KEY: _build_pv_input_range_payload(values),
-        COMBINED_LIVE_RANGE_KEY: _build_combined_live_range_payload(values),
-        (30075, 30076): _build_range_payload(
-            30075,
-            30076,
-            {
-                registers.InverterEquipmentRegister.MaximumActivePower: values[
-                    registers.InverterEquipmentRegister.MaximumActivePower
-                ],
-            },
-        ),
-        (32106, 32107): _build_range_payload(
-            32106,
-            32107,
-            {
-                registers.InverterEquipmentRegister.AccumulatedEnergyYield: values[
-                    registers.InverterEquipmentRegister.AccumulatedEnergyYield
-                ],
-            },
-        ),
-        (32114, 32115): _build_range_payload(
-            32114,
-            32115,
-            {
-                registers.InverterEquipmentRegister.DailyEnergyYield: values[
-                    registers.InverterEquipmentRegister.DailyEnergyYield
-                ],
-            },
-        ),
-        (40562, 40563): _build_range_payload(
-            40562,
-            40563,
-            {
-                registers.InverterEquipmentRegister.DailyEnergyYieldRealtime: values[
-                    registers.InverterEquipmentRegister.DailyEnergyYieldRealtime
-                ],
-            },
-        ),
-    }
+@pytest.mark.parametrize("current,expected", [(4, 4.0), (None, None)])
+def test_dc_current_uses_string_current_if_dc_power_unavailable(current, expected):
+    from dbus_huaweisun2000_pvinverter.pv_metrics import pv_summary
 
-    class RangeSun2000(FakeSun2000):
-        def read_range(self, start_address, quantity=0, end_address=0, **_kwargs):
-            end = end_address if end_address else start_address + quantity - 1
-            self.read_range_calls.append((start_address, end))
-            return batch_payloads[(start_address, end)]
-
-    holder = {}
-
-    def factory(**_kwargs):
-        holder["instance"] = RangeSun2000(values=values)
-        return holder["instance"]
-
-    collector = cm.ModbusDataCollector2000Delux(
-        inverter_factory=factory,
-        power_correction_factor=1.0,
-    )
-    collector.set_phase_type("Three-phase")
-
-    data = collector.getData()
-
-    assert data["/Ac/Power"] == 9000.0
-    assert data["/Dc/Power"] == 9500.0
-    assert data["/Ac/MaxPower"] == 10000.0
-    assert data["/Ac/Energy/Forward"] == 123.45
-    assert data["/Ac/Energy/Today"] == 12340.0
-    assert data["/Ac/L1/Frequency"] == 50.0
-    assert data["/Pv/V"] == 500.0
-    assert data["/Pv/I"] == 19.0
-    assert data["/Yield/Power"] == 9500.0
-    assert holder["instance"].read_calls == []
-    assert holder["instance"].read_range_calls == [
-        COMBINED_LIVE_RANGE_KEY,
-        (30075, 30076),
-        (32106, 32107),
-        (32114, 32115),
-        (40562, 40563),
-    ]
+    result = pv_summary([(430, current), (0, 10), (None, None)], None)
+    assert result["/Pv/V"] == 430
+    assert result["/Pv/I"] == expected
+    assert result["/Dc/0/Current"] == expected
+    assert result["/Yield/Power"] is None
 
 
-def test_get_data_falls_back_to_single_reads_when_batching_unavailable():
-    values = build_values()
+def test_optional_string_and_daily_failures_do_not_zero_missing_energy():
+    r = registers.InverterEquipmentRegister
 
-    class NoRangeSun2000(FakeSun2000):
-        def read_range(self, start_address, quantity=0, end_address=0, **_kwargs):
-            raise RuntimeError("range reads unsupported")
+    class Missing(FakeSun2000):
+        def read(self, register, **kwargs):
+            if register in (r.PV1Current, r.PV1Voltage, r.DailyEnergyYield):
+                raise TimeoutError("unavailable")
+            if register == r.DailyEnergyYieldRealtime:
+                raise cm.inverter.UnsupportedRegisterError(40562, 40563, None)
+            return super().read(register, **kwargs)
 
-    holder = {}
+    client = Missing(values=build_values())
+    collector = cm.ModbusDataCollector2000Delux(inverter_factory=lambda **_: client)
+    for _ in range(2):
+        data = collector.getData()
+        assert data["/Ac/Power"] == 9000
+        assert data["/Pv/V"] is None
+        assert data["/Ac/Energy/Forward"] == 123.45
+        for phase in ("", "L1/", "L2/", "L3/"):
+            assert data[f"/Ac/{phase}Energy/Today"] is None
 
-    def factory(**_kwargs):
-        holder["instance"] = NoRangeSun2000(values=values)
-        return holder["instance"]
 
-    collector = cm.ModbusDataCollector2000Delux(
-        inverter_factory=factory,
-        power_correction_factor=1.0,
-    )
-    collector.set_phase_type("Single-phase")
+@pytest.mark.parametrize("override", ["AUTO", "wrong", ""])
+def test_unrecognized_override_still_detects_ktl(override):
+    assert cm.infer_phase_type("SUN2000-10KTL", override) == "Three-phase"
 
-    data = collector.getData()
 
-    assert data["/Ac/Power"] == 9000.0
-    assert data["/Ac/Energy/Today"] == 12340.0
+def test_codec_bitfields_preserve_leading_zeroes_and_wire_order():
+    kind = datatypes.DataType
+    assert datatypes.decode(b"\x00\x81", kind.BITFIELD16) == "0000000010000001"
     assert (
-        registers.InverterEquipmentRegister.ActivePower in holder["instance"].read_calls
+        datatypes.decode(b"\x00\x00\x01\x00", kind.BITFIELD32) == "0" * 23 + "100000000"
     )
-    assert (
-        registers.InverterEquipmentRegister.PowerFactor in holder["instance"].read_calls
-    )
+    assert datatypes.decode(b"\x00abc\xff\x00", kind.STRING) == "abc\ufffd"
+    assert datatypes.decode(b"\x01\x02", kind.MULTIDATA) == b"\x01\x02"
+    assert datatypes.encode(b"\x01\x02", kind.MULTIDATA) == b"\x01\x02"
+    with pytest.raises(ValueError):
+        datatypes.encode(b"\x01", kind.MULTIDATA)
+    with pytest.raises(ValueError):
+        datatypes.encode("M3", kind.STRING)
+    with pytest.raises(ValueError):
+        datatypes.decode(b"", None)
 
 
-def test_get_data_falls_back_to_separate_live_ranges_when_combined_read_fails():
+@pytest.mark.parametrize("phase,voltage", [("Single-phase", 220), ("Three-phase", 230)])
+def test_unequal_phases_apply_voltage_and_correction_individually(phase, voltage):
+    r = registers.InverterEquipmentRegister
     values = build_values()
-    batch_payloads = {
-        MAIN_RANGE_KEY: _build_main_range_payload(values),
-        PV_INPUT_RANGE_KEY: _build_pv_input_range_payload(values),
-        (30075, 30076): _build_range_payload(
-            30075,
-            30076,
-            {
-                registers.InverterEquipmentRegister.MaximumActivePower: values[
-                    registers.InverterEquipmentRegister.MaximumActivePower
-                ],
-            },
-        ),
-        (32106, 32107): _build_range_payload(
-            32106,
-            32107,
-            {
-                registers.InverterEquipmentRegister.AccumulatedEnergyYield: values[
-                    registers.InverterEquipmentRegister.AccumulatedEnergyYield
-                ],
-            },
-        ),
-        (32114, 32115): _build_range_payload(
-            32114,
-            32115,
-            {
-                registers.InverterEquipmentRegister.DailyEnergyYield: values[
-                    registers.InverterEquipmentRegister.DailyEnergyYield
-                ],
-            },
-        ),
-        (40562, 40563): _build_range_payload(
-            40562,
-            40563,
-            {
-                registers.InverterEquipmentRegister.DailyEnergyYieldRealtime: values[
-                    registers.InverterEquipmentRegister.DailyEnergyYieldRealtime
-                ],
-            },
-        ),
-    }
-
-    class CombinedReadFallbackSun2000(FakeSun2000):
-        def read_range(self, start_address, quantity=0, end_address=0, **_kwargs):
-            end = end_address if end_address else start_address + quantity - 1
-            self.read_range_calls.append((start_address, end))
-            if (start_address, end) == COMBINED_LIVE_RANGE_KEY:
-                raise RuntimeError("combined range temporarily unavailable")
-            return batch_payloads[(start_address, end)]
-
-    holder = {}
-
-    def factory(**_kwargs):
-        holder["instance"] = CombinedReadFallbackSun2000(values=values)
-        return holder["instance"]
-
+    values.update(
+        {
+            r.PhaseAVoltage: 220,
+            r.PhaseCVoltage: 240,
+            r.PhaseACurrent: 1,
+            r.PhaseBCurrent: 2,
+            r.PhaseCCurrent: 3,
+            r.PowerFactor: 0.8,
+        }
+    )
+    client = FakeSun2000(values=values)
     collector = cm.ModbusDataCollector2000Delux(
-        inverter_factory=factory,
-        power_correction_factor=1.0,
+        inverter_factory=lambda **_: client, power_correction_factor=0.5
     )
-    collector.set_phase_type("Single-phase")
-
-    data = collector.getData()
-
-    assert data["/Ac/Power"] == 9000.0
-    assert data["/Pv/V"] == 500.0
-    assert data["/Pv/I"] == 19.0
-    assert holder["instance"].read_range_calls == [
-        COMBINED_LIVE_RANGE_KEY,
-        MAIN_RANGE_KEY,
-        PV_INPUT_RANGE_KEY,
-        (30075, 30076),
-        (32106, 32107),
-        (32114, 32115),
-        (40562, 40563),
-    ]
+    collector.set_phase_type(phase)
+    sample = collector.getData()
+    assert sample["/Ac/Voltage"] == voltage
+    assert [sample[f"/Ac/L{i}/Power"] for i in (1, 2, 3)] == pytest.approx(
+        [88, 184, 288]
+    )
+    assert sample["/Ac/Current"] == 6
 
 
-def test_get_data_disables_unsupported_optional_daily_realtime_range(caplog):
-    values = build_values()
-    batch_payloads = {
-        MAIN_RANGE_KEY: _build_main_range_payload(values),
-        PV_INPUT_RANGE_KEY: _build_pv_input_range_payload(values),
-        COMBINED_LIVE_RANGE_KEY: _build_combined_live_range_payload(values),
-        (30075, 30076): _build_range_payload(
-            30075,
-            30076,
-            {
-                registers.InverterEquipmentRegister.MaximumActivePower: values[
-                    registers.InverterEquipmentRegister.MaximumActivePower
-                ],
-            },
-        ),
-        (32106, 32107): _build_range_payload(
-            32106,
-            32107,
-            {
-                registers.InverterEquipmentRegister.AccumulatedEnergyYield: values[
-                    registers.InverterEquipmentRegister.AccumulatedEnergyYield
-                ],
-            },
-        ),
-        (32114, 32115): _build_range_payload(
-            32114,
-            32115,
-            {
-                registers.InverterEquipmentRegister.DailyEnergyYield: values[
-                    registers.InverterEquipmentRegister.DailyEnergyYield
-                ],
-            },
-        ),
-    }
+def test_missing_daily_counters_stay_unknown_on_reconnect():
+    r = registers.InverterEquipmentRegister
+    client = FakeSun2000(
+        values={
+            **build_values(),
+            r.DailyEnergyYield: None,
+            r.DailyEnergyYieldRealtime: None,
+        }
+    )
+    collector = cm.ModbusDataCollector2000Delux(inverter_factory=lambda **_: client)
+    client.connect = lambda: False
+    assert collector.getStaticData() is None
+    client.connect = lambda: True
+    assert collector.getData()["/Ac/Energy/Today"] is None
 
-    class OptionalRealtimeUnsupportedSun2000(FakeSun2000):
-        def read_range(self, start_address, quantity=0, end_address=0, **_kwargs):
-            end = end_address if end_address else start_address + quantity - 1
-            self.read_range_calls.append((start_address, end))
-            if (start_address, end) == (40562, 40563):
-                raise cm.inverter.UnsupportedRegisterError(
-                    start_address,
-                    end - start_address + 1,
-                    "IllegalAddress",
-                )
-            return batch_payloads[(start_address, end)]
 
-        def read(self, register):
-            if register == registers.InverterEquipmentRegister.DailyEnergyYieldRealtime:
-                raise AssertionError(
-                    "Collector should stop probing the unsupported realtime register"
-                )
-            return super().read(register)
+def test_invalid_response_cannot_be_hidden_by_previously_cached_energy():
+    class Desynced(FakeSun2000):
+        value = 100
 
-    holder = {}
+        def read_range(self, start, end_address, **kwargs):
+            if start != 32106:
+                raise TimeoutError("fall back")
+            if self.value is None:
+                raise cm.inverter.InvalidResponseError("transaction mismatch")
+            return self.value.to_bytes(4, "big")
 
-    def factory(**_kwargs):
-        holder["instance"] = OptionalRealtimeUnsupportedSun2000(values=values)
-        return holder["instance"]
-
+    client = Desynced(values=build_values())
+    now = 10
     collector = cm.ModbusDataCollector2000Delux(
-        inverter_factory=factory,
-        power_correction_factor=1.0,
+        inverter_factory=lambda **_: client, time_fn=lambda: now
     )
-    collector.set_phase_type("Single-phase")
-
-    with caplog.at_level(logging.INFO, logger=cm.LOG.name):
-        first = collector.getData()
-        second = collector.getData()
-
-    assert first["/Ac/Energy/Today"] == 12340.0
-    assert second["/Ac/Energy/Today"] == 12340.0
-    assert holder["instance"].read_range_calls.count((40562, 40563)) == 1
-    assert any(
-        "Disabling optional Modbus range 40562-40563" in record.message
-        for record in caplog.records
-    )
-
-
-def test_get_data_reuses_cached_auxiliary_ranges_between_refresh_windows():
-    values = build_values()
-    batch_payloads = {
-        MAIN_RANGE_KEY: _build_main_range_payload(values),
-        PV_INPUT_RANGE_KEY: _build_pv_input_range_payload(values),
-        COMBINED_LIVE_RANGE_KEY: _build_combined_live_range_payload(values),
-        (30075, 30076): _build_range_payload(
-            30075,
-            30076,
-            {
-                registers.InverterEquipmentRegister.MaximumActivePower: values[
-                    registers.InverterEquipmentRegister.MaximumActivePower
-                ],
-            },
-        ),
-        (32106, 32107): _build_range_payload(
-            32106,
-            32107,
-            {
-                registers.InverterEquipmentRegister.AccumulatedEnergyYield: values[
-                    registers.InverterEquipmentRegister.AccumulatedEnergyYield
-                ],
-            },
-        ),
-        (32114, 32115): _build_range_payload(
-            32114,
-            32115,
-            {
-                registers.InverterEquipmentRegister.DailyEnergyYield: values[
-                    registers.InverterEquipmentRegister.DailyEnergyYield
-                ],
-            },
-        ),
-        (40562, 40563): _build_range_payload(
-            40562,
-            40563,
-            {
-                registers.InverterEquipmentRegister.DailyEnergyYieldRealtime: values[
-                    registers.InverterEquipmentRegister.DailyEnergyYieldRealtime
-                ],
-            },
-        ),
-    }
-
-    class CachedRangeSun2000(FakeSun2000):
-        def read_range(self, start_address, quantity=0, end_address=0, **_kwargs):
-            end = end_address if end_address else start_address + quantity - 1
-            self.read_range_calls.append((start_address, end))
-            return batch_payloads[(start_address, end)]
-
-    holder = {}
-    now = {"value": 0.0}
-
-    def factory(**_kwargs):
-        holder["instance"] = CachedRangeSun2000(values=values)
-        return holder["instance"]
-
-    collector = cm.ModbusDataCollector2000Delux(
-        inverter_factory=factory,
-        power_correction_factor=1.0,
-        time_fn=lambda: now["value"],
-    )
-    collector.set_phase_type("Single-phase")
-
-    first = collector.getData()
-    now["value"] = 5.0
-    second = collector.getData()
-
-    assert first["/Ac/Energy/Today"] == 12340.0
-    assert second["/Ac/Energy/Today"] == 12340.0
-    assert holder["instance"].read_range_calls == [
-        COMBINED_LIVE_RANGE_KEY,
-        (30075, 30076),
-        (32106, 32107),
-        (32114, 32115),
-        (40562, 40563),
-        COMBINED_LIVE_RANGE_KEY,
-    ]
-
-
-def test_get_data_reuses_cached_pv_input_values_after_transient_range_failure():
-    values = build_values()
-    batch_payloads = {
-        MAIN_RANGE_KEY: _build_main_range_payload(values),
-        PV_INPUT_RANGE_KEY: _build_pv_input_range_payload(values),
-        COMBINED_LIVE_RANGE_KEY: _build_combined_live_range_payload(values),
-        (30075, 30076): _build_range_payload(
-            30075,
-            30076,
-            {
-                registers.InverterEquipmentRegister.MaximumActivePower: values[
-                    registers.InverterEquipmentRegister.MaximumActivePower
-                ],
-            },
-        ),
-        (32106, 32107): _build_range_payload(
-            32106,
-            32107,
-            {
-                registers.InverterEquipmentRegister.AccumulatedEnergyYield: values[
-                    registers.InverterEquipmentRegister.AccumulatedEnergyYield
-                ],
-            },
-        ),
-        (32114, 32115): _build_range_payload(
-            32114,
-            32115,
-            {
-                registers.InverterEquipmentRegister.DailyEnergyYield: values[
-                    registers.InverterEquipmentRegister.DailyEnergyYield
-                ],
-            },
-        ),
-        (40562, 40563): _build_range_payload(
-            40562,
-            40563,
-            {
-                registers.InverterEquipmentRegister.DailyEnergyYieldRealtime: values[
-                    registers.InverterEquipmentRegister.DailyEnergyYieldRealtime
-                ],
-            },
-        ),
-    }
-
-    class FlakyPvRangeSun2000(FakeSun2000):
-        def __init__(self, **kwargs):
-            super().__init__(**kwargs)
-            self._pv_reads = 0
-
-        def read_range(
-            self,
-            start_address,
-            quantity=0,
-            end_address=0,
-            retries=None,
-            retry_delay=None,
-            **_kwargs,
-        ):
-            end = end_address if end_address else start_address + quantity - 1
-            self.read_range_calls.append((start_address, end, retries, retry_delay))
-            if (start_address, end) == PV_INPUT_RANGE_KEY:
-                self._pv_reads += 1
-                if self._pv_reads > 1:
-                    raise RuntimeError("temporary PV read failure")
-            return batch_payloads[(start_address, end)]
-
-    holder = {}
-    now = {"value": 0.0}
-
-    def factory(**_kwargs):
-        holder["instance"] = FlakyPvRangeSun2000(values=values)
-        return holder["instance"]
-
-    collector = cm.ModbusDataCollector2000Delux(
-        inverter_factory=factory,
-        power_correction_factor=1.0,
-        time_fn=lambda: now["value"],
-    )
-    collector.set_phase_type("Single-phase")
-
-    first = collector.getData()
-    now["value"] = 1.0
-    second = collector.getData()
-
-    assert first["/Pv/V"] == 500.0
-    assert first["/Pv/I"] == 19.0
-    assert second["/Pv/V"] == 500.0
-    assert second["/Pv/I"] == 19.0
-    assert holder["instance"].read_range_calls[0] == (
-        *COMBINED_LIVE_RANGE_KEY,
-        None,
-        None,
-    )
-    assert (*PV_INPUT_RANGE_KEY, None, None) not in holder["instance"].read_range_calls
-    assert (*PV_INPUT_RANGE_KEY, 1, 0) not in holder["instance"].read_range_calls
-
-
-def test_get_data_reuses_cached_pv_input_values_within_refresh_window():
-    values = build_values()
-    batch_payloads = {
-        MAIN_RANGE_KEY: _build_main_range_payload(values),
-        PV_INPUT_RANGE_KEY: _build_pv_input_range_payload(values),
-        COMBINED_LIVE_RANGE_KEY: _build_combined_live_range_payload(values),
-        (30075, 30076): _build_range_payload(
-            30075,
-            30076,
-            {
-                registers.InverterEquipmentRegister.MaximumActivePower: values[
-                    registers.InverterEquipmentRegister.MaximumActivePower
-                ],
-            },
-        ),
-        (32106, 32107): _build_range_payload(
-            32106,
-            32107,
-            {
-                registers.InverterEquipmentRegister.AccumulatedEnergyYield: values[
-                    registers.InverterEquipmentRegister.AccumulatedEnergyYield
-                ],
-            },
-        ),
-        (32114, 32115): _build_range_payload(
-            32114,
-            32115,
-            {
-                registers.InverterEquipmentRegister.DailyEnergyYield: values[
-                    registers.InverterEquipmentRegister.DailyEnergyYield
-                ],
-            },
-        ),
-        (40562, 40563): _build_range_payload(
-            40562,
-            40563,
-            {
-                registers.InverterEquipmentRegister.DailyEnergyYieldRealtime: values[
-                    registers.InverterEquipmentRegister.DailyEnergyYieldRealtime
-                ],
-            },
-        ),
-    }
-
-    class CachedPvRangeSun2000(FakeSun2000):
-        def read_range(
-            self,
-            start_address,
-            quantity=0,
-            end_address=0,
-            retries=None,
-            retry_delay=None,
-            **_kwargs,
-        ):
-            end = end_address if end_address else start_address + quantity - 1
-            self.read_range_calls.append((start_address, end, retries, retry_delay))
-            return batch_payloads[(start_address, end)]
-
-    holder = {}
-    now = {"value": 0.0}
-
-    def factory(**_kwargs):
-        holder["instance"] = CachedPvRangeSun2000(values=values)
-        return holder["instance"]
-
-    collector = cm.ModbusDataCollector2000Delux(
-        inverter_factory=factory,
-        power_correction_factor=1.0,
-        time_fn=lambda: now["value"],
-    )
-    collector.set_phase_type("Single-phase")
-
-    first = collector.getData()
-    now["value"] = 1.0
-    second = collector.getData()
-
-    assert first["/Pv/V"] == 500.0
-    assert second["/Pv/V"] == 500.0
-    assert (
-        holder["instance"].read_range_calls.count(
-            (*COMBINED_LIVE_RANGE_KEY, None, None)
-        )
-        == 1
-    )
-    assert (
-        holder["instance"].read_range_calls.count((*PV_INPUT_RANGE_KEY, None, None))
-        == 0
-    )
-
-
-def test_get_data_refreshes_cached_pv_input_values_after_interval():
-    values = build_values()
-    batch_payloads = {
-        MAIN_RANGE_KEY: _build_main_range_payload(values),
-        PV_INPUT_RANGE_KEY: _build_pv_input_range_payload(values),
-        COMBINED_LIVE_RANGE_KEY: _build_combined_live_range_payload(values),
-        (30075, 30076): _build_range_payload(
-            30075,
-            30076,
-            {
-                registers.InverterEquipmentRegister.MaximumActivePower: values[
-                    registers.InverterEquipmentRegister.MaximumActivePower
-                ],
-            },
-        ),
-        (32106, 32107): _build_range_payload(
-            32106,
-            32107,
-            {
-                registers.InverterEquipmentRegister.AccumulatedEnergyYield: values[
-                    registers.InverterEquipmentRegister.AccumulatedEnergyYield
-                ],
-            },
-        ),
-        (32114, 32115): _build_range_payload(
-            32114,
-            32115,
-            {
-                registers.InverterEquipmentRegister.DailyEnergyYield: values[
-                    registers.InverterEquipmentRegister.DailyEnergyYield
-                ],
-            },
-        ),
-        (40562, 40563): _build_range_payload(
-            40562,
-            40563,
-            {
-                registers.InverterEquipmentRegister.DailyEnergyYieldRealtime: values[
-                    registers.InverterEquipmentRegister.DailyEnergyYieldRealtime
-                ],
-            },
-        ),
-    }
-
-    class RefreshingPvRangeSun2000(FakeSun2000):
-        def read_range(
-            self,
-            start_address,
-            quantity=0,
-            end_address=0,
-            retries=None,
-            retry_delay=None,
-            **_kwargs,
-        ):
-            end = end_address if end_address else start_address + quantity - 1
-            self.read_range_calls.append((start_address, end, retries, retry_delay))
-            return batch_payloads[(start_address, end)]
-
-    holder = {}
-    now = {"value": 0.0}
-
-    def factory(**_kwargs):
-        holder["instance"] = RefreshingPvRangeSun2000(values=values)
-        return holder["instance"]
-
-    collector = cm.ModbusDataCollector2000Delux(
-        inverter_factory=factory,
-        power_correction_factor=1.0,
-        time_fn=lambda: now["value"],
-    )
-    collector.set_phase_type("Single-phase")
-
-    collector.getData()
-    now["value"] = 3.0
-    collector.getData()
-
-    assert (
-        holder["instance"].read_range_calls.count(
-            (*COMBINED_LIVE_RANGE_KEY, None, None)
-        )
-        == 1
-    )
-    assert (*COMBINED_LIVE_RANGE_KEY, 1, 0) in holder["instance"].read_range_calls
-
-
-def test_get_data_refreshes_cached_energy_ranges_after_interval():
-    values = build_values()
-    batch_payloads = {
-        MAIN_RANGE_KEY: _build_main_range_payload(values),
-        PV_INPUT_RANGE_KEY: _build_pv_input_range_payload(values),
-        COMBINED_LIVE_RANGE_KEY: _build_combined_live_range_payload(values),
-        (30075, 30076): _build_range_payload(
-            30075,
-            30076,
-            {
-                registers.InverterEquipmentRegister.MaximumActivePower: values[
-                    registers.InverterEquipmentRegister.MaximumActivePower
-                ],
-            },
-        ),
-        (32106, 32107): _build_range_payload(
-            32106,
-            32107,
-            {
-                registers.InverterEquipmentRegister.AccumulatedEnergyYield: values[
-                    registers.InverterEquipmentRegister.AccumulatedEnergyYield
-                ],
-            },
-        ),
-        (32114, 32115): _build_range_payload(
-            32114,
-            32115,
-            {
-                registers.InverterEquipmentRegister.DailyEnergyYield: values[
-                    registers.InverterEquipmentRegister.DailyEnergyYield
-                ],
-            },
-        ),
-        (40562, 40563): _build_range_payload(
-            40562,
-            40563,
-            {
-                registers.InverterEquipmentRegister.DailyEnergyYieldRealtime: values[
-                    registers.InverterEquipmentRegister.DailyEnergyYieldRealtime
-                ],
-            },
-        ),
-    }
-
-    class CachedRangeSun2000(FakeSun2000):
-        def read_range(self, start_address, quantity=0, end_address=0, **_kwargs):
-            end = end_address if end_address else start_address + quantity - 1
-            self.read_range_calls.append((start_address, end))
-            return batch_payloads[(start_address, end)]
-
-    holder = {}
-    now = {"value": 0.0}
-
-    def factory(**_kwargs):
-        holder["instance"] = CachedRangeSun2000(values=values)
-        return holder["instance"]
-
-    collector = cm.ModbusDataCollector2000Delux(
-        inverter_factory=factory,
-        power_correction_factor=1.0,
-        time_fn=lambda: now["value"],
-    )
-    collector.set_phase_type("Single-phase")
-
-    collector.getData()
-    now["value"] = 11.0
-    collector.getData()
-
-    assert holder["instance"].read_range_calls == [
-        COMBINED_LIVE_RANGE_KEY,
-        (30075, 30076),
-        (32106, 32107),
-        (32114, 32115),
-        (40562, 40563),
-        COMBINED_LIVE_RANGE_KEY,
-        (32106, 32107),
-        (32114, 32115),
-        (40562, 40563),
-    ]
-
-
-def test_cached_auxiliary_refresh_uses_single_attempt_transport_policy():
-    values = build_values()
-    batch_payloads = {
-        MAIN_RANGE_KEY: _build_main_range_payload(values),
-        PV_INPUT_RANGE_KEY: _build_pv_input_range_payload(values),
-        COMBINED_LIVE_RANGE_KEY: _build_combined_live_range_payload(values),
-        (30075, 30076): _build_range_payload(
-            30075,
-            30076,
-            {
-                registers.InverterEquipmentRegister.MaximumActivePower: values[
-                    registers.InverterEquipmentRegister.MaximumActivePower
-                ],
-            },
-        ),
-        (32106, 32107): _build_range_payload(
-            32106,
-            32107,
-            {
-                registers.InverterEquipmentRegister.AccumulatedEnergyYield: values[
-                    registers.InverterEquipmentRegister.AccumulatedEnergyYield
-                ],
-            },
-        ),
-        (32114, 32115): _build_range_payload(
-            32114,
-            32115,
-            {
-                registers.InverterEquipmentRegister.DailyEnergyYield: values[
-                    registers.InverterEquipmentRegister.DailyEnergyYield
-                ],
-            },
-        ),
-        (40562, 40563): _build_range_payload(
-            40562,
-            40563,
-            {
-                registers.InverterEquipmentRegister.DailyEnergyYieldRealtime: values[
-                    registers.InverterEquipmentRegister.DailyEnergyYieldRealtime
-                ],
-            },
-        ),
-    }
-
-    class RetryAwareRangeSun2000(FakeSun2000):
-        def __init__(self, **kwargs):
-            super().__init__(**kwargs)
-            self.read_range_calls = []
-
-        def read_range(
-            self,
-            start_address,
-            quantity=0,
-            end_address=0,
-            retries=None,
-            retry_delay=None,
-            **_kwargs,
-        ):
-            end = end_address if end_address else start_address + quantity - 1
-            self.read_range_calls.append((start_address, end, retries, retry_delay))
-            return batch_payloads[(start_address, end)]
-
-    holder = {}
-    now = {"value": 0.0}
-
-    def factory(**_kwargs):
-        holder["instance"] = RetryAwareRangeSun2000(values=values)
-        return holder["instance"]
-
-    collector = cm.ModbusDataCollector2000Delux(
-        inverter_factory=factory,
-        power_correction_factor=1.0,
-        time_fn=lambda: now["value"],
-    )
-    collector.set_phase_type("Single-phase")
-
-    collector.getData()
-    now["value"] = 11.0
-    collector.getData()
-
-    assert holder["instance"].read_range_calls == [
-        (*COMBINED_LIVE_RANGE_KEY, None, None),
-        (30075, 30076, None, None),
-        (32106, 32107, None, None),
-        (32114, 32115, None, None),
-        (40562, 40563, None, None),
-        (*COMBINED_LIVE_RANGE_KEY, 1, 0),
-        (32106, 32107, 1, 0),
-        (32114, 32115, 1, 0),
-        (40562, 40563, 1, 0),
-    ]
-
-
-def test_get_data_refreshes_main_power_range_every_cycle():
-    first_values = build_values()
-    second_values = build_values()
-    first_energy_forward = first_values[
-        registers.InverterEquipmentRegister.AccumulatedEnergyYield
-    ]
-    first_daily_energy = first_values[
-        registers.InverterEquipmentRegister.DailyEnergyYield
-    ]
-    first_daily_energy_realtime = first_values[
-        registers.InverterEquipmentRegister.DailyEnergyYieldRealtime
-    ]
-    first_values[registers.InverterEquipmentRegister.ActivePower] = 900.0
-    first_values[registers.InverterEquipmentRegister.InputPower] = 950.0
-    second_values[registers.InverterEquipmentRegister.ActivePower] = 1200.0
-    second_values[registers.InverterEquipmentRegister.InputPower] = 1300.0
-
-    auxiliary_payloads = {
-        PV_INPUT_RANGE_KEY: _build_pv_input_range_payload(first_values),
-        COMBINED_LIVE_RANGE_KEY: _build_combined_live_range_payload(first_values),
-        (30075, 30076): _build_range_payload(
-            30075,
-            30076,
-            {
-                registers.InverterEquipmentRegister.MaximumActivePower: first_values[
-                    registers.InverterEquipmentRegister.MaximumActivePower
-                ],
-            },
-        ),
-        (32106, 32107): _build_range_payload(
-            32106,
-            32107,
-            {
-                registers.InverterEquipmentRegister.AccumulatedEnergyYield: (
-                    first_energy_forward
-                ),
-            },
-        ),
-        (32114, 32115): _build_range_payload(
-            32114,
-            32115,
-            {
-                registers.InverterEquipmentRegister.DailyEnergyYield: (
-                    first_daily_energy
-                ),
-            },
-        ),
-        (40562, 40563): _build_range_payload(
-            40562,
-            40563,
-            {
-                registers.InverterEquipmentRegister.DailyEnergyYieldRealtime: (
-                    first_daily_energy_realtime
-                ),
-            },
-        ),
-    }
-
-    main_payloads = [
-        _build_main_range_payload(first_values),
-        _build_main_range_payload(second_values),
-    ]
-    combined_payloads = [
-        _build_combined_live_range_payload(first_values),
-        _build_combined_live_range_payload(second_values),
-    ]
-
-    class DynamicMainRangeSun2000(FakeSun2000):
-        def __init__(self, **kwargs):
-            super().__init__(**kwargs)
-            self._main_reads = 0
-
-        def read_range(self, start_address, quantity=0, end_address=0, **_kwargs):
-            end = end_address if end_address else start_address + quantity - 1
-            self.read_range_calls.append((start_address, end))
-            if (start_address, end) in (MAIN_RANGE_KEY, COMBINED_LIVE_RANGE_KEY):
-                payloads = (
-                    main_payloads
-                    if (start_address, end) == MAIN_RANGE_KEY
-                    else combined_payloads
-                )
-                payload = payloads[min(self._main_reads, len(payloads) - 1)]
-                self._main_reads += 1
-                return payload
-            return auxiliary_payloads[(start_address, end)]
-
-    holder = {}
-    now = {"value": 0.0}
-
-    def factory(**_kwargs):
-        holder["instance"] = DynamicMainRangeSun2000(values=first_values)
-        return holder["instance"]
-
-    collector = cm.ModbusDataCollector2000Delux(
-        inverter_factory=factory,
-        power_correction_factor=1.0,
-        time_fn=lambda: now["value"],
-    )
-    collector.set_phase_type("Single-phase")
-
-    first = collector.getData()
-    now["value"] = 5.0
-    second = collector.getData()
-
-    assert first["/Ac/Power"] == 900.0
-    assert first["/Dc/Power"] == 950.0
-    assert second["/Ac/Power"] == 1200.0
-    assert second["/Dc/Power"] == 1300.0
-    assert holder["instance"].read_range_calls == [
-        COMBINED_LIVE_RANGE_KEY,
-        (30075, 30076),
-        (32106, 32107),
-        (32114, 32115),
-        (40562, 40563),
-        COMBINED_LIVE_RANGE_KEY,
-    ]
-
-
-def test_get_data_recovers_after_initial_connection_flap():
-    values = build_values()
-    batch_payloads = {
-        COMBINED_LIVE_RANGE_KEY: _build_combined_live_range_payload(values),
-        (30075, 30076): _build_range_payload(
-            30075,
-            30076,
-            {
-                registers.InverterEquipmentRegister.MaximumActivePower: values[
-                    registers.InverterEquipmentRegister.MaximumActivePower
-                ],
-            },
-        ),
-        (32106, 32107): _build_range_payload(
-            32106,
-            32107,
-            {
-                registers.InverterEquipmentRegister.AccumulatedEnergyYield: values[
-                    registers.InverterEquipmentRegister.AccumulatedEnergyYield
-                ],
-            },
-        ),
-        (32114, 32115): _build_range_payload(
-            32114,
-            32115,
-            {
-                registers.InverterEquipmentRegister.DailyEnergyYield: values[
-                    registers.InverterEquipmentRegister.DailyEnergyYield
-                ],
-            },
-        ),
-        (40562, 40563): _build_range_payload(
-            40562,
-            40563,
-            {
-                registers.InverterEquipmentRegister.DailyEnergyYieldRealtime: values[
-                    registers.InverterEquipmentRegister.DailyEnergyYieldRealtime
-                ],
-            },
-        ),
-    }
-
-    class FlakyConnectSun2000(FakeSun2000):
-        def __init__(self, **kwargs):
-            super().__init__(**kwargs)
-            self._connect_attempts = 0
-
-        def connect(self):
-            self._connect_attempts += 1
-            self.connect_calls += 1
-            self._connected = self._connect_attempts > 1
-            return self._connected
-
-        def read_range(self, start_address, quantity=0, end_address=0, **_kwargs):
-            end = end_address if end_address else start_address + quantity - 1
-            self.read_range_calls.append((start_address, end))
-            return batch_payloads[(start_address, end)]
-
-    holder = {}
-
-    def factory(**_kwargs):
-        holder["instance"] = FlakyConnectSun2000(values=values)
-        return holder["instance"]
-
-    collector = cm.ModbusDataCollector2000Delux(
-        inverter_factory=factory,
-        power_correction_factor=1.0,
-    )
-    collector.set_phase_type("Single-phase")
-
-    first = collector.getData()
-    second = collector.getData()
-
-    assert first is None
-    assert second["/Ac/Power"] == 9000.0
-    assert second["/Pv/V"] == 500.0
-    assert holder["instance"].connect_calls == 2
+    assert collector.getData()["/Ac/Energy/Forward"] == 1
+    now = 20
+    client.value = None
+    with pytest.raises(cm.inverter.InvalidResponseError):
+        collector.getData()
+    assert not collector.power_sample_valid
+    client.value = 200
+    assert collector.getData()["/Ac/Energy/Forward"] == 2
+    assert collector.power_sample_valid

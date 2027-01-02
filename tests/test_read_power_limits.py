@@ -1,8 +1,10 @@
 import importlib.util
 import io
 import logging
+import runpy
 from pathlib import Path
 import struct
+import sys
 from unittest.mock import MagicMock
 
 import pytest
@@ -100,3 +102,47 @@ def test_reset_during_read_leaves_support_unknown(monkeypatch, caplog):
     assert "40125: ConnectionResetError" in caplog.text
     assert "FC03 exception" not in caplog.text
     assert conn.sendall.call_count == 2
+
+
+@pytest.mark.parametrize("args, port", [([], 502), (["--port", "1502"], 1502)])
+def test_cli_passes_connection_settings_and_returns_probe_status(
+    monkeypatch, args, port
+):
+    probe = MagicMock(return_value=2)
+    monkeypatch.setattr(limits, "probe", probe)
+    monkeypatch.setattr(
+        sys, "argv", [str(HELPER), "--host", "192.0.2.10", "--unit", "1", *args]
+    )
+    assert limits.main() == 2
+    probe.assert_called_once_with("192.0.2.10", port, 1)
+
+
+@pytest.mark.parametrize(
+    "unit, port", [("-1", "502"), ("248", "502"), ("1", "0"), ("1", "65536")]
+)
+def test_invalid_cli_settings_stop_before_connecting(monkeypatch, unit, port):
+    probe = MagicMock()
+    monkeypatch.setattr(limits, "probe", probe)
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [str(HELPER), "--host", "192.0.2.10", "--unit", unit, "--port", port],
+    )
+    with pytest.raises(SystemExit) as error:
+        limits.main()
+    assert error.value.code == 2
+    probe.assert_not_called()
+
+
+def test_model_register_is_not_a_limit():
+    assert limits.describe(30000, b"SUN2000") is None
+
+
+def test_cli_help_lists_connection_options(monkeypatch, capsys):
+    monkeypatch.setattr(sys, "argv", [str(HELPER), "--help"])
+    with pytest.raises(SystemExit) as result:
+        runpy.run_path(str(HELPER), run_name="__main__")
+    assert result.value.code == 0
+    help_text = capsys.readouterr().out
+    for option in ("--host", "--port", "--unit"):
+        assert option in help_text

@@ -1,0 +1,100 @@
+name: Publish field guide
+
+on:
+  gollum:
+  # Git pushes, deletions and generator updates may have no Wiki event.
+  schedule:
+    - cron: '17,47 * * * *'
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/field-guide.yml']
+  pull_request:
+    branches: [main]
+    paths: ['.github/workflows/field-guide.yml']
+
+permissions:
+  contents: read
+
+concurrency:
+  group: field-guide-${{ github.event.pull_request.number || 'production' }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    if: github.repository == 'taras-kolodchyn/dbus-huaweisun2000-pvinverter' && (github.ref == 'refs/heads/main' || github.event_name == 'pull_request')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    outputs:
+      publish: ${{ steps.source.outputs.publish }}
+    steps:
+      - name: Check out the guide generator without old build output
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: gh-pages
+          persist-credentials: false
+          sparse-checkout: |
+            /*
+            !/docs/
+          sparse-checkout-cone-mode: false
+
+      - name: Compare the current Wiki and generator with the live site
+        id: source
+        env:
+          SITE: https://taras-kolodchyn.github.io/dbus-huaweisun2000-pvinverter/
+        run: |
+          git clone --quiet --depth 1 https://github.com/taras-kolodchyn/dbus-huaweisun2000-pvinverter.wiki.git .wiki
+          if [[ -n "$(find .wiki -type l -print -quit)" ]]; then
+            echo "::error::Wiki symlinks are not supported"
+            exit 1
+          fi
+          echo "Wiki $(git -C .wiki rev-parse HEAD), generator $(git rev-parse HEAD)"
+          current() {
+            curl --fail --silent --show-error --max-time 15 "${SITE}$1-revision.txt?run=$GITHUB_RUN_ID"
+          }
+          if [[ "$GITHUB_EVENT_NAME" == schedule ]] &&
+             [[ "$(current wiki)" == "$(git -C .wiki rev-parse HEAD)" ]] &&
+             [[ "$(current site)" == "$(git rev-parse HEAD)" ]]; then
+            echo "The live site is current."
+            echo "publish=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "publish=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        if: steps.source.outputs.publish == 'true'
+        with:
+          node-version: '24'
+          package-manager-cache: false
+
+      - name: Build and validate the web and offline editions
+        if: steps.source.outputs.publish == 'true'
+        run: |
+          test ! -e docs
+          npm ci --ignore-scripts --no-fund --no-audit
+          npm run build
+          test -s docs/index.html
+          test -s docs/SUN2000-Guide.html
+          test "$(cat docs/wiki-revision.txt)" = "$(git -C .wiki rev-parse HEAD)"
+          git rev-parse HEAD > docs/site-revision.txt
+
+      - uses: actions/upload-pages-artifact@184611a949513b20f61dfa428290541c8711cfdf # v5.0.1
+        if: steps.source.outputs.publish == 'true' && github.event_name != 'pull_request'
+        with:
+          path: docs
+
+  deploy:
+    needs: build
+    if: needs.build.outputs.publish == 'true' && github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - name: Publish the validated guide
+        id: deployment
+        uses: actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346 # v5.0.1

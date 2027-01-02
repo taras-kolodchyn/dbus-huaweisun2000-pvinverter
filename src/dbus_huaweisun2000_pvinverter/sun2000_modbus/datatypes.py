@@ -1,4 +1,19 @@
+from __future__ import annotations
+
 from enum import Enum
+from typing import Any
+
+RawValue = int | str | bytes
+Value = RawValue | float
+
+
+def apply_gain(raw: RawValue, gain: float | None) -> Value:
+    """Apply the same register scaling to individual and grouped reads."""
+    if gain is None:
+        return raw
+    if not isinstance(raw, int):
+        raise ValueError("Expected numeric register with gain")
+    return raw / gain
 
 
 class DataType(Enum):
@@ -12,31 +27,31 @@ class DataType(Enum):
     MULTIDATA = "multidata"
 
 
-def decode_string(value):
+def decode_string(value: bytes) -> str:
     return value.decode("utf-8", "replace").strip("\0")
 
 
-def encode_uint_be(value, length):
+def encode_uint_be(value: int, length: int) -> bytes:
     return int.to_bytes(value, length=length, byteorder="big", signed=False)
 
 
-def decode_uint_be(value):
+def decode_uint_be(value: bytes) -> int:
     return int.from_bytes(value, byteorder="big", signed=False)
 
 
-def encode_int_be(value, length):
+def encode_int_be(value: int, length: int) -> bytes:
     return int.to_bytes(value, length=length, byteorder="big", signed=True)
 
 
-def decode_int_be(value):
+def decode_int_be(value: bytes) -> int:
     return int.from_bytes(value, byteorder="big", signed=True)
 
 
-def decode_bitfield(value):
+def decode_bitfield(value: bytes) -> str:
     return "".join(format(byte, "08b") for byte in value)
 
 
-def encode(value, data_type):
+def encode(value: Any, data_type: DataType) -> bytes:
     if data_type == DataType.UINT16_BE:
         return encode_uint_be(value, 2)
     elif data_type == DataType.UINT32_BE:
@@ -48,12 +63,13 @@ def encode(value, data_type):
     elif data_type == DataType.MULTIDATA:
         if len(value) % 2 != 0:
             raise ValueError("Multidata value length must be a multiple of 2")
-        return value
+        payload: bytes = value
+        return payload
     else:
         raise ValueError("Writing is not supported for register type")
 
 
-def decode(value, data_type):
+def decode(value: bytes, data_type: DataType) -> RawValue:
     if data_type == DataType.STRING:
         return decode_string(value)
     elif data_type == DataType.UINT16_BE or data_type == DataType.UINT32_BE:
