@@ -2,12 +2,15 @@
 
 from __future__ import annotations
 
+import logging
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
+from functools import partial
 from typing import TYPE_CHECKING
 
 from .telemetry import Row
 from .gx_schema import (
+    CONTROL_FIELDS,
     FIELDS as FIELDS,
     PREFIX as PREFIX,
     SYSTEM as SYSTEM,
@@ -16,7 +19,7 @@ from .gx_schema import (
     VEBUS as VEBUS,
     MPPT as MPPT,
 )
-from .samples import GXSnapshot
+from .samples import GXSnapshot, number
 
 if TYPE_CHECKING:
     from dbus.bus import BusConnection
@@ -36,6 +39,11 @@ Requests = dict[str, tuple[str, str]]
 Completion = Callable[[Row | None, Row | None], None]
 _BUS = "org.freedesktop.DBus"
 _BUS_PATH = "/org/freedesktop/DBus"
+_ITEM = "com.victronenergy.BusItem"
+_LIMITS = {
+    BATTERY["ChargeCurrentLimit"]: "ChargeCurrentLimit",
+    VEBUS["VebusChargeCurrentLimit"]: "VebusChargeCurrentLimit",
+}
 _DISCOVERY = {
     "Names": (_BUS, _BUS_PATH),
     "battery": (PREFIX + "system", "/ActiveBmsService"),
@@ -83,6 +91,55 @@ class VictronReader:
         self.snapshot: GXSnapshot | None = None
         self._batch = 0
         self._binding: Row | None = None
+        self._targets: Requests = {}
+        self._notify: Callable[[], None] | None = None
+        self._watch_limits()
+
+    def _watch_limits(self) -> None:
+        # Signals also catch a cut followed by a return to the original value
+        # between reads. Poll verification still runs on buses without signals.
+        listen = getattr(self.bus, "add_signal_receiver", None)
+        if listen is None:
+            return
+        try:
+            for path in _LIMITS:
+                listen(
+                    partial(self._limit_changed, path),
+                    path=path,
+                    dbus_interface=_ITEM,
+                    signal_name="PropertiesChanged",
+                    sender_keyword="sender",
+                )
+            listen(
+                self._items_changed,
+                path="/",
+                dbus_interface=_ITEM,
+                signal_name="ItemsChanged",
+                sender_keyword="sender",
+            )
+        except Exception:
+            logging.getLogger(__name__).warning("GX limit signals unavailable")
+
+    def _items_changed(self, changes: object, sender: str) -> None:
+        if isinstance(changes, Mapping):
+            for path in _LIMITS:
+                if path in changes:
+                    self._limit_changed(path, changes[path], sender)
+
+    def _limit_changed(self, path: str, change: object, sender: str) -> None:
+        key = _LIMITS[path]
+        if self._targets.get(key) != (sender, path):
+            return
+        value = number(change.get("Value")) if isinstance(change, Mapping) else None
+        if self.snapshot and value == self.snapshot.values.get(key):
+            return
+        # Never use a signal as a new observation. Revoke the held decision
+        # and fence off all outstanding replies from the interrupted batch.
+        self._batch += 1
+        self.started = self.snapshot = self._binding = None
+        self._targets = {}
+        if self._notify is not None:
+            self._notify()
 
     def poll(self, on_result: Callable[[], None]) -> None:
         now = self.clock()
@@ -91,6 +148,7 @@ class VictronReader:
         expired = self.started is not None and self.snapshot is not None
         self._batch += 1
         batch = self._batch
+        self._notify = on_result
         self.started = now
         if expired:
             # Clear a held limit before waiting for the next bus reply.
@@ -106,6 +164,7 @@ class VictronReader:
                 self._binding = owners
             else:
                 self._binding = None
+                self._targets = {}
             self.started = None
             on_result()
 
@@ -133,6 +192,7 @@ class VictronReader:
                 return
             # Never let D-Bus silently route a measurement to a replacement.
             targets = {k: (owners[name], path) for k, (name, path) in paths.items()}
+            self._targets = targets
 
             def verify(data: Row) -> None:
                 self._verify(batch, services, owners, data, finish)
@@ -145,6 +205,7 @@ class VictronReader:
         self, batch: int, services: Row, owners: Row, data: Row, finish: Completion
     ) -> None:
         paths = _requests(services)
+        controls = {k: v for k, v in self._targets.items() if k in CONTROL_FIELDS}
 
         def checked(after: Row) -> None:
             stable = (
@@ -153,10 +214,13 @@ class VictronReader:
                 and after["vebus"] == services["vebus"]
                 and _requests(after) == paths
                 and all(after[k] == owner for k, owner in owners.items())
+                and all(number(data[k]) == number(after[k]) for k in controls)
             )
             finish(data if stable else None, owners)
 
-        self._request(batch, {**_DISCOVERY, **_owner_queries(paths)}, checked)
+        self._request(
+            batch, {**_DISCOVERY, **_owner_queries(paths), **controls}, checked
+        )
 
     def _request(
         self, batch: int, paths: Requests, done: Callable[[Row], None]
@@ -179,7 +243,7 @@ class VictronReader:
             elif key == "Names":
                 interface, method = _BUS, "ListNames"
             else:
-                interface, method = "com.victronenergy.BusItem", "GetValue"
+                interface, method = _ITEM, "GetValue"
             try:
                 self.bus.call_async(
                     service,

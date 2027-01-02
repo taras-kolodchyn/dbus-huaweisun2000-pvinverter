@@ -77,3 +77,4 @@ test ! -e /tmp/overlap
 test ! -e /tmp/running
 test ! -L /service/dbus-huaweisun2000-pvinverter
 echo 'Verified real svscan with 2 s shutdown, restart, guarded update, rollback and removal'
+python3 -IB /workspace/tests/integration/check_stalled_worker.py

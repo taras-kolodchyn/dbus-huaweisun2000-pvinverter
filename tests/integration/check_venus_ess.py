@@ -369,12 +369,29 @@ def check_shadow(address):
         assert unwrap_dbus_value(gx_limit.GetValue()) is None
         GLib.idle_add(second_poll)
         wait_for("Limit", 8950)
+
+        # No polling timer in this fixture. Only an ItemsChanged signal from
+        # the selected service can withdraw this otherwise valid estimate.
+        def restore_charge():
+            with services[-1] as bms:
+                bms["/Info/MaxChargeCurrent"] = 320
+            return False
+
+        GLib.idle_add(restore_charge)
+        wait_for("Limit", None)
+        wait_for("ChargeBudget", None)
+        GLib.idle_add(read_new_bms)
+        wait_for("ChargeCurrentLimit", 320)
+        GLib.idle_add(second_poll)
+        wait_for("Reason", "need-two-samples")
+        GLib.idle_add(second_poll)
+        wait_for("Limit", 11950)
         connector.getData = lambda: None
         GLib.idle_add(driver._update)
         wait_for("State", "inverter-lost")
         assert unwrap_dbus_value(gx_limit.GetValue()) is None
         assert unwrap_dbus_value(limit.GetValue()) is None
-        assert reads == [(37100, 39)] * 4
+        assert reads == [(37100, 39)] * 6
     finally:
         loop.quit()
         worker.join(timeout=2)

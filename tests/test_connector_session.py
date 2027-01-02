@@ -218,3 +218,15 @@ def test_session_reopens_after_a_failed_check_even_if_transport_is_reused():
     assert c.getData() and c.session_restored
     assert dev.ratings == 2
     assert c.getData() and not c.session_restored
+
+
+def test_recovery_identity_only_available_after_static_discovery():
+    device = Swappable()
+    collector = cm.ModbusDataCollector2000Delux(inverter_factory=lambda **kw: device)
+    with pytest.raises(RuntimeError):
+        _ = collector.identity
+    collector.getStaticData()
+    assert collector.identity.serial == "A01"
+    assert collector.identity.rating is None
+    collector.getData()
+    assert collector.identity.rating == 30000

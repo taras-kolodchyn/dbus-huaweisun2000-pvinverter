@@ -44,3 +44,24 @@ FIELDS = (
     *VEBUS,
     *(f"Mppt{i}/{key}" for i in (1, 2) for key in MPPT),
 )
+
+# Re-read control inputs on their pinned owners. Instantaneous power, current
+# and voltage can legitimately move between two consecutive replies.
+CONTROL_FIELDS = frozenset(
+    {
+        "Source",
+        "Soc",
+        "BmsControl",
+        "Hub",
+        "DynamicEssActive",
+        "DynamicEssError",
+        *SETTINGS,
+        *BATTERY,
+        "VebusConnected",
+        "Phases",
+        "EssAssistant",
+        "ActiveInput",
+        "VebusChargeCurrentLimit",
+        *(f"Mppt{i}/{key}" for i in (1, 2) for key in ("Instance", "Connected")),
+    }
+)

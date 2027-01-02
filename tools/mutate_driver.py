@@ -29,7 +29,7 @@ PLAN: Plan = {
     "main.py": ("test_service*.py", ("_handlechangedvalue",)),
     "poll_watchdog.py": (
         "test_poll_watchdog.py",
-        ("expired", "begin", "failed", "check"),
+        ("expired", "begin", "failed", "check", "stalled"),
     ),
     "poll_cycle.py": (
         "test_poll_watchdog.py",
@@ -53,7 +53,7 @@ PLAN: Plan = {
             "device_status",
         ),
     ),
-    "publication.py": ("test_service*.py", ("publish", "health")),
+    "publication.py": ("test_service*.py", ("_write_sample", "publish", "health")),
     "shadow_coordinator.py": ("test_service*.py", ("_estimate", "observe", "refresh")),
     "victron_shadow.py": (
         "test_victron_shadow.py",
@@ -80,14 +80,15 @@ PLAN: Plan = {
     ),
     "victron_reader.py": (
         "test_victron_shadow.py",
-        ("_requests", "poll", "_request", "_collect", "_verify"),
+        ("_requests", "poll", "_request", "_collect", "_verify", "_limit_changed"),
     ),
     "device_identity.py": (
         "test_connector_session.py",
         ("matches", "check_rating", "known"),
     ),
-    "history.py": ("test_history_recovery.py", ("_read", "load")),
+    "history.py": ("test_history_recovery.py", ("read_snapshot", "load")),
     "history_writer.py": ("test_history_writer.py", ("retry_delay", "_complete")),
+    "recovery.py": ("test_recovery.py", ("verify", "recent", "delay")),
     "lifecycle.py": ("test_lifecycle.py", ("dispatch",)),
     "meter_energy.py": (
         "test_meter_energy.py",

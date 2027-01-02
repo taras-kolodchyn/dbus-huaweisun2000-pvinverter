@@ -5,6 +5,14 @@ from enum import Enum, auto
 
 from .power_shadow import MAX_AGE
 
+# Allow ordinary timeouts and long retry chains to drain without replacing
+# the process. This deadline never extends the 12 s measurement lifetime.
+MAX_DRAIN_AGE = 300
+
+
+class ModbusStall(TimeoutError):
+    """A running operation still owns the transport past the hard deadline."""
+
 
 class Phase(Enum):
     IDLE = auto()
@@ -41,6 +49,9 @@ class PollWatchdog:
     def finish(self) -> None:
         self.started = None
         self.phase = Phase.IDLE
+
+    def stalled(self, now: float) -> bool:
+        return self.started is not None and now > self.started + MAX_DRAIN_AGE
 
     def failed(self, event: Expiry) -> bool:
         """Consume the failure once, even if the read fails after a stale tick."""

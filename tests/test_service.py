@@ -43,9 +43,9 @@ def test_mgmt_and_info_paths_exist():
 
 def test_build_dbus_paths_uses_shared_metric_schema():
     paths = m._build_dbus_paths()
-    assert paths["/Ac/Power"]["initial"] == 0
+    assert paths["/Ac/Power"]["initial"] is None
     assert callable(paths["/Ac/Power"]["textformat"])
-    assert paths["/Ac/MaxPower"]["initial"] == 20000
+    assert paths["/Ac/MaxPower"]["initial"] is None
     assert paths["/Status"]["initial"] == ""
     assert "textformat" not in paths["/Status"]
 
@@ -56,7 +56,7 @@ def test_basic_required_paths_and_defaults():
     assert p["/Role"] == "pvinverter"
     assert "/Ac/PowerLimit" not in p  # Only the isolated simulator handles limits.
     assert p["/StatusCode"] is None
-    assert p["/Connected"] == 1
+    assert p["/Connected"] == 0
     assert p["/ProductId"] == 0
     assert p["/Position"] == 1
     assert p["/UpdateIndex"] == 0

@@ -9,7 +9,7 @@ from typing import Any, TYPE_CHECKING
 from .telemetry import Row as Sample
 from .smart_meter import FIELDS as METER_FIELDS
 from .formatters import FORMATTERS
-from .metrics import SERVICE_METRICS
+from .metrics import LIVE_METRICS, SERVICE_METRICS
 from .polling import PollState
 
 if TYPE_CHECKING:
@@ -88,7 +88,7 @@ def add_identity(
         _normalize_hardware_version(hardware_version, partnumber),
     )
     service.add_path("/Info/PhaseType", phase_type)
-    service.add_path("/Connected", 1, writeable=True)
+    service.add_path("/Connected", 0, writeable=True)
 
     service.add_path("/Role", "pvinverter")
     service.add_path(
@@ -138,7 +138,9 @@ def _format_smart_meter(path: str, value: Any) -> str:
 def _build_dbus_paths() -> dict[str, Sample]:
     paths = {}
     for path, spec in SERVICE_METRICS.items():
-        path_spec: Sample = {"initial": spec["initial"]}
+        path_spec: Sample = {
+            "initial": None if path in LIVE_METRICS else spec["initial"]
+        }
         formatter_key = spec.get("formatter")
         if formatter_key is not None:
             path_spec["textformat"] = FORMATTERS[formatter_key]

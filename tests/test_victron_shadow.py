@@ -590,6 +590,8 @@ class SwitchingBus:
             return self.vebus
         self.reads.append(service)
         owner = {v: k for k, v in self.owners.items()}.get(service, service)
+        if owner not in self.names:
+            return None  # The pinned connection vanished during verification.
         index = self.names.index(owner)
         group = (
             gx.SYSTEM,
@@ -686,3 +688,160 @@ def test_alias_is_not_a_unique_dbus_owner():
     bus.respond()
     assert reader.snapshot is None
     assert not bus.reads
+
+
+class ChangingControls(SwitchingBus):
+    """Same D-Bus names and owners, new values after a reply was sampled."""
+
+    def __init__(self):
+        super().__init__()
+        self.values = {}
+        self.change = None
+
+    def answer(self, service, path, method, args):
+        value = super().answer(service, path, method, args)
+        key = (service, path)
+        old = self.values.get(key, value)
+        if self.change and self.change[:2] == key:
+            self.values[key] = self.change[2]
+            self.change = None
+        return old
+
+
+@pytest.mark.parametrize("island", [False, True])
+def test_same_bms_revokes_charging_during_poll_and_requires_new_pairs(island):
+    bus = ChangingControls()
+    model = VictronShadow()
+    now = 100
+    reader = gx.VictronReader(bus, lambda: now)
+    if island:
+        bus.values[":1.0", "/Ac/ActiveIn/Source"] = 240
+        bus.values[":1.4", "/Ac/ActiveIn/ActiveInput"] = 240
+
+    def cycle(stamp, fresh=True):
+        nonlocal now
+        now = stamp
+        if fresh:
+            observe(model, stamp)
+        reader.poll(lambda: None)
+        bus.respond()
+        return model.evaluate(now, reader.snapshot, 1 if island else 2)
+
+    assert cycle(100)["Limit"] is None
+    assert cycle(106)["Limit"] == (16000 if island else 11950)
+    bus.change = (":1.2", "/Info/MaxChargeCurrent", 0)
+    rejected = cycle(112)
+    assert rejected["Limit"] is rejected["ChargeBudget"] is None
+    assert rejected["State"] == "gx-unavailable"
+    assert cycle(114, False)["Limit"] is None
+    assert cycle(118)["Limit"] is None
+    latest = cycle(124)
+    assert latest["ChargeBudget"] == 0
+    assert latest["Limit"] == (3000 if island else 8950)
+
+
+@pytest.mark.parametrize(
+    "owner,path,value",
+    [
+        (0, "/Control/BmsParameters", 0),
+        (0, "/Dc/Battery/Soc", 100),
+        (0, "/Ac/ActiveIn/Source", 240),
+        (0, "/DynamicEss/ErrorCode", 1),
+        (1, "/Settings/CGwacs/Hub4Mode", 3),
+        (2, "/Connected", 0),
+        (2, "/Info/MaxChargeCurrent", None),
+        (2, "/Info/MaxChargeCurrent", 100),
+        (4, "/Connected", True),
+        (4, "/BatteryOperationalLimits/MaxChargeCurrent", 0),
+        (4, "/Ac/ActiveIn/ActiveInput", 0),
+        (6, "/Connected", 0),
+        (7, "/DeviceInstance", 279),
+    ],
+)
+def test_changed_or_lost_control_reply_rejects_batch(owner, path, value):
+    bus = ChangingControls()
+    reader = gx.VictronReader(bus, lambda: 6)
+    bus.change = (f":1.{owner}", path, value)
+    results = []
+    reader.poll(lambda: results.append(reader.snapshot))
+    bus.respond()
+    assert bus.change is None
+    assert results == [None]
+
+
+class SignallingBus(ChangingControls):
+    def __init__(self):
+        super().__init__()
+        self.listeners = []
+
+    def add_signal_receiver(self, callback, **options):
+        self.listeners.append((callback, options))
+
+    def signal(self, owner, path, value, grouped):
+        member = "ItemsChanged" if grouped else "PropertiesChanged"
+        payload = {"Value": value}
+        for callback, match in self.listeners:
+            if match["signal_name"] != member:
+                continue
+            if match["path"] != ("/" if grouped else path):
+                continue
+            callback(
+                {path: payload} if grouped else payload,
+                **{match["sender_keyword"]: owner},
+            )
+
+
+@pytest.mark.parametrize("grouped", [True, False])
+@pytest.mark.parametrize(
+    "owner,path,amps",
+    [
+        (":1.2", "/Info/MaxChargeCurrent", 320),
+        (":1.4", "/BatteryOperationalLimits/MaxChargeCurrent", 260),
+    ],
+)
+def test_charge_signal_clears_hold_even_if_restored_before_final_check(
+    grouped, owner, path, amps
+):
+    bus = SignallingBus()
+    reader = gx.VictronReader(bus, lambda: 10)
+    events = []
+
+    def publish():
+        events.append(reader.snapshot is not None)
+
+    reader.poll(publish)
+    bus.respond()
+    bus.signal(":1.3", path, 0, grouped)
+    bus.signal(owner, path, amps, grouped)
+    bus.signal(owner, "/Some/Other/Path", 0, grouped)
+    assert events == [True]
+
+    def transient():
+        bus.signal(owner, path, 0, grouped)
+        assert reader.snapshot is None
+        bus.signal(owner, path, amps, grouped)
+
+    reader.poll(publish)
+    bus.respond(transient)
+    assert events == [True, False]
+    reader.poll(publish)
+    bus.respond()
+    bus.signal(owner, path, [], grouped)
+    assert events == [True, False, True, False]
+
+
+def test_inaccessible_gx_signals_still_require_a_second_read():
+    bus = ChangingControls()
+
+    def unavailable(*args, **kwargs):
+        raise RuntimeError("subscription denied")
+
+    bus.add_signal_receiver = unavailable
+    reader = gx.VictronReader(bus, lambda: 10)
+    bus.change = (":1.2", "/Info/MaxChargeCurrent", 0)
+    reader.poll(lambda: None)
+    bus.respond()
+    assert reader.snapshot is None
+    reader.poll(lambda: None)
+    bus.respond()
+    assert reader.snapshot.values["ChargeCurrentLimit"] == 0

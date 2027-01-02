@@ -221,6 +221,9 @@ def lab(server, path):
 def combined_outage(server, service, read):
     original = service._cycle.publisher.publish_offline
     attempts = []
+    assert read("/Ac/L1/Voltage") == 230
+    energy = read("/Ac/Energy/Forward")
+    assert energy == 4.6
 
     def publish(*args):
         attempts.append(time.monotonic())
@@ -233,10 +236,14 @@ def combined_outage(server, service, read):
     assert server.blocked.wait(3)
     wait_until(lambda: read("/Connected") == 0, 17)
     assert read("/Ac/Power") is None
+    for path in ("/Ac/L1/Voltage", "/Ac/L1/Current", "/Ac/L1/Frequency", "/Latency"):
+        assert read(path) is None
+    assert read("/Ac/Energy/Forward") == energy
     assert read("/Diagnostics/SmartMeter/Power") is None
     assert len(attempts) == 2 and not server.release.is_set()
     server.release.set()
     wait_until(lambda: read("/Connected") == 1 and read("/Ac/Power") == 5800, 9)
+    assert read("/Ac/L1/Voltage") == 230
     assert read("/Diagnostics/FailureCount") == 1
     assert LIMIT.lstrip("/") not in read("/")
 

@@ -2,6 +2,7 @@
 
 import logging
 import types
+import pytest
 from driver_lab.bus import FakeDBus
 from driver_lab.service import (
     FakeConnectorForService,
@@ -421,3 +422,55 @@ def test_boolean_ac_sample_does_not_enable_idle_polling():
     from dbus_huaweisun2000_pvinverter.polling import idle_sample
 
     assert not idle_sample({"/Ac/Power": True})
+
+
+@pytest.mark.parametrize("failure", ["missing", "offline"])
+def test_live_telemetry_cannot_carry_over_into_partial_or_failed_reads(
+    failure, tmp_path
+):
+    from driver_lab.monitoring import monitor
+
+    service, device, _, timer = monitor(tmp_path, health=False)
+    paths = service._dbusservice.paths
+    counters = {
+        f"/Ac/{prefix}Energy/{period}": 87.5
+        for prefix in ("", "L1/", "L2/", "L3/")
+        for period in ("Forward", "Today")
+    }
+    retained = {**counters, "/Ac/NumberOfPhases": 3}
+    live = {
+        path: 5
+        for path in paths
+        if path.startswith(("/Ac/", "/Dc/", "/Pv/", "/Yield/")) and path not in retained
+    }
+    sample = {**live, **retained, "/StatusCode": 5, "/Diagnostics/DeviceStatus": 512}
+    device.getData = lambda: sample
+    timer.func()
+    assert all(paths[k] == v for k, v in sample.items())
+    sample = None if failure == "offline" else {"/Ac/Power": 0}
+    timer.func()
+    assert paths["/Connected"] == int(failure == "missing")
+    assert paths["/Ac/Power"] == (0 if sample else None)
+    for path in (*live, "/StatusCode", "/Diagnostics/DeviceStatus"):
+        if path != "/Ac/Power":
+            assert paths[path] is None, path
+    assert all(paths[k] == v for k, v in retained.items())
+    if failure == "offline":
+        assert paths["/Latency"] is None
+        assert paths["/Diagnostics/LastUpdateTimestamp"] is not None
+    sample = {"/Ac/L1/Voltage": 229.5, "/Pv/I": 0, "/Ac/Power": 30}
+    timer.func()
+    assert paths["/Connected"] == 1
+    assert paths["/Ac/L1/Voltage"] == 229.5 and paths["/Pv/I"] == 0
+    assert paths["/Ac/L2/Voltage"] is None
+    assert paths["/Ac/Energy/Forward"] == 87.5
+
+
+def test_connector_metadata_never_creates_public_dbus_paths():
+    service, device = build_service()
+    device.getData = lambda: {"/Ac/Power": 11, "status_message": "ready", "/Extra": 3}
+    service._update()
+    paths = service._dbusservice.paths
+    assert paths["/Ac/Power"] == 11
+    assert "/Extra" not in paths and "status_message" not in paths
+    assert "/Ac/L2/Voltage" not in paths

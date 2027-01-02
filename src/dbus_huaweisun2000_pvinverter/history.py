@@ -33,7 +33,7 @@ def encode(snapshot: Row) -> bytes:
     return _json(dict(snapshot, crc32=checksum))
 
 
-def _read(path: Path) -> Row:
+def read_snapshot(path: Path, *, require_checksum: bool = False) -> Row:
     with path.open("rb") as stream:
         raw = stream.read(MAX_BYTES + 1)
     if len(raw) > MAX_BYTES:
@@ -46,7 +46,9 @@ def _read(path: Path) -> Row:
     ):
         raise ValueError("invalid history version")
     # Legacy v1 files have no checksum. Both formats still need domain validation.
-    if "crc32" in data and data.pop("crc32") != f"{zlib.crc32(_json(data)):08x}":
+    if (require_checksum or "crc32" in data) and data.pop(
+        "crc32", None
+    ) != f"{zlib.crc32(_json(data)):08x}":
         raise ValueError("history checksum mismatch")
     return data
 
@@ -55,7 +57,7 @@ def backup(path: Path) -> Path:
     return path.with_name(path.name + ".bak")
 
 
-def _replace(path: Path, raw: bytes) -> None:
+def replace_file(path: Path, raw: bytes) -> None:
     temp = NamedTemporaryFile(
         dir=path.parent, prefix="." + path.name + ".", delete=False
     )
@@ -71,8 +73,8 @@ def _replace(path: Path, raw: bytes) -> None:
 
 def write_snapshot(path: Path, raw: bytes) -> None:
     """Each name always resolves to a whole file, including during mirror repair."""
-    _replace(path, raw)
-    _replace(backup(path), raw)
+    replace_file(path, raw)
+    replace_file(backup(path), raw)
     directory = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
     try:
         os.fsync(directory)
@@ -94,7 +96,7 @@ class HistoryFile:
             return
         for path in (self.path, backup(self.path)):
             try:
-                data = _read(path)
+                data = read_snapshot(path)
                 if not restore(data):
                     # A valid history for another device supersedes any older mirror.
                     return

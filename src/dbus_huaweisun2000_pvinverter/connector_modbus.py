@@ -132,6 +132,13 @@ class ModbusDataCollector2000Delux:
         self.diagnostic_sample: Sample | None = None
         self._alarm_reader: AlarmReader | None = None
 
+    @property
+    def identity(self) -> device_identity.DeviceIdentity:
+        """Read only at the boundary between discovery and service lifetimes."""
+        if self._identity is None:
+            raise RuntimeError("Huawei identity not established")
+        return self._identity
+
     def enable_diagnostics(self, *, alarms: bool) -> None:
         self._diagnostics = True
         if alarms and self._alarm_reader is None:
@@ -238,7 +245,11 @@ class ModbusDataCollector2000Delux:
                 self.power_correction_factor,
             )
         )
-        strings = list(self._iter_pv_string_measurements(batch))
+        strings = (
+            list(self._iter_pv_string_measurements(batch))
+            if self._blocks.string_timestamp() is not None
+            else []
+        )
         data.update(pv_summary(strings, direct["/Dc/Power"]))
         return data, strings
 

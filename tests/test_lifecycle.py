@@ -220,6 +220,7 @@ m._configure_logging=lambda:None
 m.DBusGMainLoop=Mock()
 m.HuaweiSUN2000Settings=Mock()
 m.lifecycle.Lifecycle=MagicMock()
+m.lifecycle.Lifecycle.return_value.__enter__.return_value.stopping=False
 m.bootstrap.discover=lambda *a: (Mock(),{},Mock())
 def crash(*args):
     raise RuntimeError('simulated main loop outage')
@@ -366,3 +367,83 @@ def test_stop_while_discovery_waits_for_retry(loop, monkeypatch):
     m.main()
     worker.submit.assert_called_once()
     assert not loop.callbacks
+
+
+def test_guarded_restart_rejects_swapped_unit_before_history_or_service(
+    loop, monkeypatch, tmp_path
+):
+    from dbus_huaweisun2000_pvinverter import recovery
+    from dbus_huaweisun2000_pvinverter.poll_watchdog import ModbusStall
+    from dbus_huaweisun2000_pvinverter.device_identity import DeviceIdentity
+
+    path = tmp_path / "guard"
+    monkeypatch.setattr(recovery, "STATE", path)
+    settings, _, device = fake_device(monkeypatch, "lab.invalid")
+    settings.values.update(modbus_port=502, modbus_unit=7)
+    now = 100
+    monkeypatch.setattr(recovery, "monotonic", lambda: now)
+    visits = []
+
+    def inspect(*args):
+        visits.append((now, device.identity.rating))
+        if len(visits) == 1:
+            device.identity.check_rating(30000, True)
+            raise ModbusStall("meter")
+        device.power_sample_valid = True
+
+    def immediate(worker, action):
+        f = Future()
+        f.set_result(action())
+        return f
+
+    monkeypatch.setattr(m, "_serve", inspect)
+    monkeypatch.setattr(m.bootstrap.DeviceWorker, "submit", immediate)
+
+    def start(serial):
+        device.identity = DeviceIdentity(("lab.invalid", 502, 7), serial, "M3", "v1")
+        device.getStaticData.return_value = dict(SN=serial, Model="M3")
+        m.main()
+
+    def wake():
+        nonlocal now
+        now += 5
+        loop.callbacks.pop(max(loop.callbacks))()
+
+    loop.main.run.side_effect = wake
+    with pytest.raises(SystemExit):
+        start("A01")
+    assert path.is_file()
+    assert device.invSun2000.disconnect.call_count == 1
+    with pytest.raises(SystemExit):
+        start("B02")
+    assert visits == [(100, None)]
+    assert path.is_file()
+    start("A01")
+    assert visits == [(100, None), (135, 30000)]
+    assert not path.exists()
+    assert not loop.callbacks
+
+
+def test_recovery_does_not_connect_to_changed_endpoint(loop, monkeypatch, tmp_path):
+    from dbus_huaweisun2000_pvinverter import recovery
+    from dbus_huaweisun2000_pvinverter.device_identity import DeviceIdentity
+
+    monkeypatch.setattr(recovery, "STATE", tmp_path / "guard")
+    settings, factory, device = fake_device(monkeypatch, "new.invalid")
+    factory.side_effect = AssertionError("Unexpected connection")
+    settings.values.update(modbus_port=502, modbus_unit=7)
+    now = 1
+    monkeypatch.setattr(recovery, "monotonic", lambda: now)
+    recovery.arm(DeviceIdentity(("original.invalid", 502, 7), "A01", "M3", "v1"), None)
+
+    def wake():
+        nonlocal now
+        now += 5
+        loop.callbacks.pop(max(loop.callbacks))()
+
+    loop.main.run.side_effect = wake
+    with pytest.raises(SystemExit):
+        m.main()
+    factory.assert_not_called()
+    device.getStaticData.assert_not_called()
+    assert recovery.STATE.exists()

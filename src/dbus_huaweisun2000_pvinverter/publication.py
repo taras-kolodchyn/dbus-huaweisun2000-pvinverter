@@ -7,6 +7,7 @@ import time
 from typing import TYPE_CHECKING
 
 from . import pv_diagnostics
+from .metrics import LIVE_METRICS
 from .polling import PollState
 from .telemetry import Row as Sample
 
@@ -27,16 +28,28 @@ class PVPublisher:
         for path, value in state.diagnostics().items():
             paths[path] = value
 
+    @staticmethod
+    def _write_sample(paths: VeDbusService, sample: Sample) -> None:
+        # Missing keys must not silently inherit a value from the last poll.
+        for path in LIVE_METRICS:
+            if path in paths:
+                paths[path] = sample.get(path)
+        for path, value in sample.items():
+            if path not in LIVE_METRICS and path in paths:
+                paths[path] = value
+
     def publish(self, sample: Sample, latency: float) -> PollState:
         pending = self.state.success(sample, time.time(), latency)
         with self.bus as paths:
-            for path, value in sample.items():
-                if path in paths:
-                    paths[path] = value
-            paths["/Latency"] = latency
+            self._write_sample(
+                paths,
+                {
+                    **sample,
+                    "/Latency": latency,
+                    "/Ac/StatusCode": sample.get("/StatusCode"),
+                },
+            )
             paths["/Connected"] = 1
-            if "/Ac/StatusCode" in paths:
-                paths["/Ac/StatusCode"] = sample.get("/StatusCode")
             message = sample.get("status_message")
             if message or ("/Status" in paths and paths["/Status"]):
                 paths["/Status"] = message or ""
@@ -47,21 +60,7 @@ class PVPublisher:
         """Retry an interrupted offline batch without counting another failure."""
         with self.bus as paths:
             paths["/Connected"] = 0
-            paths["/StatusCode"] = None
-            paths["/Diagnostics/DeviceStatus"] = None
-            if "/Ac/StatusCode" in paths:
-                paths["/Ac/StatusCode"] = None
-            for path in (
-                "/Ac/Power",
-                "/Ac/MaxPower",
-                "/Dc/Power",
-                "/Yield/Power",
-                "/Ac/L1/Power",
-                "/Ac/L2/Power",
-                "/Ac/L3/Power",
-            ):
-                if path in paths:
-                    paths[path] = None
+            self._write_sample(paths, {})
             paths["/Status"] = f"Update failed: {reason}"[:80]
             self._write_diagnostics(paths, state)
 

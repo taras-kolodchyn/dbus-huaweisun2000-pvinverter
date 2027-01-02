@@ -16,7 +16,21 @@ The following mapping to [Victron PV inverter codes](https://github.com/victrone
 
 Before the first successful poll and after a connection failure the numeric status paths are invalid. Check `/Connected` to distinguish a lost GX connection from a reported inverter shutdown. For example, both normal on-grid operation (512) and power-limited operation (513) map to 7.
 
-On a failed read or [poll timeout](shadow-mode.md#when-polling-stalls), the service sets `/Connected` to 0 and invalidates AC, per-phase, DC and yield power. Treat those readings as missing. A zero from a successful measurement has a different meaning. Cumulative energy counters are preserved. The timeout check also runs when Shadow Mode is disabled.
+## Measurement freshness
+
+The PV service starts with `/Connected = 0` and unknown live readings. The first successful poll publishes the data and sets `/Connected = 1` in the same batch. A measured zero is valid. A missing live field becomes invalid, even when other fields are available. A failed string refresh also invalidates the PV voltage and current derived from that block.
+
+On a failed read or [poll timeout](shadow-mode.md#when-polling-stalls), the following rules apply even with Shadow Mode disabled.
+
+| Fields | Offline behavior |
+| --- | --- |
+| `/Connected`, `/Status` | Show 0 and the failure reason |
+| AC totals, phase power, current, voltage and frequency | Clear |
+| PV, DC and yield readings, `/Ac/MaxPower`, numeric status and `/Latency` | Clear |
+| Energy counters including phase and daily totals, phase count | Keep the last sample |
+| Last successful update and latency average | Keep for diagnosis |
+
+A retained daily counter can belong to the previous day during an outage. Check `/Diagnostics/LastUpdateTimestamp` before interpreting it. The [metric schema](../src/dbus_huaweisun2000_pvinverter/metrics.py) treats new measurements as live unless explicitly retained.
 
 The client checks the transaction, protocol, unit ID, function and decoded payload size on holding-register reads. Mismatched replies invalidate the session. Configure the unit ID actually returned by the inverter, including when using unit 0.
 
@@ -28,4 +42,4 @@ Within one driver run, the host, port and Modbus unit must match discovery. On a
 
 A mismatch leaves the inverter offline and clears `/Ac/MaxPower` together with live power. A sample spanning two sockets is discarded. Meter and probe reads also check the socket before and after each request. The next verified session starts with fresh meter, probe and Shadow Mode state.
 
-Check the configured endpoint and the physical device if reconnection fails. A deliberate inverter or firmware change requires fresh discovery after a driver restart. The binding is in memory. It cannot detect an invisible downstream swap that preserves the same TCP socket and readings. Keep a separate history backup before replacing equipment.
+Check the configured endpoint and the physical device if reconnection fails. For a deliberate inverter or firmware change, stop the service and confirm the intended equipment before starting fresh discovery. Normal session bindings are in memory. [Supervised stall recovery](shadow-mode.md#supervised-recovery) also retains the previous identity in a temporary journal. The driver cannot detect a downstream swap that preserves the same TCP socket and readings. Keep a separate history backup before replacing equipment.
