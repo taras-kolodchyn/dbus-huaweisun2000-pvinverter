@@ -1,0 +1,301 @@
+"""Run the actual service with a virtual GLib clock and controlled FC03 completions."""
+
+from concurrent.futures import Future
+from types import SimpleNamespace
+
+import pytest
+
+from test_monitoring_contract import monitor
+
+
+@pytest.fixture
+def rig(tmp_path, monkeypatch):
+    from test_service import m
+
+    work, callbacks = [], []
+    clock = SimpleNamespace(now=100.0)
+
+    def submit(action):
+        future = Future()
+        work.append((action, future))
+        return future
+
+    def respond():
+        action, future = work.pop(0)
+        future.set_result(action())
+        cb, value = callbacks.pop(0)
+        cb(value)
+        return lambda: cb(value)
+
+    def drain():
+        while work:
+            respond()
+
+    monkeypatch.setattr(
+        m.GLib, "idle_add", lambda cb, v: callbacks.append((cb, v)), raising=False
+    )
+    monkeypatch.setattr("time.monotonic", lambda: clock.now)
+    monkeypatch.setattr("time.time", lambda: 1700000000 + clock.now)
+    svc, _, reads, timers = monitor(tmp_path, SimpleNamespace(submit=submit))
+    svc._smart_meter._clock = svc._probe.clock = lambda: clock.now
+    return SimpleNamespace(
+        service=svc,
+        timers=timers,
+        paths=svc._dbusservice.paths,
+        reads=reads,
+        clock=clock,
+        work=work,
+        respond=respond,
+        drain=drain,
+    )
+
+
+def start(rig):
+    rig.timers.func()
+    rig.drain()
+    assert rig.paths["/Diagnostics/Shadow/Total/Limit"] == 14000
+    assert len(rig.timers.calls) == 3  # repeating watchdog and two one-shot polls
+    ms, callback = rig.timers.calls[0]
+    assert 0 < ms <= 1000
+    return callback
+
+
+@pytest.mark.parametrize("seconds", [15, 30, 60, 300])
+@pytest.mark.parametrize("stage", ["pv", "meter", "probe"])
+def test_expiry_during_each_stage_rejects_late_results_without_overlapping(
+    rig, seconds, stage
+):
+    tick = start(rig)
+    paths = rig.paths
+    rig.clock.now += 6
+    rig.timers.func()
+    for _ in range(("pv", "meter", "probe").index(stage)):
+        rig.respond()
+    rig.clock.now += seconds
+    reads = rig.reads.copy()
+    for _ in range(3):
+        assert tick() is True
+        rig.service._update()
+    assert len(rig.work) == 1 and rig.reads == reads
+    assert paths["/Connected"] == 0
+    assert paths["/Diagnostics/Shadow/State"] == "stale"
+    assert paths["/Diagnostics/Shadow/Victron/State"] == "inverter-lost"
+    assert paths["/Diagnostics/SmartMeter/Power"] is None
+    assert paths["/Diagnostics/PowerReadiness/R40125/Value"] is None
+    assert paths["/Diagnostics/FailureCount"] == 1
+    for key in ("Total", "PerPhase", "Victron"):
+        assert paths[f"/Diagnostics/Shadow/{key}/Limit"] is None
+    rig.respond()
+    assert not rig.work
+    assert paths["/Connected"] == 0
+    assert paths["/Diagnostics/Shadow/Total/Limit"] is None
+    assert paths["/Diagnostics/FailureCount"] == 1
+    assert rig.timers.ms == 5000
+    rig.clock.now += 5
+    rig.timers.func()
+    rig.drain()
+    assert paths["/Connected"] == 1
+    assert paths["/Diagnostics/Shadow/Total/Limit"] == 14000
+    assert paths["/Diagnostics/PowerReadiness/R40125/Value"] == 100
+    assert "/Ac/PowerLimit" not in paths
+
+
+def test_age_is_inclusive_and_returning_late_before_tick_cannot_publish(rig):
+    tick = start(rig)
+    rig.clock.now += 12
+    assert tick()
+    assert rig.paths["/Diagnostics/Shadow/Total/Limit"] == 14000
+    rig.timers.func()
+    rig.clock.now += 12.01
+    rig.respond()
+    assert rig.paths["/Diagnostics/SuccessCount"] == 1
+    assert rig.paths["/Connected"] == 0 and not rig.work
+
+
+def test_late_first_read_and_rewound_clock_are_never_fresh(rig):
+    rig.timers.func()
+    rig.clock.now -= 1
+    rig.respond()
+    assert rig.paths["/Connected"] == 0
+    assert rig.paths["/Diagnostics/SuccessCount"] == 0
+    assert not rig.work
+
+
+def test_new_pv_cannot_renew_an_old_pair_or_meter_while_meter_is_busy(rig):
+    tick = start(rig)
+    rig.clock.now += 9
+    rig.timers.func()
+    rig.respond()
+    rig.clock.now += 4
+    tick()
+    assert rig.paths["/Connected"] == 1
+    assert rig.paths["/Diagnostics/SmartMeter/Power"] is None
+    assert rig.paths["/Diagnostics/Shadow/State"] == "stale"
+    assert rig.paths["/Diagnostics/Shadow/PerPhase/Limit"] is None
+    rig.drain()
+    assert rig.paths["/Diagnostics/Shadow/PairIssue"] == "pair-skew"
+
+
+def test_first_timeout_drops_queued_probe_and_meter_state_before_retry(rig):
+    tick = start(rig)
+    rig.clock.now += 6
+    rig.timers.func()
+    rig.respond()
+    rig.clock.now += 13
+    tick()
+    rig.respond()
+    rig.timers.func()
+    rig.drain()
+    assert rig.paths["/Diagnostics/Shadow/State"] == "active"
+    assert rig.reads[-1] == (40125, 1, 1, 0)
+
+
+def test_expiration_retries_failed_dbus_flush_and_publishes_offline_health(
+    rig, monkeypatch
+):
+    tick = start(rig)
+    bus = rig.service._dbusservice
+    bus.paths["/Diagnostics/Health/Temperature"] = 49
+    flush = type(bus).__exit__
+    failures = [False, False, True]
+
+    def fail_once(self, *args):
+        if failures and failures.pop(0):
+            raise RuntimeError("lost flush")
+        return flush(self, *args)
+
+    monkeypatch.setattr(type(bus), "__exit__", fail_once)
+    rig.timers.func()
+    rig.clock.now += 16
+    tick()
+    tick()
+    assert rig.paths["/Diagnostics/Health/Temperature"] is None
+    assert rig.paths["/Diagnostics/SmartMeter/State"] == "inverter-offline"
+    assert rig.paths["/Connected"] == 0
+    assert rig.paths["/Diagnostics/FailureCount"] == 1
+
+
+@pytest.mark.parametrize("interval_ms", [12000, 60000])
+def test_long_configured_interval_expires_shadow_without_reporting_a_link_fault(
+    rig, interval_ms
+):
+    from dataclasses import replace
+
+    publisher = rig.service._cycle.publisher
+    publisher.state = replace(publisher.state, interval_ms=interval_ms)
+    tick = start(rig)
+    rig.clock.now += 13
+    tick()
+    assert rig.paths["/Diagnostics/Shadow/State"] == "stale"
+    assert rig.paths["/Diagnostics/FailureCount"] == 0
+    assert rig.paths["/Connected"] == 1
+    rig.clock.now += max(0, interval_ms / 1000 - 13)
+    rig.timers.func()
+    rig.drain()
+    assert rig.paths["/Diagnostics/FailureCount"] == 0
+
+
+def test_missing_poll_with_a_ten_second_interval_expires_the_connection(rig):
+    from dataclasses import replace
+
+    publisher = rig.service._cycle.publisher
+    publisher.state = replace(publisher.state, interval_ms=10000)
+    tick = start(rig)
+    rig.clock.now += 12
+    tick()
+    assert rig.paths["/Connected"] == 1
+    rig.clock.now += 1
+    tick()
+    assert rig.paths["/Connected"] == 0
+    assert rig.paths["/Diagnostics/FailureCount"] == 1
+    assert rig.paths["/Diagnostics/Shadow/PairIssue"] == "pv-expired"
+
+
+def test_dropped_first_expiry_batch_retries_without_opening_a_second_socket(
+    rig, monkeypatch
+):
+    tick = start(rig)
+    bus = rig.service._dbusservice
+    original = type(bus).__enter__
+    lost = [True]
+
+    def interrupted(self):
+        if lost:
+            lost.pop()
+            raise RuntimeError("D-Bus unavailable")
+        return original(self)
+
+    monkeypatch.setattr(type(bus), "__enter__", interrupted)
+    rig.timers.func()
+    rig.clock.now += 13
+    tick()
+    tick()
+    assert rig.paths["/Connected"] == 0
+    assert rig.paths["/Ac/Power"] is None
+    assert rig.paths["/Diagnostics/FailureCount"] == 1
+    assert rig.paths["/Diagnostics/Shadow/Total/Limit"] is None
+    assert len(rig.work) == 1
+
+
+def test_consecutive_timeouts_back_off_once_per_stalled_read(rig):
+    tick = start(rig)
+    for failure, delay in enumerate([5000, 10000, 20000, 30000], 1):
+        rig.timers.func()
+        rig.clock.now += 13
+        tick()
+        tick()
+        rig.respond()
+        assert rig.paths["/Diagnostics/FailureCount"] == failure
+        assert rig.timers.ms == delay
+
+
+def test_delayed_duplicate_completion_cannot_touch_a_new_cycle(rig):
+    tick = start(rig)
+    rig.timers.func()
+    rig.clock.now += 30
+    tick()
+    late = rig.respond()
+    rig.timers.func()
+    late()
+    assert len(rig.work) == 1
+    assert rig.paths["/Connected"] == 0
+
+
+def test_pv_snapshot_cannot_be_changed_during_a_meter_read(rig):
+    sample = rig.service._data_connector.getData()
+    rig.service._data_connector.getData = lambda: sample
+    rig.timers.func()
+    rig.respond()
+    sample["/Ac/Power"] = 250
+    rig.drain()
+    assert rig.paths["/Diagnostics/Shadow/Generation"] == 14000
+    assert rig.paths["/Diagnostics/Shadow/Total/Limit"] == 14000
+
+
+def test_minimal_service_expires_without_a_meter_probe_or_monitor(monkeypatch):
+    from test_service import m, FakeService, FakeSettingsForService, SpyTimeout
+
+    timers = SpyTimeout()
+    result = Future()
+    now = 10
+    monkeypatch.setattr("time.monotonic", lambda: now)
+    monkeypatch.setattr(m.GLib, "idle_add", lambda cb, op: cb(op), raising=False)
+    device = SimpleNamespace(
+        getData=lambda: {"/Ac/Power": 555}, discard_sample=lambda: None
+    )
+    service = m.DbusSun2000Service(
+        "test.minimal",
+        FakeSettingsForService(),
+        m._build_dbus_paths(),
+        device,
+        timeout_add=timers.add,
+        service_factory=FakeService,
+        read_executor=SimpleNamespace(submit=lambda action: result),
+    )
+    timers.func()
+    now += 15
+    assert timers.calls[0][1]()
+    result.set_result({"/Ac/Power": 555})
+    assert service._dbusservice.paths["/Connected"] == 0
+    assert service._dbusservice.paths["/Ac/Power"] is None
+    assert timers.ms == 5000

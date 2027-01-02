@@ -48,14 +48,26 @@ class Raised:
 
 
 class FakeResponse:
+    function_code = 3
+    transaction_id = 1
+    protocol_id = 0
+    unit_id = 0
+
+    def isError(self):
+        return False
+
     def __init__(self, payload):
         self._payload = payload
 
     def encode(self):
-        return b"\x00" + self._payload
+        return bytes([len(self._payload)]) + self._payload
 
 
 class FakeErrorResponse:
+    transaction_id = 1
+    protocol_id = 0
+    unit_id = 0
+
     def __init__(self, *, function_code=131, exception_code=2):
         self.function_code = function_code
         self.exception_code = exception_code
@@ -91,6 +103,7 @@ class FakeClient:
         self.close_error = close_error
         self.connect_calls = 0
         self.close_calls = 0
+        self.transaction = types.SimpleNamespace(tid=1)
         self.read_calls = []
         self._open = False
 
@@ -461,3 +474,147 @@ def test_read_range_raises_unsupported_register_without_retry(monkeypatch):
     assert clients[0].close_calls == 0
     assert clients[0].connect_calls == 0
     assert clients[0].read_calls == [(40562, 2, inverter.modbus_unit)]
+
+
+@pytest.mark.parametrize("single", [True, False])
+@pytest.mark.parametrize(
+    "fault",
+    [
+        "short",
+        "long",
+        "count",
+        "wrong_tid",
+        "missing_tid",
+        "protocol",
+        "protocol_error",
+        "unit",
+        "function",
+        "stale_error",
+        "wrong_error_function",
+        "empty",
+    ],
+)
+def test_bad_reply_invalidates_session_before_decode(monkeypatch, single, fault):
+    reply = FakeResponse(bytes(4))
+    if fault == "short":
+        reply = FakeResponse(bytes(2))
+    elif fault == "long":
+        reply = FakeResponse(bytes(6))
+    elif fault == "count":
+        reply.encode = lambda: bytes([2]) + bytes(4)
+    elif fault == "wrong_tid":
+        reply.transaction_id = 0
+    elif fault == "missing_tid":
+        reply.transaction_id = None
+    elif fault in ("protocol", "protocol_error"):
+        if fault == "protocol_error":
+            reply = FakeErrorResponse()
+        reply.protocol_id = 1
+    elif fault == "unit":
+        reply.unit_id = 3
+    elif fault == "function":
+        reply.function_code = 4
+    elif fault == "stale_error":
+        reply = FakeErrorResponse()
+        reply.transaction_id = 0
+    elif fault == "wrong_error_function":
+        reply = FakeErrorResponse(function_code=132)
+    elif fault == "empty":
+        reply = None
+    clients = install_fake_client(monkeypatch, read_results=[reply])
+    inverter = inv.Sun2000("inverter.local", wait=0, retries=1)
+    client = clients[0]
+    client._open = True
+    with pytest.raises(inv.InvalidResponseError):
+        if single:
+            inverter.read_raw_value(
+                make_register(quantity=2, data_type=datatypes.DataType.UINT32_BE)
+            )
+        else:
+            inverter.read_range(32080, quantity=2)
+    assert not client.is_socket_open()
+    assert client.close_calls == 1
+
+
+def test_mismatched_tid_retries_on_new_socket(monkeypatch):
+    old = FakeResponse(b"\x00\x2a")
+    old.transaction_id = 0xFFFF
+    current = FakeResponse(b"\x00\x00")
+    current.transaction_id = 0
+    clients = install_fake_client(monkeypatch, read_results=[old, current])
+    inverter = inv.Sun2000("inverter.local", wait=0, retry_delay=0, retries=2)
+    client = clients[0]
+    client.transaction.tid = 0
+    client._open = True
+    assert inverter.read_raw_value(make_register()) == 0
+    assert client.connect_calls == client.close_calls == 1
+
+
+def test_busy_reply_never_disables_an_optional_register(monkeypatch):
+    clients = install_fake_client(
+        monkeypatch, read_results=[FakeErrorResponse(exception_code=6)]
+    )
+    device = inv.Sun2000("test.invalid", wait=0, retries=1)
+    assert device.connect()
+    assert device.connect()
+    assert clients[0].connect_calls == 1
+    with pytest.raises(inv.ModbusResponseError) as error:
+        device.read_range(40125, quantity=1)
+    assert error.value.exception_code == 6
+    assert not isinstance(error.value, inv.UnsupportedRegisterError)
+
+
+def test_malformed_pdu_invalidates_socket_before_following_poll(monkeypatch):
+    clients = install_fake_client(
+        monkeypatch,
+        read_results=[Raised(IndexError("truncated")), FakeResponse(b"\x00\x2a")],
+    )
+    device = inv.Sun2000("test.invalid", wait=0, retries=1)
+    assert device.connect()
+    with pytest.raises(inv.InvalidResponseError):
+        device.read(make_register())
+    assert not clients[0].is_socket_open()
+    assert device.connect()
+    assert device.read_formatted(make_register()) == 42
+
+
+def test_transport_teardown_errors_do_not_hide_last_failed_read(monkeypatch):
+    clients = install_fake_client(
+        monkeypatch,
+        close_error=OSError("socket closed"),
+        read_results=[FakeModbusIOException("first"), FakeModbusIOException("last")],
+    )
+    device = inv.Sun2000("test.invalid", wait=0, retries=2, retry_delay=0)
+    assert device.connect()
+
+    def fail_connect():
+        raise OSError("link down")
+
+    clients[0].connect = fail_connect
+    with pytest.raises(FakeModbusIOException, match="last"):
+        device.read(make_register())
+    assert len(clients[0].read_calls) == 2
+
+
+@pytest.mark.parametrize("raw, expected", [(120, "active"), (121, "undefined")])
+def test_mapping_preserves_scaled_integer_keys_without_rounding(
+    monkeypatch, raw, expected
+):
+    clients = install_fake_client(
+        monkeypatch,
+        read_results=[
+            FakeResponse(datatypes.encode(raw, datatypes.DataType.UINT16_BE))
+        ],
+    )
+    inverter = inv.Sun2000("inverter.local", wait=0, retry_delay=0)
+    clients[0]._open = True
+    register = make_register(gain=10, mapping={12: "active"})
+    assert inverter.read_formatted(register) == expected
+
+
+def test_gain_rejects_a_text_response_instead_of_coercing_it(monkeypatch):
+    install_fake_client(monkeypatch)
+    inverter = inv.Sun2000("inverter.local", wait=0, retry_delay=0)
+    monkeypatch.setattr(inverter, "read_raw_value", lambda *a, **kw: "100")
+    with pytest.raises(ValueError, match="numeric register"):
+        inverter.read(make_register(gain=10))

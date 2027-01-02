@@ -8,6 +8,33 @@ Use the instructions in the same checkout as the driver when working on code.
 - [Docker simulator and installation test](development.md#docker-playground)
 - [Contributing](../CONTRIBUTING.md)
 
+## Monitoring references
+
+These references track this checkout. The [Wiki](https://github.com/taras-kolodchyn/dbus-huaweisun2000-pvinverter/wiki) distinguishes released features from PR previews.
+
+- [Status codes and communication failures](inverter-status.md)
+- [Smart Meter modes, displays and D-Bus paths](smart-meter.md)
+- [PV strings, alarm history and monitoring thresholds](pv-diagnostics.md)
+- [Shadow Mode and Victron sources](shadow-mode.md)
+- [Capture, replay and daily comparisons](shadow-replay.md)
+- [Read-only power probe and local HTML preview](power-diagnostics.md)
+
+## Offline tools and development
+
+Start with [development and tests](development.md). Run commands from the repository root.
+Keep private recordings and generated reports outside the checkout. Only isolated
+tests expose simulated writable limits. None of these experiments enables inverter control in the installed driver.
+
+| Task | Guide |
+| --- | --- |
+| Simulate limits and calibrate responses | [ESS simulation](ess-simulation.md) · [Saved-data checks](offline-checks.md) |
+| Prepare the private bus, controller and shell helpers | [Venus controller lab](venus-controller.md) |
+| Study delays, recovery and timing | [Smart Dongle](smart-dongle.md) · [Timed ESS](timed-ess.md) · [Write budget](write-budget.md) |
+| Model source changes and emergency recovery | [Site faults](site-faults.md) |
+| Compare AC placement, reserve policies and recorded periods | [House model](house-model.md) |
+| Compare inventories and plan rollback | [Venus OS upgrades](venus-upgrade.md) |
+| Check current quality gates or historical results | [Coverage and mutations](development.md#driver-coverage-and-mutation-tests) · [Validation archive](validation-history.md) |
+
 ## Runtime settings
 
 Use [configure.sh](https://github.com/taras-kolodchyn/dbus-huaweisun2000-pvinverter/wiki/Configure-the-inverter) on the GX. The script stores

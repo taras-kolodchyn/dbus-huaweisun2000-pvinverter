@@ -14,21 +14,21 @@ class Register:
     address: int
     quantity: int
     data_type: datatypes.DataType
-    gain: float
-    unit: str
+    gain: float | None
+    unit: str | None
     access_type: AccessType
-    mapping: dict
+    mapping: dict[int, str] | None
 
     def __init__(
         self,
-        address,
-        quantity,
-        data_type,
-        gain,
-        unit,
-        access_type,
-        mapping,
-    ):
+        address: int,
+        quantity: int,
+        data_type: datatypes.DataType,
+        gain: float | None,
+        unit: str | None,
+        access_type: AccessType,
+        mapping: dict[int, str] | None,
+    ) -> None:
         self.address = address
         self.quantity = quantity
         self.data_type = data_type
@@ -1017,7 +1017,7 @@ class MeterEquipmentRegister(Enum):
         37121, 2, datatypes.DataType.INT32_BE, 100, "kWh", AccessType.RO, None
     )
     AccumulatedReactivePower = Register(
-        37123, 2, datatypes.DataType.INT32_BE, 100, "kvar", AccessType.RO, None
+        37123, 2, datatypes.DataType.INT32_BE, 100, "kvarh", AccessType.RO, None
     )
     ABLineVoltage = Register(
         37126, 2, datatypes.DataType.INT32_BE, 10, "V", AccessType.RO, None

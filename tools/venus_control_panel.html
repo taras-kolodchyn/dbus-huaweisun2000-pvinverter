@@ -1,0 +1,92 @@
+<!doctype html>
+<html lang="$lang">
+<meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Huawei SUN2000 · $title</title>
+<style>
+* { box-sizing:border-box }
+body { margin:0; background:#eff4f8; color:#142e47; font:15px/1.4 system-ui,sans-serif }
+main { width:min(100% - 32px, 980px); margin:clamp(14px,5vh,60px) auto }
+header, footer, article, dl div { display:flex; justify-content:space-between; align-items:center; gap:10px }
+header { font-weight:650; margin-bottom:14px }
+header span { color:#355975; font-weight:500 }
+header span::before { content:" · " }
+header small { color:#125381; padding:5px 12px; border:1px solid #a5c5df; border-radius:30px }
+section, aside { border-radius:17px }
+section { background:linear-gradient(114deg,#102d4d,#125584); color:white; padding:22px 28px }
+h1, h2, p, dl, dd, ul { margin:0 }
+h1 { font-size:clamp(22px,3.4vw,32px); line-height:1.15; letter-spacing:-.035em }
+article strong { display:flex; align-items:center; gap:8px; font-size:14px; white-space:nowrap; font-weight:550 }
+svg { height:18px; width:18px; flex:none }
+.stats,.grid { display:grid; gap:16px }
+.stats { grid-template-columns:repeat(3,1fr); border-top:1px solid #ffffff38; margin-top:20px; padding-top:16px }
+.stats p { font-size:13px; color:#cce5fb }
+b { display:block; color:white; font-size:clamp(19px,3vw,26px); margin-top:2px; font-weight:600 }
+.grid { grid-template-columns:1.2fr 1fr; margin-top:16px }
+aside { padding:20px 24px; background:white; border:1px solid #dce5ec }
+h2 { font-size:18px; margin-bottom:10px; letter-spacing:-.02em }
+dl div { padding:10px 0; border-bottom:1px solid #e6edf2 }
+dl div:last-child { border:0; padding-bottom:0 }
+dd { white-space:nowrap; font-weight:600; font-size:14px }
+dd:before { content:""; display:inline-block; width:8px; height:8px; margin-right:7px; background:currentColor; border-radius:50% }
+.on { color:#087760 }
+.off { color:#536b80 }
+.check { color:#965409 }
+ul { padding-left:18px }
+li { padding:6px 0 6px 3px }
+li::marker { color:#c87618 }
+details { margin-top:14px; padding-top:12px; border-top:1px solid #e6edf2; font-size:14px; color:#155989 }
+summary { cursor:pointer; width:fit-content; font-weight:600 }
+code { display:block; margin-top:8px; overflow-wrap:anywhere; color:#365573 }
+footer { color:#4e677d; margin:12px 3px; font-size:13px }
+@media(max-width:860px) {
+  body { font-size:14px }
+  main { margin:12px auto; width:calc(100% - 24px) }
+  aside, section { padding:14px 16px }
+  .stats { padding-top:10px; margin-top:12px }
+  .grid { gap:10px; margin-top:10px }
+  dl div { padding:7px 0 }
+  h2 { font-size:16px }
+  dd { font-size:13px }
+}
+@media(min-width:721px) and (max-height:540px) {
+  main { margin:7px auto }
+  header, footer { margin:5px 0 }
+  aside, section { padding:10px 16px }
+  .stats { padding-top:7px; margin-top:8px }
+  dl div { padding:6px 0 }
+  details { padding-top:7px; margin-top:8px }
+}
+@media(max-width:720px) {
+  .grid { grid-template-columns:1fr }
+  article { align-items:start; flex-direction:column-reverse }
+  header span { display:block; font-size:12px }
+  header span::before { content:"" }
+  .stats { grid-template-columns:1fr; gap:7px }
+  .stats p { display:flex; justify-content:space-between; align-items:center; gap:5px }
+  b { font-size:16px }
+  dl div { flex-wrap:wrap }
+}
+</style>
+<main>
+<header><div>Huawei SUN2000<span>$target</span></div><small>$source</small></header>
+<section>
+<article>
+<h1>$title</h1>
+<strong><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><rect x="4" y="10" width="16" height="12" rx="3"/><path d="M7 10V7a5 5 0 0 1 10 0v3M12 14v4"/></svg>$lock</strong>
+</article>
+<div class="stats">
+<p>$rating<b>$watts</b></p>
+<p>$position<b>$location</b></p>
+<p>$mode<b>$phase</b></p>
+</div>
+</section>
+<div class="grid">
+<aside><h2>$settings</h2><dl>$rows</dl></aside>
+<aside><h2>$why</h2><ul>$reasons</ul>
+<details><summary>$details</summary><code>$codes</code></details></aside>
+</div>
+<footer>$note</footer>
+</main>
+</html>

@@ -36,9 +36,22 @@ block.setValues(32076, encode_s32(11500))
 block.setValues(32080, encode_s32(5800))
 block.setValues(32084, [encode_u16(950)])
 block.setValues(32085, [encode_u16(5000)])
+block.setValues(32089, [encode_u16(0x0200)])  # On-grid
 block.setValues(32106, encode_u32(123450))
 block.setValues(30075, encode_u32(10000))
 block.setValues(32064, encode_s32(6200))
+
+# Three-phase Smart Meter. Import at the meter can coexist with PV generation.
+block.setValues(37100, [1])
+block.setValues(37101, encode_s32(2301) + encode_s32(2300) + encode_s32(2299))
+block.setValues(37107, encode_s32(-350) + encode_s32(-220) + encode_s32(110))
+block.setValues(37113, encode_s32(-1050) + encode_s32(30))
+block.setValues(37117, [encode_u16(-999), 5001])
+block.setValues(37119, encode_s32(12345) + encode_s32(67890) + encode_s32(123))
+block.setValues(37125, [1])
+block.setValues(37126, encode_s32(3980) + encode_s32(3990) + encode_s32(4000))
+block.setValues(37132, encode_s32(-800) + encode_s32(-500) + encode_s32(250))
+block.setValues(37138, [1])
 
 store = ModbusSlaveContext(hr=block, zero_mode=True)
 context = ModbusServerContext(slaves={UNIT_ID: store}, single=False)

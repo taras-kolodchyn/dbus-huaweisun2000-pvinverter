@@ -1,0 +1,7 @@
+[
+    {"end_s": 21600, "target_soc": 95, "buy": 2, "sell": 0},
+    {"end_s": 36000, "target_soc": 82, "buy": 4, "sell": 0},
+    {"end_s": 45000, "target_soc": 100, "buy": 4, "sell": 0},
+    {"end_s": 61200, "target_soc": 98, "buy": 4, "sell": 0},
+    {"end_s": 86400, "target_soc": 80, "buy": 5, "sell": 0}
+]
