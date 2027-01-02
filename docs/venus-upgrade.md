@@ -19,7 +19,7 @@ The report checks the v3.87 baseline or v3.90-beta22 with hub4control 1.4.6, sta
 
 This procedure is specific to the site above. The [offline report](../tools/venus_upgrade.py) has no device connection, firmware installer, settings writer or automatic rollback. **Keep the existing GX installation running until the 42019 trial has ended, register restoration has been verified and the completed Shadow recording has been copied off the device.** The tool cannot verify these tasks.
 
-1. **Run the isolated lab on the workstation.** Use the verified controller files and offline Docker function documented above. In a copy of `run_pv_controller`, change the script name to [check_venus_upgrade.py](../tests/integration/check_venus_upgrade.py) and name the function `run_upgrade_lab`. Keep the network disabled and both mounts read-only.
+1. **Run the isolated lab on the workstation.** Use the [verified controller files and offline Docker function](venus-controller.md#test-with-the-victron-venus-os-390-controller). In a copy of `run_pv_controller`, change the script name to [check_venus_upgrade.py](../tests/integration/check_venus_upgrade.py) and name the function `run_upgrade_lab`. Keep the network disabled and both mounts read-only.
 
    ```bash
    work=$(mktemp -d)
