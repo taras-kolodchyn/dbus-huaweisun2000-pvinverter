@@ -146,9 +146,9 @@ def collect(
         captured_at = time.time()
         panel = indicators(raw, get(PANEL, "/"))
         sys.path.insert(0, str(HERE.parent / "src"))
-        from dbus_huaweisun2000_pvinverter.victron_reader import _requests
+        from dbus_huaweisun2000_pvinverter.gx_plan import request_paths
 
-        requests = _requests(dict(Names=names, vebus=vebus, battery=bms))
+        requests = request_paths(dict(Names=names, vebus=vebus, battery=bms))
         direct = {}
         for key, route in requests.items():
             value = get(*route)

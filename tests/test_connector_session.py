@@ -230,3 +230,35 @@ def test_recovery_identity_only_available_after_static_discovery():
     assert collector.identity.rating is None
     collector.getData()
     assert collector.identity.rating == 30000
+
+
+def test_supervised_identity_must_be_saved_before_accepting_a_rating(
+    tmp_path, monkeypatch
+):
+    from dbus_huaweisun2000_pvinverter import recovery
+
+    dev = Swappable()
+    c = cm.ModbusDataCollector2000Delux(inverter_factory=lambda **kw: dev)
+    c.getStaticData()
+    monkeypatch.setattr(recovery, "STATE", tmp_path / "journal")
+    guard = recovery.Recovery(c.identity)
+    guard.save()
+    c.on_verified_rating = guard.save
+    original = recovery.history.replace_file
+    calls = []
+
+    def disk(path, data):
+        calls.append(path)
+        if len(calls) == 1:
+            raise OSError("storage full")
+        original(path, data)
+
+    monkeypatch.setattr(recovery.history, "replace_file", disk)
+    with pytest.raises(OSError):
+        c.getData()
+    assert not c.power_sample_valid
+    assert recovery._load().expected.rating is None
+    assert c.getData()["/Ac/MaxPower"] == 30000
+    assert recovery._load().expected.rating == 30000
+    assert c.getData() is not None
+    assert calls == [recovery.STATE, recovery.STATE]

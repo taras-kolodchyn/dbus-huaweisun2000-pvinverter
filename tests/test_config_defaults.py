@@ -233,3 +233,13 @@ def test_standalone_settings_do_not_exit_the_host_process():
     settings = HuaweiSUN2000Settings()
     settings.set("modbus_host", "unit.invalid")
     assert settings.get("modbus_host") == "unit.invalid"
+
+
+@pytest.mark.parametrize(
+    "assignment", ["grid:1", "pvinverter:-1", "pvinverter:32768", None]
+)
+def test_reject_invalid_pv_instance(assignment):
+    settings = HuaweiSUN2000Settings()
+    settings.settings._values["vrm_instance"] = assignment
+    with pytest.raises(ValueError):
+        settings.get_vrm_instance()

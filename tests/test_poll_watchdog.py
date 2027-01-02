@@ -419,10 +419,10 @@ def test_watchdog_collects_finished_read_once_even_if_post_fails(rig, stage, fau
         if fault != "lost":
             queued.append(cb)
 
-    rig.service._cycle._post = post
+    rig.service._cycle.reads.post = post
     operation, future = rig.work.pop()
     future.set_result(operation())
-    rig.service._cycle._post = None
+    rig.service._cycle.reads.post = None
     rig.clock.now += 300 if fault == "expired" else 1
     tick()
     rig.drain()
@@ -451,10 +451,10 @@ def test_lost_notification_for_failed_read_preserves_single_backoff(rig):
     start(rig)
     rig.timers.func()
     callbacks = []
-    rig.service._cycle._post = callbacks.append
+    rig.service._cycle.reads.post = callbacks.append
     _, future = rig.work.pop()
     future.set_exception(OSError("loopback connection lost"))
-    rig.service._cycle._post = None
+    rig.service._cycle.reads.post = None
     tick = rig.timers.calls[0][1]
     tick()
     callbacks.pop()()
@@ -524,9 +524,9 @@ def test_completed_but_unannounced_read_does_not_require_process_restart(rig):
     rig.timers.func()
     rig.clock.now += 3600
     action, future = rig.work.pop()
-    rig.service._cycle._post = lambda cb: None
+    rig.service._cycle.reads.post = lambda cb: None
     future.set_result(action())
-    rig.service._cycle._post = None
+    rig.service._cycle.reads.post = None
     tick()
     assert rig.paths["/Connected"] == 0 and rig.timers.ms == 5000
     rig.clock.now += 5

@@ -192,6 +192,7 @@ def test_main_loop_failure_releases_worker_and_logs_the_original_error(
     monkeypatch.setattr(m, "HuaweiSUN2000Settings", lambda: settings)
     lifecycle = MagicMock()
     lifecycle.return_value.__enter__.return_value.stopping = False
+    lifecycle.return_value.__enter__.return_value.managed = False
     monkeypatch.setattr(m.lifecycle, "Lifecycle", lifecycle)
     monkeypatch.setattr(
         m.bootstrap,

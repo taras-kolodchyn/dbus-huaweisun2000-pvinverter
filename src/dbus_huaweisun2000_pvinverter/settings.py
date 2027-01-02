@@ -12,7 +12,7 @@ from typing import Any, Callable, Self, TYPE_CHECKING
 import dbus
 
 from .telemetry import Row
-from . import config
+from .settings_schema import instance, supported_settings
 
 sys.path.insert(
     1,
@@ -72,101 +72,10 @@ class HuaweiSUN2000Settings(object):
 
     def __init__(self) -> None:
         self.request_restart: Callable[[], None] | None = None
-        # path, default value, min, max, logging silent or not
-        supported_settings = {
-            "modbus_host": [
-                "/Settings/HuaweiSUN2000/ModbusHost",
-                config.DEFAULT_MODBUS_HOST,
-                "",
-                "",
-                0,
-            ],
-            "modbus_port": [
-                "/Settings/HuaweiSUN2000/ModbusPort",
-                config.DEFAULT_MODBUS_PORT,
-                1,
-                65536,
-                0,
-            ],
-            "modbus_unit": [
-                "/Settings/HuaweiSUN2000/ModbusUnit",
-                config.DEFAULT_MODBUS_UNIT,
-                0,
-                247,
-                0,
-            ],
-            "phase_type_override": [
-                "/Settings/HuaweiSUN2000/PhaseTypeOverride",
-                config.DEFAULT_PHASE_TYPE_OVERRIDE,
-                "",
-                "",
-                0,
-            ],
-            "custom_name": [
-                "/Settings/HuaweiSUN2000/CustomName",
-                config.DEFAULT_CUSTOM_NAME,
-                "",
-                "",
-                0,
-            ],
-            "position": [
-                "/Settings/HuaweiSUN2000/Position",
-                config.DEFAULT_POSITION,
-                0,
-                2,
-                0,
-            ],
-            "update_time_ms": [
-                "/Settings/HuaweiSUN2000/UpdateTimeMS",
-                config.DEFAULT_UPDATE_TIME_MS,
-                1000,
-                100000,
-                0,
-            ],
-            "power_correction_factor": [
-                "/Settings/HuaweiSUN2000/PowerCorrectionFactor",
-                config.DEFAULT_POWER_CORRECTION_FACTOR,
-                0.001,
-                100.0,
-                0,
-            ],
-            "smart_meter": [
-                "/Settings/HuaweiSUN2000/SmartMeter",
-                config.DEFAULT_SMART_METER,
-                0,
-                config.SMART_METER_INDICATORS,
-                0,
-            ],
-            "power_probe": [
-                "/Settings/HuaweiSUN2000/PowerProbe",
-                config.DEFAULT_POWER_PROBE,
-                0,
-                1,
-                0,
-            ],
-            "shadow_mode": [
-                "/Settings/HuaweiSUN2000/ShadowMode",
-                config.DEFAULT_SHADOW_MODE,
-                0,
-                1,
-                0,
-            ],
-            # "HuaweiSUN2000" is our unique id for the moment. This needs some more
-            # thought if more than one inverter shall be supported.
-            # Unfortunately we can't use the serial number, because we need the config
-            # in order to get that one, so we have a catch-22.
-            "vrm_instance": [
-                "/Settings/Devices/HuaweiSUN2000/ClassAndVrmInstance",
-                "pvinverter:1",
-                "",
-                "",
-                0,
-            ],
-        }
         self.dbus_conn = self._dbusconnection()
         self.settings = SettingsDevice(
             bus=self.dbus_conn,
-            supportedSettings=supported_settings,
+            supportedSettings=supported_settings(),
             eventCallback=self._handle_changed_setting,
         )
 
@@ -200,7 +109,7 @@ class HuaweiSUN2000Settings(object):
         self.settings[setting] = value
 
     def get_vrm_instance(self) -> int:
-        return int(self.settings["vrm_instance"].split(":")[1])
+        return instance(self.settings["vrm_instance"], "pvinverter")
 
     def watch_gui_language(self, on_change: Callable[[str | None], None]) -> str | None:
         """Read the GX language and follow it without registering a new setting."""
@@ -302,7 +211,4 @@ class HuaweiSUN2000Settings(object):
                 ]
             }
         )
-        role, _, number = self.settings["indicator_instance"].partition(":")
-        if role != "switch" or not number.isdecimal() or int(number) > 32767:
-            raise ValueError("Invalid Smart Meter indicator instance")
-        return int(number)
+        return instance(self.settings["indicator_instance"], "switch")

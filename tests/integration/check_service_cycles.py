@@ -89,7 +89,7 @@ def check_watchdog_before_idle():
     service, _, reads, timer = monitor(None, worker, health=False)
     with worker.install(service.watchdog):
         timer.func()
-        pending = service._cycle._pending_read
+        pending = service._cycle.reads.pending
         assert pending.future.result(2)["/Ac/Power"] == 14000
         service.watchdog()
         worker.drain()

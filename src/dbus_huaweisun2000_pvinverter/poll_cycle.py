@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 from collections.abc import Callable
-from concurrent.futures import Future
 from dataclasses import dataclass
 from functools import partial
 import logging
@@ -15,6 +14,7 @@ from gi.repository import GLib
 
 from . import power_readiness, pv_diagnostics
 from .publication import PVPublisher
+from .read_dispatch import ReadDispatcher, Result, PendingRead
 from .poll_watchdog import Expiry, ModbusStall, Phase, PollWatchdog
 from .samples import Fields, MonotonicSeconds, is_power
 from .smart_meter import SmartMeterMonitor
@@ -25,7 +25,6 @@ if TYPE_CHECKING:
     from .connector_modbus import ModbusDataCollector2000Delux
 
 LOG = logging.getLogger(__name__)
-Result = Callable[[], Row | None]
 
 
 @dataclass(frozen=True)
@@ -56,13 +55,6 @@ class Invalidation:
     failed_pv: PVObservation | None = None
 
 
-@dataclass(frozen=True, slots=True)
-class PendingRead:
-    stage: str
-    future: Future[Row | None]
-    complete: Callable[[Result], None]
-
-
 class PollCoordinator:
     """Only Modbus operations may run on the worker. Complete on the GLib thread."""
 
@@ -84,7 +76,12 @@ class PollCoordinator:
     ) -> None:
         self.connector = connector
         self.publisher = publisher
-        self.executor = executor
+        self.reads = ReadDispatcher(
+            executor,
+            self._deliver,
+            post,
+            lambda deliver, task: GLib.idle_add(deliver, task),
+        )
         self.meter = meter
         self.probe = probe
         self.monitor = monitor
@@ -93,16 +90,14 @@ class PollCoordinator:
         self.on_meter = on_meter
         self.on_probe = on_probe
         self.on_expire = on_expire
-        self._post = post
         self._watch = PollWatchdog()
         self._pending: Invalidation | None = None
-        self._pending_read: PendingRead | None = None
         self.recovered = 0
         self.last_recovery = ""
 
     def watchdog(self) -> bool:
         """Run on GLib independently of the single Modbus worker."""
-        pending = self._pending_read
+        pending = self.reads.pending
         if pending is not None and pending.future.done():
             self.recovered += 1
             self.last_recovery = pending.stage
@@ -116,7 +111,7 @@ class PollCoordinator:
             ):
                 # The worker still owns the socket. Fence its queued completion
                 # before unwinding Lifecycle, even if it returns during shutdown.
-                self._pending_read = None
+                self.reads.pending = None
                 raise ModbusStall(f"Modbus worker stalled during {pending.stage}")
         return True
 
@@ -177,9 +172,9 @@ class PollCoordinator:
     def _deliver(self, pending: PendingRead) -> None:
         # Only GLib can claim a completion. A delayed idle callback may arrive
         # after the watchdog has consumed it and started another read.
-        if pending is not self._pending_read:
+        if pending is not self.reads.pending:
             return
-        self._pending_read = None
+        self.reads.pending = None
         self._check_expiry()
         if self._watch.phase is Phase.DRAINING:
             self.connector.discard_sample()
@@ -187,39 +182,12 @@ class PollCoordinator:
             return
         pending.complete(pending.future.result)
 
-    def _notify(self, pending: PendingRead, done: Future[Row | None]) -> None:
-        try:
-            if self._post is None:
-                GLib.idle_add(self._deliver, pending)
-            else:
-                self._post(partial(self._deliver, pending))
-        except Exception:
-            LOG.exception(
-                "Cannot queue %s completion, awaiting watchdog", pending.stage
-            )
-
-    def _read(
-        self, stage: str, operation: Result, complete: Callable[[Result], None]
-    ) -> None:
-        if self.executor is None:
-            complete(operation)
-            return
-        try:
-            future = self.executor.submit(operation)
-        except RuntimeError as error:
-            # Submission failed on the main thread. Follow the same offline,
-            # backoff and invalidation path as a failed worker result.
-            future = Future()
-            future.set_exception(error)
-            complete(future.result)
-            return
-        pending = self._pending_read = PendingRead(stage, future, complete)
-        future.add_done_callback(partial(self._notify, pending))
-
     def update(self) -> bool:
         start = time.monotonic()
         if self._watch.begin(start):
-            self._read("pv", self.connector.getData, partial(self._finish_pv, start))
+            self.reads.submit(
+                "pv", self.connector.getData, partial(self._finish_pv, start)
+            )
         return False
 
     def _finish_pv(self, start: float, result: Result) -> None:
@@ -281,12 +249,12 @@ class PollCoordinator:
         # Preserve the synchronous meter-only cadence. With a worker or probe
         # the next timeout is armed only after the final read leaves the socket.
         due = None
-        if self.probe is None and (self.executor is None or self.meter is None):
+        if self.probe is None and (self.reads.executor is None or self.meter is None):
             self.schedule(delay_ms)
         else:
             due = time.monotonic() + delay_ms / 1000
         if self.meter is not None:
-            self._read(
+            self.reads.submit(
                 "meter",
                 partial(self.meter.poll, inverter_connected=pv.values is not None),
                 partial(self._finish_meter, pv, due),
@@ -313,7 +281,7 @@ class PollCoordinator:
 
     def _after_meter(self, pv: PVObservation, due: float | None) -> None:
         if self.probe is not None:
-            self._read(
+            self.reads.submit(
                 "probe",
                 partial(self.probe.poll, pv.probe_rating()),
                 partial(self._finish_probe, due),

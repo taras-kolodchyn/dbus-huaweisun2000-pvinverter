@@ -11,13 +11,35 @@
 - `service/` - run scripts used by the Venus OS init system
 - `docs/` - technical guides for this version of the driver
 
-`main.py` assembles the service and owns cleanup order. `bootstrap.py` handles discovery, `lifecycle.py` tracks GLib timers, worker replies and signals, and `diagnostics.py` publishes optional monitoring data. The [history layer](history-storage.md) separates file validation and replacement from background scheduling.
+The service entry point in `main.py` assembles the Venus adapters. The driver keeps these responsibilities separate.
+
+| Modules | Responsibility |
+| --- | --- |
+| [runtime](../src/dbus_huaweisun2000_pvinverter/runtime.py), bootstrap, lifecycle | Verify the device, own the worker lifetime and close resources in order. |
+| [settings_schema](../src/dbus_huaweisun2000_pvinverter/settings_schema.py), settings | Validate device assignments and position separately from LocalSettings and GUI callbacks. |
+| [modbus_session](../src/dbus_huaweisun2000_pvinverter/modbus_session.py), [pv_reader](../src/dbus_huaweisun2000_pvinverter/pv_reader.py) | Bind discovery and diagnostic reads to one connection. Build a typed measurement batch before releasing values to the D-Bus adapter. |
+| [read_dispatch](../src/dbus_huaweisun2000_pvinverter/read_dispatch.py), poll_cycle | Submit reads and post completions separately from expiry, ordering and publication decisions. |
+| [gx_plan](../src/dbus_huaweisun2000_pvinverter/gx_plan.py), [gx_events](../src/dbus_huaweisun2000_pvinverter/gx_events.py), victron_reader | Validate the immutable request plan, withdraw estimates on selected signals and coordinate asynchronous requests. |
+
+The [history layer](history-storage.md) separates file validation and replacement from background scheduling. The [architecture tests](../tests/test_architecture.py) also keep the independent launcher free of driver, transport and D-Bus dependencies.
 
 ### Startup and shutdown
 
 The service waits for a configured host without a deadline. Once a host is available, discovery and history loading share a 120-second startup budget. Each device or history operation has a 60-second limit. Missing static data triggers a retry after up to ten seconds. A timeout stops startup and exits with status 1 so a supervisor can restart the service.
 
 One [device worker](../src/dbus_huaweisun2000_pvinverter/device_worker.py) handles discovery, history reads and subsequent polling. GLib processes signals and settings changes while checking startup results every 50 ms. The asynchronous GX time zone request has a two-second D-Bus timeout and falls back to OS local time on error. The startup loop allows three seconds for that callback. Changing the host or another restart-only setting requests [orderly shutdown](history-storage.md#shutdown). Position and custom name changes still apply in place.
+
+### Optional process watchdog
+
+The service script preserves the existing launch path by default. With `DBUS_HUAWEISUN2000_PROCESS_WATCHDOG=1` in the service environment, `supervise` runs a [separate Python launcher](../src/dbus_huaweisun2000_pvinverter/process_watchdog.py). It owns one child and waits for exit before returning control to `supervise`. Starting the driver module directly does not enable this option. Validate the installation in isolation before enabling it on a GX.
+
+- GLib writes a one-byte heartbeat to a private nonblocking pipe once a second, including during asynchronous discovery and cooldown. The launcher allows 120 seconds for the first heartbeat and 30 seconds thereafter. Only the GLib loop can demonstrate progress.
+- On heartbeat expiry the launcher kills and reaps its own child. An ordinary stop forwards SIGTERM and allows ten seconds for cleanup before forcing termination. A lost heartbeat pipe stops the driver. A shared file lock stays held while either process still owns it, even if the launcher exits first.
+- On Linux the launcher samples the child's resident memory once per minute and logs a warning at 128 MiB. This provisional threshold only triggers a warning. A forced restart can lose queued history.
+- The launcher reserves each start in `/run/dbus-huaweisun2000-pvinverter-watchdog.json`. A clean exit refunds that start. Failures impose delays of 5 seconds, then 30 seconds. After three failures in a rolling hour, the next launch waits for the oldest failure to expire. An unreadable budget, unavailable lock or failed reservation pauses launches for 60 seconds before retrying. This budget also covers crashes before discovery.
+- The [device recovery journal](shadow-mode.md#supervised-recovery) is independent. The launcher and device delays can add up. The driver saves identity before service registration and saves the first verified power rating on the worker before publishing the sample. A failed checkpoint blocks publication. Temporary journals are local to one boot.
+
+The launcher relies on the OS and `supervise`. If the child cannot exit, the launcher waits. If both processes fail to make progress, recovery may need operator intervention. The lock only covers cooperating launches. The launcher never opens a Modbus connection or sends a power command.
 
 ### Shadow Mode inputs
 
@@ -55,7 +77,7 @@ One [device worker](../src/dbus_huaweisun2000_pvinverter/device_worker.py) handl
 
 4. See [CONTRIBUTING.md](../CONTRIBUTING.md) for additional guidelines.
 
-The separate [monitoring job](../ci/monitoring.sh) runs five Venus checks with loopback networking only, a read-only repository and temporary storage. The local command requires the pinned image in Docker's cache. Pass `--pull` to fetch the image before starting the containers. The job covers the monitoring stack, the private ESS lab, slow storage with SIGTERM, 1,000 service cycles and a [real svscan test](../tests/integration/check_supervisor.sh) with a two-second shutdown delay. The latter uses a synthetic process and D-Bus replies in disposable filesystems. It also runs the [stalled worker test](../tests/integration/check_stalled_worker.py) with a real GLib loop, PyModbus and `supervise`. A loopback server withholds a response. The test advances the age of the pending poll, then waits for actual shutdown and startup. A new PID must obtain fresh power, with one connection at a time and only FC03 reads. See [guarded driver updates](driver-update.md) for the recovery protocol. See the [controller lab](venus-controller.md) for the optional AArch64 binary test. The standard CI job uses simulated peers and requires no firmware packages. The main CI job also saves the accelerated 30-day run as `monitoring-soak.json`.
+The separate [monitoring job](../ci/monitoring.sh) runs five Venus checks with loopback networking only, a read-only repository and temporary storage. The local command requires the pinned image in Docker's cache. Pass `--pull` to fetch the image before starting the containers. The job covers the monitoring stack, the private ESS lab, slow storage with SIGTERM, 1,000 service cycles and a [real svscan test](../tests/integration/check_supervisor.sh) with a two-second shutdown delay. The latter uses a synthetic process and D-Bus replies in disposable filesystems. It also runs the [stalled worker test](../tests/integration/check_stalled_worker.py) with a real GLib loop, PyModbus and `supervise`. The test advances the age of an unanswered FC03 poll. Two additional scenarios block GLib on a lock and on a private D-Bus peer. They shorten the launcher deadlines to eight seconds for startup and two seconds between heartbeats. Each test waits for process replacement and fresh power from the emulator. Exactly two successive connections, no overlap and FC03 reads only are required. See [guarded driver updates](driver-update.md) for the recovery protocol. See the [controller lab](venus-controller.md) for the optional AArch64 binary test. The standard CI job uses simulated peers and requires no firmware packages. The main CI job also saves the accelerated 30-day run as `monitoring-soak.json`.
 
 ## Driver coverage and mutation tests
 
@@ -101,7 +123,7 @@ The [mutation plan](../tools/mutate_driver.py) changes individual comparisons, b
 
 [Watchdog tests](../tests/test_poll_watchdog.py) advance a virtual clock by 15, 30, 60 and 300 seconds during each of the PV, meter and readiness reads. The [private Venus check](venus-controller.md#test-acpowerlimit-on-a-private-d-bus) also stalls a worker past the deadline under GLib and reads the offline values from a separate D-Bus connection before releasing the worker.
 
-The [GX coherence tests](../tests/test_gx_coherence.py) shuffle reply order, replay delayed callbacks and vary the timing of charge-limit changes on both grid and island. The [restart tests](../tests/test_recovery.py) cover repeated stalls, the rolling budget, identity mismatches and damaged journals.
+The [GX coherence tests](../tests/test_gx_coherence.py) shuffle reply order, replay delayed callbacks and vary the timing of charge-limit changes on both grid and island. Short outages are injected while replies are in flight and between polls. The tests check invalidation at the first signal, before any restoration. The [restart tests](../tests/test_recovery.py) cover repeated stalls, the rolling budget, identity mismatches and damaged journals. The [process tests](../tests/test_process_watchdog.py) exercise real children, pipe failure, inherited locks, stop signals and forced shutdown. The [budget tests](../tests/test_process_budget.py) check exact rolling-hour boundaries.
 
 The [combined failure tests](../tests/test_watchdog_properties.py) vary the age of the previous PV sample, the worker delay, timer ordering and D-Bus availability. Each sequence contains up to five failed polls followed by recovery. The extended run uses 1,500 examples. The [shared test adapters](../tests/driver_lab/) provide synthetic measurements, a Modbus client, a D-Bus registry, a virtual clock and a controllable worker. The Venus adapter restores platform imports after loading the service. Import isolation is checked in fresh Python processes in both collection orders.
 

@@ -27,6 +27,8 @@ PLAN: Plan = {
     ),
     "polling.py": ("test_service*.py", ("idle_sample", "mode")),
     "main.py": ("test_service*.py", ("_handlechangedvalue",)),
+    "settings_schema.py": ("test_service*.py", ("position",)),
+    "process_watchdog.py": ("test_process_budget.py", ("_recent", "remaining")),
     "poll_watchdog.py": (
         "test_poll_watchdog.py",
         ("expired", "begin", "failed", "check", "stalled"),
@@ -80,8 +82,10 @@ PLAN: Plan = {
     ),
     "victron_reader.py": (
         "test_victron_shadow.py",
-        ("_requests", "poll", "_request", "_collect", "_verify", "_limit_changed"),
+        ("poll", "_request", "_collect"),
     ),
+    "gx_plan.py": ("test_victron_shadow.py", ("request_paths", "stable", "capture")),
+    "gx_events.py": ("test_gx_coherence.py", ("changed", "owner_changed")),
     "device_identity.py": (
         "test_connector_session.py",
         ("matches", "check_rating", "known"),
