@@ -2,15 +2,14 @@
 
 from __future__ import annotations
 
-import json
 import logging
 import math
-import os
 from datetime import date, datetime, timedelta, tzinfo
 from pathlib import Path
-from tempfile import NamedTemporaryFile
 from typing import NamedTuple, Protocol, TypeGuard
 
+from .history import HistoryFile
+from .history_writer import HistoryWriter
 from .telemetry import Row
 
 LOG = logging.getLogger(__name__)
@@ -68,18 +67,18 @@ class MeterEnergy:
         path: Path | None = None,
         *,
         source: str = "",
+        writer: HistoryWriter | None = None,
         zone: tzinfo | LocalTime | None = None,
     ) -> None:
         self.period = 0
-        self._path = path
+        self._history = HistoryFile(path, "Smart Meter history", writer)
         self._source = source
         self._zone = zone
         self._days: dict[date, Point] = {}
         self._last: Point | None = None
         self._current: Point | None = None
         self._possible_reset: Point | None = None
-        if path is not None:
-            self._load()
+        self._history.load(self._restore)
 
     def _local(self, point: Point) -> datetime:
         if self._zone is not None and hasattr(self._zone, "fromtimestamp"):
@@ -90,52 +89,39 @@ class MeterEnergy:
         local = self._local(point)
         return local.hour * 3600 + local.minute * 60 + local.second > MIDNIGHT_GRACE
 
-    def _load(self) -> None:
-        try:
-            assert self._path is not None
-            data = json.loads(self._path.read_text())
-            if data["version"] != 1 or data["source"] != self._source:
-                return
-            if not valid_period(data["period"]) or len(data["days"]) > MAX_DAYS:
-                raise ValueError("invalid period or history length")
-            days = {}
-            last = None
-            for row in data["days"]:
-                point = Point(*row)
-                if not all(type(n) is int and n >= 0 for n in point):
-                    raise ValueError("invalid counter or timestamp")
-                date = self._local(point).date()
-                if last and (date <= self._local(last).date() or point.decreased(last)):
-                    raise ValueError("non-monotonic history")
-                days[date] = last = point
-            self.period = int(data["period"])
-            self._days, self._last = days, last
-        except FileNotFoundError:
-            pass
-        except (OSError, KeyError, TypeError, ValueError, OverflowError) as exc:
-            LOG.warning("Ignoring unreadable Smart Meter history: %s", exc)
+    def _restore(self, data: Row) -> bool:
+        if data["source"] != self._source:
+            return False
+        rows = data["days"]
+        if (
+            not valid_period(data["period"])
+            or not isinstance(rows, list)
+            or len(rows) > MAX_DAYS
+        ):
+            raise ValueError("invalid period or history length")
+        days = {}
+        last = None
+        for row in rows:
+            point = Point(*row)
+            if not all(type(n) is int and n >= 0 for n in point):
+                raise ValueError("invalid counter or timestamp")
+            day = self._local(point).date()
+            if last and (day <= self._local(last).date() or point.decreased(last)):
+                raise ValueError("non-monotonic history")
+            days[day] = last = point
+        self.period = int(data["period"])
+        self._days, self._last = days, last
+        return True
 
     def _save(self) -> None:
-        if self._path is None:
-            return
-        data = {
-            "version": 1,
-            "source": self._source,
-            "period": self.period,
-            "days": list(self._days.values()),
-        }
-        try:
-            tmp = NamedTemporaryFile(mode="w", dir=self._path.parent, delete=False)
-            try:
-                with tmp:
-                    json.dump(data, tmp)
-                    tmp.flush()
-                    os.fsync(tmp.fileno())
-                os.replace(tmp.name, self._path)
-            finally:
-                Path(tmp.name).unlink(missing_ok=True)
-        except OSError as exc:
-            LOG.warning("Smart Meter history is only in memory: %s", exc)
+        self._history.save(
+            {
+                "version": 1,
+                "source": self._source,
+                "period": self.period,
+                "days": list(self._days.values()),
+            }
+        )
 
     def select(self, value: object) -> bool:
         if not valid_period(value):
@@ -173,10 +159,12 @@ class MeterEnergy:
                 self._days.clear()
         self._possible_reset = None
         self._current = self._last = point
-        if day not in self._days:
+        opening = day not in self._days
+        if opening:
             self._days[day] = point
             cutoff = day - timedelta(days=MAX_DAYS)
             self._days = {d: p for d, p in self._days.items() if d > cutoff}
+        if opening or self._history.dirty:
             self._save()
 
     def reading(self) -> Reading:

@@ -46,6 +46,8 @@
 /Diagnostics/Health/TemperatureMaxToday NoneType ro
 /Diagnostics/LastUpdateTimestamp NoneType ro
 /Diagnostics/LatencyAverage NoneType ro
+/Diagnostics/Poll/LastRecoveredStage str ro
+/Diagnostics/Poll/WatchdogCompletions int ro
 /Diagnostics/PollingMode str ro
 /Diagnostics/PowerControl/AutoRecovery int ro
 /Diagnostics/PowerControl/Blockers str ro
@@ -183,6 +185,14 @@
 /Diagnostics/SmartMeter/State str ro
 /Diagnostics/SmartMeter/Status NoneType ro
 /Diagnostics/SmartMeter/Type NoneType ro
+/Diagnostics/Storage/BackupRecoveries int ro
+/Diagnostics/Storage/Coalesced int ro
+/Diagnostics/Storage/Failures int ro
+/Diagnostics/Storage/LastWriteMs float ro
+/Diagnostics/Storage/OldestPendingSeconds float ro
+/Diagnostics/Storage/Pending int ro
+/Diagnostics/Storage/State str ro
+/Diagnostics/Storage/WatchdogLagMs float ro
 /Diagnostics/Strings/1/Current NoneType ro
 /Diagnostics/Strings/1/Power NoneType ro
 /Diagnostics/Strings/1/State str ro

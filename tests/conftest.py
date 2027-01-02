@@ -3,6 +3,9 @@
 from ipaddress import ip_address
 import random
 import sys
+from pathlib import Path
+
+pytest_plugins = ("driver_lab.dongle",)
 
 
 def offline_sockets(event, args):
@@ -31,6 +34,9 @@ def pytest_addoption(parser):
 
 def pytest_configure(config):
     sys.addaudithook(offline_sockets)
+    root = Path(__file__).resolve().parents[1]
+    for source in ("src", "tools"):
+        sys.path.insert(0, str(root / source))
 
 
 def pytest_collection_modifyitems(config, items):

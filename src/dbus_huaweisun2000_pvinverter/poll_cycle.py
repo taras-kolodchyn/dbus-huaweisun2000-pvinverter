@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable
-from concurrent.futures import Future, ThreadPoolExecutor
+from concurrent.futures import Future
 from dataclasses import dataclass
 from functools import partial
 import logging
@@ -15,12 +15,13 @@ from gi.repository import GLib
 
 from . import power_readiness, pv_diagnostics
 from .publication import PVPublisher
-from .power_shadow import MAX_AGE
+from .poll_watchdog import Expiry, Phase, PollWatchdog
 from .samples import Fields, MonotonicSeconds, is_power
 from .smart_meter import SmartMeterMonitor
 from .telemetry import Row
 
 if TYPE_CHECKING:
+    from .device_worker import Reader
     from .connector_modbus import ModbusDataCollector2000Delux
 
 LOG = logging.getLogger(__name__)
@@ -46,6 +47,22 @@ class PVObservation:
         return None
 
 
+@dataclass(frozen=True)
+class Invalidation:
+    """Keep the original failed read time across D-Bus publication retries."""
+
+    event: Expiry
+    reason: str = ""
+    failed_pv: PVObservation | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class PendingRead:
+    stage: str
+    future: Future[Row | None]
+    complete: Callable[[Result], None]
+
+
 class PollCoordinator:
     """Only Modbus operations may run on the worker. Complete on the GLib thread."""
 
@@ -54,7 +71,7 @@ class PollCoordinator:
         connector: ModbusDataCollector2000Delux,
         publisher: PVPublisher,
         *,
-        executor: ThreadPoolExecutor | None,
+        executor: Reader | None,
         meter: SmartMeterMonitor | None,
         probe: power_readiness.PowerProbe | None,
         monitor: pv_diagnostics.Monitor | None,
@@ -62,7 +79,8 @@ class PollCoordinator:
         on_pv: Callable[[object], None],
         on_meter: Callable[[PVObservation, Row | None, bool], None],
         on_probe: Callable[[Row | None], None],
-        on_expire: Callable[[bool], None],
+        on_expire: Callable[[Invalidation], None],
+        post: Callable[[Callable[[], None]], None] | None = None,
     ) -> None:
         self.connector = connector
         self.publisher = publisher
@@ -75,80 +93,102 @@ class PollCoordinator:
         self.on_meter = on_meter
         self.on_probe = on_probe
         self.on_expire = on_expire
-        self._started: float | None = None
-        self._pv_start: float | None = None
-        self._meter_start: float | None = None
-        self._discard = False
-        self._pending_expiry: bool | None = None
-        self._ticket: object | None = None
-        self._reported = False
-
-    @staticmethod
-    def _expired(start: float | None, now: float) -> bool:
-        return start is not None and not 0 <= now - start <= MAX_AGE
+        self._post = post
+        self._watch = PollWatchdog()
+        self._pending: Invalidation | None = None
+        self._pending_read: PendingRead | None = None
+        self.recovered = 0
+        self.last_recovery = ""
 
     def watchdog(self) -> bool:
         """Run on GLib independently of the single Modbus worker."""
-        now = time.monotonic()
-        if self._expired(self._started, now):
-            self._discard = True
-        # Long configured intervals expire a pair, not the connection.
-        overdue = self.publisher.state.interval_ms < MAX_AGE * 1000 and self._expired(
-            self._pv_start, now
-        )
-        if (overdue or self._discard) and not self._reported:
-            self._reported = True
-            self._pv_start = self._meter_start = None
-            self.publisher.state = self.publisher.state.failure()
-            self._pending_expiry = True
-            LOG.warning("PV poll expired for %s", self.publisher.name)
-        elif self._expired(self._meter_start, now):
-            self._meter_start = None
-            self._pending_expiry = False
-        self._flush_expiry()
+        pending = self._pending_read
+        if pending is not None and pending.future.done():
+            self.recovered += 1
+            self.last_recovery = pending.stage
+            self._deliver(pending)
+        else:
+            self._check_expiry()
         return True
 
+    def _check_expiry(self) -> None:
+        now = time.monotonic()
+        event = self._watch.check(now, self.publisher.state.interval_ms)
+        if event in (Expiry.PV, Expiry.CYCLE):
+            self._fail(event, "PV poll expired")
+        elif event is Expiry.PAIR:
+            self._pending = Invalidation(event)
+        self._flush_expiry()
+
+    def _fail(
+        self, event: Expiry, reason: str, failed_pv: PVObservation | None = None
+    ) -> None:
+        first = self._watch.failed(event)
+        self.publisher.state = self.publisher.state.failure(counted=not first)
+        if first:
+            LOG.warning(
+                "Update failed for %s (failure #%d, retry in %.1fs): %s",
+                self.publisher.name,
+                self.publisher.state.consecutive,
+                self.publisher.state.delay_ms / 1000,
+                reason,
+            )
+        self._pending = Invalidation(event, reason, failed_pv)
+
     def _flush_expiry(self) -> None:
-        lost = self._pending_expiry
-        if lost is None:
+        notice = self._pending
+        if notice is None:
             return
         try:
             try:
-                if lost:
-                    self.publisher.publish_offline(
-                        self.publisher.state, "PV poll expired"
-                    )
+                if notice.event is not Expiry.PAIR:
+                    self.publisher.publish_offline(self.publisher.state, notice.reason)
                     if self.monitor is not None:
                         self.publisher.health(self.monitor, None)
                     self.on_pv(None)
             finally:
-                self.on_expire(lost)
+                self.on_expire(notice)
         except Exception:
-            LOG.exception("Retrying expired diagnostics on next tick")
+            LOG.exception("Retrying offline diagnostics on next tick")
         else:
-            self._pending_expiry = None
+            self._pending = None
 
-    def _deliver(
-        self, ticket: object, complete: Callable[[Result], None], result: Result
-    ) -> None:
-        if ticket is not self._ticket:
+    def _retry(self) -> None:
+        # Only called when no worker owns these caches.
+        if self.probe is not None:
+            self.probe.reset()
+        if self.meter is not None:
+            self.meter.reset()
+        self._complete(None)
+        self.schedule(self.publisher.state.delay_ms)
+
+    def _deliver(self, pending: PendingRead) -> None:
+        # Only GLib can claim a completion. A delayed idle callback may arrive
+        # after the watchdog has consumed it and started another read.
+        if pending is not self._pending_read:
             return
-        self._ticket = None
-        # A queued reply may beat the next timer tick. Never touch the
-        # worker-owned caches before the operation has returned.
-        self.watchdog()
-        if self._discard:
+        self._pending_read = None
+        self._check_expiry()
+        if self._watch.phase is Phase.DRAINING:
             self.connector.discard_sample()
-            if self.probe is not None:
-                self.probe.reset()
-            if self.meter is not None:
-                self.meter.reset()
-            self._complete(None)
-            self.schedule(self.publisher.state.delay_ms)
+            self._retry()
             return
-        complete(result)
+        pending.complete(pending.future.result)
 
-    def _read(self, operation: Result, complete: Callable[[Result], None]) -> None:
+    def _notify(self, pending: PendingRead, done: Future[Row | None]) -> None:
+        try:
+            if self._post is None:
+                GLib.idle_add(self._deliver, pending)
+            else:
+                self._post(partial(self._deliver, pending))
+        except Exception:
+            LOG.exception(
+                "Cannot queue %s completion, awaiting watchdog", pending.stage
+            )
+
+    def _read(
+        self, stage: str, operation: Result, complete: Callable[[Result], None]
+    ) -> None:
         if self.executor is None:
             complete(operation)
             return
@@ -161,14 +201,13 @@ class PollCoordinator:
             future.set_exception(error)
             complete(future.result)
             return
-        self._ticket = object()
-        deliver = partial(self._deliver, self._ticket, complete)
-        future.add_done_callback(lambda done: GLib.idle_add(deliver, done.result))
+        pending = self._pending_read = PendingRead(stage, future, complete)
+        future.add_done_callback(partial(self._notify, pending))
 
     def update(self) -> bool:
-        if self._started is None:
-            self._started = time.monotonic()
-            self._read(self.connector.getData, partial(self._finish_pv, self._started))
+        start = time.monotonic()
+        if self._watch.begin(start):
+            self._read("pv", self.connector.getData, partial(self._finish_pv, start))
         return False
 
     def _finish_pv(self, start: float, result: Result) -> None:
@@ -181,8 +220,14 @@ class PollCoordinator:
             state = self.publisher.publish(sample, latency)
         except Exception as error:
             # Neither a failed read nor a failed D-Bus flush qualifies the sample.
-            sample = None
-            state = self.publisher.failed(error)
+            self._fail(
+                Expiry.READ_FAILED,
+                str(error),
+                PVObservation(MonotonicSeconds(start), None, False),
+            )
+            self._flush_expiry()
+            self._retry()
+            return
         else:
             if previous.consecutive:
                 LOG.info(
@@ -192,15 +237,14 @@ class PollCoordinator:
                 )
             LOG.debug("Updated %s in %.1fms", self.publisher.name, latency)
 
-        self._pv_start = start if sample is not None else None
-        if sample is not None:
-            self._pending_expiry = None
-            self._reported = False
+        self._watch.pv_start = start
+        if self._pending is not None and self._pending.event is not Expiry.PAIR:
+            self._pending = None
         self.publisher.state = state
         if self.monitor is not None:
             self.publisher.health(
                 self.monitor,
-                self.connector.diagnostic_sample if sample is not None else None,
+                self.connector.diagnostic_sample,
             )
         if state.mode != previous.mode:
             LOG.info(
@@ -212,8 +256,8 @@ class PollCoordinator:
         self.on_pv(sample.get("/Ac/MaxPower") if sample else None)
         observation = PVObservation(
             MonotonicSeconds(start),
-            MappingProxyType(sample.copy()) if sample is not None else None,
-            sample is not None and getattr(self.connector, "power_sample_valid", True),
+            MappingProxyType(sample.copy()),
+            getattr(self.connector, "power_sample_valid", True),
         )
         self._diagnostics(observation, state.delay_ms)
 
@@ -227,6 +271,7 @@ class PollCoordinator:
             due = time.monotonic() + delay_ms / 1000
         if self.meter is not None:
             self._read(
+                "meter",
                 partial(self.meter.poll, inverter_connected=pv.values is not None),
                 partial(self._finish_meter, pv, due),
             )
@@ -240,8 +285,10 @@ class PollCoordinator:
             row = result()
             if row is not None:
                 online = row.get("State") in ("online", "partial")
-                self._meter_start = pv.start if online else None
+                self._watch.meter_start = pv.start if online else None
             self.on_meter(pv, row, True)
+            if row is not None:
+                self._pending = None
         except Exception:
             LOG.exception("Could not update Smart Meter diagnostics")
             self.on_meter(pv, {"State": "read-error"}, False)
@@ -251,6 +298,7 @@ class PollCoordinator:
     def _after_meter(self, pv: PVObservation, due: float | None) -> None:
         if self.probe is not None:
             self._read(
+                "probe",
                 partial(self.probe.poll, pv.probe_rating()),
                 partial(self._finish_probe, due),
             )
@@ -269,7 +317,6 @@ class PollCoordinator:
             self._complete(due)
 
     def _complete(self, due: float | None) -> None:
-        self._started = None
-        self._discard = self._reported = False
+        self._watch.finish()
         if due is not None:
             self.schedule(round((due - time.monotonic()) * 1000))

@@ -6,10 +6,22 @@
 
 - `src/dbus_huaweisun2000_pvinverter/` - packaged Python source
 - `tests/` - unit, property, state machine and integration tests
-- `ci/` - coverage thresholds and comparison against the previous commit
+- `ci/` - coverage thresholds, comparisons and the isolated monitoring checks
 - `tools/` - offline analysis and simulation utilities
 - `service/` - run scripts used by the Venus OS init system
 - `docs/` - technical guides for this version of the driver
+
+`main.py` assembles the service and owns cleanup order. `bootstrap.py` handles discovery, `lifecycle.py` tracks GLib timers, worker replies and signals, and `diagnostics.py` publishes optional monitoring data. The [history layer](history-storage.md) separates file validation and replacement from background scheduling.
+
+### Startup and shutdown
+
+The service waits for a configured host without a deadline. Once a host is available, discovery and history loading share a 120-second startup budget. Each device or history operation has a 60-second limit. Missing static data triggers a retry after up to ten seconds. A timeout stops startup and exits with status 1 so a supervisor can restart the service.
+
+One [device worker](../src/dbus_huaweisun2000_pvinverter/device_worker.py) handles discovery, history reads and subsequent polling. GLib processes signals and settings changes while checking startup results every 50 ms. The asynchronous GX time zone request has a two-second D-Bus timeout and falls back to OS local time on error. The startup loop allows three seconds for that callback. Changing the host or another restart-only setting requests [orderly shutdown](history-storage.md#shutdown). Position and custom name changes still apply in place.
+
+### Shadow Mode inputs
+
+`InverterSnapshot` and `MeterSnapshot` validate raw fields before pairing them. `BatterySnapshot` carries voltage, state of charge, BMS and VE.Bus current limits and the combined solar charger power. `GridSnapshot` combines the pair and battery with the grid setpoint, battery flow and phase mode. The grid calculation reads this immutable snapshot. `PowerLimitDecision` keeps target and limit in whole watts. These types distinguish units and clock domains during static checks. The D-Bus adapters still handle heterogeneous fields and validate values at runtime.
 
 ## Local workflow
 
@@ -27,6 +39,7 @@
    flake8 .
    python3.12 tests/integration/check_pymodbus.py
    pytest --maxfail=1 --disable-warnings -q
+   bash ci/monitoring.sh
    bash docker/test_install_uninstall.sh
    ```
 
@@ -39,6 +52,8 @@
    ```
 
 4. See [CONTRIBUTING.md](../CONTRIBUTING.md) for additional guidelines.
+
+The separate [monitoring job](../ci/monitoring.sh) runs four Venus checks with loopback networking only, a read-only repository and temporary storage. The local command requires the pinned image in Docker's cache. Pass `--pull` to fetch the image before starting the containers. The job covers the monitoring stack, the private ESS lab, slow storage with SIGTERM and 1,000 service cycles. See the [controller lab](venus-controller.md) for the optional AArch64 binary test. The standard CI job uses simulated peers and requires no firmware packages. The main CI job also saves the accelerated 30-day run as `monitoring-soak.json`.
 
 ## Driver coverage and mutation tests
 
@@ -72,14 +87,43 @@ The [monitoring contract](../tests/monitoring_paths.txt) lists the D-Bus paths, 
 [Hypothesis tests](../tests/test_power_properties.py) cover signed meter data, PV limits, invalid and stale measurements, daily energy, polling backoff and available charging power. The state machine mixes source transfers, missed commands, outages and restarts with a saved journal. For longer local runs use up to 20,000 examples per property and 500 sequences of up to 50 steps.
 
 ```bash
-HUAWEI_STRESS=1 python3.12 -m pytest -q tests/test_power_properties.py --hypothesis-show-statistics
+HUAWEI_STRESS=1 python3.12 -m pytest -q tests/test_power_properties.py tests/test_watchdog_properties.py --hypothesis-show-statistics
 ```
 
 Hypothesis stores failures locally in `.hypothesis/` and prints reproduction data. Preserve a minimized failure as a regression test. The examples exercise software models and simulated devices. Physical inverter timing and recovery require separate validation.
 
-The [mutation plan](../tools/mutate_driver.py) changes individual comparisons, boolean conditions, signs and arithmetic operators. It covers block reads, polling and expiry, D-Bus publication, meter energy, Shadow estimates, GX matching and power limits. It checks each original test module before changing one operator at a time in a temporary copy. A failing test names the detected change in `killed_by`. A broken baseline, collection failure, skip or timeout invalidates the run. Unreviewed survivors cause a nonzero exit. Reviewed equivalents remain in the raw survivor count. The score describes only the selected mutations and cannot establish device safety.
+The [mutation plan](../tools/mutate_driver.py) changes individual comparisons, boolean conditions, signs and arithmetic operators. It covers block reads, polling and expiry, D-Bus publication, meter energy, history validation, write retries, GLib callbacks, Shadow estimates, GX matching and power limits. It checks each original test module before changing one operator at a time in a temporary copy. A failing test names the detected change in `killed_by`. A broken baseline, collection failure, skip or timeout invalidates the run. Unreviewed survivors cause a nonzero exit. Reviewed equivalents remain in the raw survivor count. The score describes only the selected mutations and cannot establish device safety.
 
 [Watchdog tests](../tests/test_poll_watchdog.py) advance a virtual clock by 15, 30, 60 and 300 seconds during each of the PV, meter and readiness reads. The [private Venus check](venus-controller.md#test-acpowerlimit-on-a-private-d-bus) also stalls a worker past the deadline under GLib and reads the offline values from a separate D-Bus connection before releasing the worker.
+
+The [combined failure tests](../tests/test_watchdog_properties.py) vary the age of the previous PV sample, the worker delay, timer ordering and D-Bus availability. Each sequence contains up to five failed polls followed by recovery. The extended run uses 1,500 examples. The [shared test adapters](../tests/driver_lab/) provide synthetic measurements, a Modbus client, a D-Bus registry, a virtual clock and a controllable worker. The Venus adapter restores platform imports after loading the service. Import isolation is checked in fresh Python processes in both collection orders.
+
+The [recovery tests](../tests/test_history_recovery.py) interrupt a child process before each rename. The [writer tests](../tests/test_history_writer.py) simulate full and read-only storage, pending updates, retry scheduling and shutdown. The [lifecycle tests](../tests/test_lifecycle.py) cover startup, termination during a read and callback exceptions. For a wall-clock check with GLib and disk delays up to 60 seconds, use the [isolated Venus container](venus-controller.md#test-acpowerlimit-on-a-private-d-bus).
+
+## Offline monitoring soak
+
+Run [the soak harness](../tests/soak_monitoring.py) from the repository root with the development dependencies installed. It runs the driver's polling coordinator, meter, readiness and Shadow logic against in-memory data. It has no inverter address option. The default run advances a virtual clock through 30 days with a two-second poll interval and 10,000 injected failures.
+
+```bash
+python3.12 -IB tests/soak_monitoring.py --seconds 240 --outages 8
+python3.12 -IB tests/soak_monitoring.py
+```
+
+The four repeating faults are a missing reply, a transport exception, a failed read during a D-Bus outage and a reply delayed by 15 seconds. The harness checks that the watchdog clears power and limits before each delayed reply, counts the failure once, and recovers before the next outage. It checks the one-worker limit, simulated session counts, the absence of a writable power limit and the retry schedule. With these synthetic timings, a 15-second delay followed by the first 5-second backoff gives 20 seconds to recovery.
+
+The JSON report includes CPU time, elapsed time, peak resident memory, sampled descriptor counts and Python allocation counts. The harness fails on a change in the final descriptor count, a sampled increase, or growth above 4,096 allocated blocks after warmup. The allocation allowance covers the bounded report and runtime caches. These checks can detect regressions but cannot rule out every leak. `p99_cycle_ms` is the upper bound of a power-of-two histogram bucket. In accelerated runs it measures host processing time.
+
+For a wall-clock run, use a locally cached Venus image with networking disabled. The following command runs for 24 hours. Use `--seconds 259200` for 72 hours or `--seconds 125 --outages 4` for a short check of all four faults.
+
+```bash
+docker run --rm --pull=never --platform linux/amd64 --network none \
+  --read-only --tmpfs /tmp --tmpfs /run -v "$PWD:/workspace:ro" -w /workspace \
+  --entrypoint python3 \
+  victronenergy/venus-docker@sha256:41432b730af7e3cb1268713e1f17bf12561d1b662f1b82520b52a9daafdd2882 \
+  -IB tests/soak_monitoring.py --realtime --seconds 86400
+```
+
+Wall-clock mode uses a GLib loop and a single background thread. It reports the largest delay beyond the one-second watchdog interval. Both modes use an in-memory device and bus. Use the private D-Bus and TCP loopback checks above to verify those transports separately. Neither test measures a physical Smart Dongle's response time.
 
 ## Strict type checks
 

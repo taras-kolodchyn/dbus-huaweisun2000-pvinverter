@@ -548,3 +548,18 @@ def test_malformed_meter_value_cannot_be_published_as_a_valid_reading(monkeypatc
 def test_unity_power_factor_is_valid_for_either_direction(raw):
     row = decode_meter(meter_block(37117, struct.pack(">h", raw)))
     assert row["PowerFactor"] == raw / 1000 and row["State"] == "online"
+
+
+def test_disconnected_inverter_invalidates_meter_without_io_and_cancels_backoff():
+    clock = Mock(return_value=100)
+    read = Mock(side_effect=[TimeoutError(), meter_block()])
+    meter = SmartMeterMonitor(read, clock=clock)
+    assert meter.poll()["State"] == "read-error"
+    clock.return_value += 1
+    assert meter.poll() is None
+    offline = meter.poll(inverter_connected=False)
+    assert offline["State"] == "inverter-offline"
+    assert all(value is None for key, value in offline.items() if key != "State")
+    assert read.call_count == 1
+    assert meter.poll()["Power"] == -201
+    assert read.call_count == 2

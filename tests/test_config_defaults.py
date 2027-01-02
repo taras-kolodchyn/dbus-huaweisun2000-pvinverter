@@ -4,74 +4,16 @@ import logging
 import pathlib
 import sys
 import types
+from threading import Event
 from unittest.mock import Mock
 import pytest
 
+from dbus_huaweisun2000_pvinverter import config
+from dbus_huaweisun2000_pvinverter.connector_modbus import ModbusDataCollector2000Delux
+from dbus_huaweisun2000_pvinverter.sun2000_modbus.inverter import Sun2000
+from driver_lab.venus import settings as settings_module
 
-class _FakeModbusTcpClient:
-    def __init__(self, *args, **kwargs):
-        self._open = False
-
-    def connect(self):
-        self._open = True
-        return True
-
-    def close(self):
-        self._open = False
-
-    def is_socket_open(self):
-        return self._open
-
-    def read_holding_registers(self, *args, **kwargs):  # pragma: no cover - unused
-        raise RuntimeError("Fake client should not be used in unit tests")
-
-
-if "pymodbus" not in sys.modules:
-    pymodbus = types.ModuleType("pymodbus")
-    client_module = types.ModuleType("pymodbus.client")
-    sync_module = types.ModuleType("pymodbus.client.sync")
-    sync_module.ModbusTcpClient = _FakeModbusTcpClient
-    exceptions_module = types.ModuleType("pymodbus.exceptions")
-    exceptions_module.ModbusIOException = Exception
-    exceptions_module.ConnectionException = Exception
-    client_module.sync = sync_module
-    pymodbus.client = client_module
-    pymodbus.exceptions = exceptions_module
-    sys.modules["pymodbus"] = pymodbus
-    sys.modules["pymodbus.client"] = client_module
-    sys.modules["pymodbus.client.sync"] = sync_module
-    sys.modules["pymodbus.exceptions"] = exceptions_module
-
-
-dbus_stub = types.SimpleNamespace()
-sys.modules.setdefault("dbus", dbus_stub)
-
-
-class _BusConnection(types.SimpleNamespace):
-    TYPE_SYSTEM = "system"
-    TYPE_SESSION = "session"
-
-    def __new__(cls, *args, **kwargs):
-        return super().__new__(cls)
-
-
-dbus_stub.bus = types.SimpleNamespace(BusConnection=_BusConnection)
-dbus_stub.mainloop = types.SimpleNamespace()
-sys.modules.setdefault("dbus.mainloop", dbus_stub.mainloop)
-dbus_stub.mainloop.glib = types.SimpleNamespace(DBusGMainLoop=object)
-sys.modules.setdefault("dbus.mainloop.glib", dbus_stub.mainloop.glib)
-
-
-SRC_DIR = pathlib.Path(__file__).resolve().parents[1] / "src"
-sys.path.insert(0, str(SRC_DIR))
-
-from dbus_huaweisun2000_pvinverter import config  # noqa: E402
-from dbus_huaweisun2000_pvinverter.connector_modbus import (  # noqa: E402
-    ModbusDataCollector2000Delux,
-)
-from dbus_huaweisun2000_pvinverter.settings import HuaweiSUN2000Settings  # noqa: E402
-from dbus_huaweisun2000_pvinverter import settings as settings_module  # noqa: E402
-from dbus_huaweisun2000_pvinverter.sun2000_modbus.inverter import Sun2000  # noqa: E402
+HuaweiSUN2000Settings = settings_module.HuaweiSUN2000Settings
 
 
 def test_runtime_modbus_defaults_are_shared():
@@ -134,6 +76,21 @@ def test_indicator_instance_is_allocated_separately_and_on_demand():
     assert settings.get_indicator_instance() == 100
     assert settings.get("indicator_instance") == "switch:100"
     assert settings.get_vrm_instance() == 1
+
+
+def test_indicator_assignment_echo_does_not_stop_driver_but_reassignment_does():
+    settings = HuaweiSUN2000Settings()
+    # LocalSettings returns the free instance, then signals that same value.
+    settings.settings._values["indicator_instance"] = "switch:101"
+    restart = Event()
+    settings.request_restart = restart.set
+    assert settings.get_indicator_instance() == 101
+
+    settings.set("indicator_instance", "switch:101")
+    assert not restart.is_set()
+
+    settings.set("indicator_instance", "switch:102")
+    assert restart.is_set()
 
 
 def test_gui_language_follows_only_existing_gx_setting(monkeypatch):
@@ -226,38 +183,53 @@ def test_reject_invalid_indicator_instance(assignment):
         settings.get_indicator_instance()
 
 
-def test_runtime_mutable_settings_do_not_request_restart(monkeypatch):
+def test_runtime_mutable_settings_do_not_request_restart():
     settings = HuaweiSUN2000Settings()
-    exit_calls = []
-
-    monkeypatch.setattr(
-        settings_module.sys, "exit", lambda code=0: exit_calls.append(code)
-    )
-
+    settings.request_restart = Mock()
     settings.set("position", 2)
     settings.set("custom_name", "Huawei Runtime")
+    settings.request_restart.assert_not_called()
 
-    assert exit_calls == []
 
-
-def test_connection_settings_still_request_restart(monkeypatch):
+def test_connection_settings_still_request_restart():
     settings = HuaweiSUN2000Settings()
-
-    def _raise_exit(code=0):
-        raise SystemExit(code)
-
-    monkeypatch.setattr(settings_module.sys, "exit", _raise_exit)
-
-    with pytest.raises(SystemExit):
-        settings.set("modbus_host", "192.0.2.20")
-    with pytest.raises(SystemExit):
-        settings.set("smart_meter", 1)
-    with pytest.raises(SystemExit):
-        settings.set("shadow_mode", 1)
-    with pytest.raises(SystemExit):
-        settings.set("power_probe", 1)
+    settings.request_restart = Mock()
+    settings.set("modbus_host", "192.0.2.20")
+    settings.set("smart_meter", 1)
+    settings.set("shadow_mode", 1)
+    settings.set("power_probe", 1)
+    assert settings.request_restart.call_count == 4
 
 
 def test_numeric_and_invalid_log_levels():
     assert config._resolve_log_level("30") == logging.WARNING
     assert config._resolve_log_level("nonsense") == logging.INFO
+
+
+def test_async_timezone_is_read_only_and_only_first_reply_counts():
+    settings = HuaweiSUN2000Settings()
+    settings.dbus_conn = Mock()
+    pending = settings.request_timezone()
+    assert not pending.done()
+    args = settings.dbus_conn.call_async.call_args.args
+    assert args[:4] == (
+        "com.victronenergy.settings",
+        "/Settings/System/TimeZone",
+        "com.victronenergy.BusItem",
+        "GetValue",
+    )
+    args[-2]("Europe/Kyiv")
+    args[-1](TimeoutError("late failure"))
+    assert pending.result().key == "Europe/Kyiv"
+    settings.dbus_conn.get_object.assert_not_called()
+    second = settings.request_timezone()
+    settings.dbus_conn.call_async.call_args.args[-1](TimeoutError())
+    assert second.result() is None
+    settings.dbus_conn.call_async.side_effect = OSError("no bus")
+    assert settings.request_timezone().result() is None
+
+
+def test_standalone_settings_do_not_exit_the_host_process():
+    settings = HuaweiSUN2000Settings()
+    settings.set("modbus_host", "unit.invalid")
+    assert settings.get("modbus_host") == "unit.invalid"

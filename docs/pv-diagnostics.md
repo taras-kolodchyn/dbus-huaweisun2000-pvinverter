@@ -61,4 +61,4 @@ Each trend requires at least 900 seconds of observations on each of three consec
 
 ## Local history
 
-The three-day aggregates and transition history use a separate atomic checkpoint at `/data/dbus-huaweisun2000-health.json`, keyed by serial number, Modbus unit, timezone and configuration. Unknown serial numbers use memory only. Day changes and alarm transitions trigger a checkpoint. Other changes can lose up to five minutes on an abrupt restart. A restart never joins loss estimates across an unobserved interval. Invalid history is ignored. Neither the Smart Meter history nor the recording file is used.
+The three-day aggregates and transition history use a separate checkpoint at `/data/dbus-huaweisun2000-health.json`, keyed by serial number, Modbus unit, timezone and configuration. Unknown serial numbers use memory only. Day changes and alarm transitions queue a checkpoint. Other changes normally wait up to five minutes before queuing. A restart can lose changes still in memory and never joins loss estimates across an unobserved interval. See [history recovery and storage diagnostics](history-storage.md) for details of the mirror and write retries.

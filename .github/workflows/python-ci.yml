@@ -100,6 +100,10 @@ jobs:
                 f"Reviewed equivalents: {result['reviewed']}. Unreviewed: {result['unreviewed']}.")
           PY
 
+      - name: Simulate 30 days of polling with 10,000 failures
+        shell: bash
+        run: python -IB tests/soak_monitoring.py | tee monitoring-soak.json
+
       - name: Install/uninstall smoke test
         if: ${{ !env.ACT }}
         shell: bash
@@ -133,6 +137,7 @@ jobs:
             coverage.json
             previous-coverage.json
             mutations.json
+            monitoring-soak.json
             pip-audit.json
             ci-artifacts/
           if-no-files-found: ignore
@@ -143,8 +148,20 @@ jobs:
           test -f README.md
           test -f LICENSE
 
+  monitoring:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Exercise GLib, D-Bus and the read-only Modbus stack
+        if: ${{ !env.ACT }}
+        run: bash ci/monitoring.sh --pull
+
   release:
-    needs: ci
+    needs: [ci, monitoring]
     if: startsWith(github.ref, 'refs/tags/v')
     permissions:
       contents: write

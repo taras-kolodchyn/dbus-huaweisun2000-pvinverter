@@ -31,6 +31,7 @@ The monitoring driver sends no power commands to Huawei.
 - [Status codes and communication failures](inverter-status.md)
 - [Smart Meter modes, displays and D-Bus paths](smart-meter.md)
 - [PV strings, alarm history and monitoring thresholds](pv-diagnostics.md)
+- [History recovery and storage diagnostics](history-storage.md)
 - [Shadow Mode and Victron sources](shadow-mode.md)
 - [Capture, replay and daily comparisons](shadow-replay.md)
 - [Read-only power probe and local HTML preview](power-diagnostics.md)

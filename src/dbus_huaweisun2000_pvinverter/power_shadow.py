@@ -4,7 +4,14 @@ from collections.abc import Callable
 from typing import TypeGuard
 
 from .telemetry import Row
-from .samples import Fields, MeterSample, PVSample, meter_state, number, UnixSeconds
+from .samples import (
+    Fields,
+    MeterSnapshot,
+    InverterSnapshot,
+    meter_state,
+    number,
+    UnixSeconds,
+)
 from .power_limiter import PowerLimiter
 
 ROOT = "/Diagnostics/Shadow/"
@@ -65,11 +72,11 @@ def _time_issue(source: str, stamp: object, now: float) -> str:
 
 def meter_only(meter: Fields) -> Row:
     """Estimate site export pressure without assuming any available PV."""
-    reading = MeterSample.parse(meter)
+    reading = MeterSnapshot.parse(meter)
     return empty(reading) if isinstance(reading, str) else _meter_row(reading)
 
 
-def _meter_row(reading: MeterSample) -> Row:
+def _meter_row(reading: MeterSnapshot) -> Row:
     phases = reading.phases_w
     worst = min(phases)
     result = empty("meter-only")
@@ -86,7 +93,7 @@ def _meter_row(reading: MeterSample) -> Row:
 
 
 def pv_problem(pv: Fields | None, pv_time: float, now: float) -> str | None:
-    reading = PVSample.parse(pv, pv_time)
+    reading = InverterSnapshot.parse(pv, pv_time)
     if isinstance(reading, str):
         return reading
     return None if _fresh(reading.started, now) else "stale"
@@ -125,7 +132,7 @@ class PowerShadow:
 
         if meter is not None and meter.get("State") != "online":
             return self.reset(meter_state(meter))
-        reading = PVSample.parse(pv, pv_time)
+        reading = InverterSnapshot.parse(pv, pv_time)
         if isinstance(reading, str):
             return self.reset(reading)
         if not _fresh(reading.started, now):
@@ -141,7 +148,7 @@ class PowerShadow:
 
     def _pair(
         self,
-        pv: PVSample,
+        pv: InverterSnapshot,
         meter: Fields,
         stamp: object,
         now: float,
@@ -156,12 +163,12 @@ class PowerShadow:
             return stale("pv-not-advanced")
         if abs(stamp - pv_time) > MAX_SKEW:
             return stale("pair-skew")
-        reading = MeterSample.parse(meter)
+        reading = MeterSnapshot.parse(meter)
         if isinstance(reading, str):
             return self.reset(reading)
         return self._estimate(pv, reading)
 
-    def _estimate(self, pv: PVSample, meter: MeterSample) -> Row:
+    def _estimate(self, pv: InverterSnapshot, meter: MeterSnapshot) -> Row:
         generation, maximum = pv.generation_w, pv.rated_w
         pv_time, stamp = pv.started, meter.timestamp
         result = _meter_row(meter)

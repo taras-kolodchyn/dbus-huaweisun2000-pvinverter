@@ -9,6 +9,9 @@ from types import MappingProxyType
 from typing import NamedTuple, NewType, TypeGuard
 
 Watts = NewType("Watts", float)
+WholeWatts = NewType("WholeWatts", int)
+Volts = NewType("Volts", float)
+Amperes = NewType("Amperes", float)
 Percent = NewType("Percent", float)
 Seconds = NewType("Seconds", float)
 UnixSeconds = NewType("UnixSeconds", float)
@@ -47,14 +50,14 @@ def pv_output(pv: Fields) -> tuple[Watts, int] | None:
 
 
 @dataclass(frozen=True, slots=True)
-class PVSample:
+class InverterSnapshot:
     generation_w: Watts
-    rated_w: int
+    rated_w: WholeWatts
     status: int
     started: UnixSeconds
 
     @classmethod
-    def parse(cls, pv: Fields | None, started: float) -> PVSample | str:
+    def parse(cls, pv: Fields | None, started: float) -> InverterSnapshot | str:
         if not pv:
             return "inverter-offline"
         if pv.get("/Ac/NumberOfPhases") != 3:
@@ -68,7 +71,7 @@ class PVSample:
         status = pv.get("/Diagnostics/DeviceStatus")
         if not is_power(status) or status not in (512, 513):
             return "inverter-unavailable"
-        return cls(generation, maximum, int(status), UnixSeconds(started))
+        return cls(generation, WholeWatts(maximum), int(status), UnixSeconds(started))
 
 
 def meter_state(row: Fields) -> str:
@@ -77,7 +80,7 @@ def meter_state(row: Fields) -> str:
 
 
 @dataclass(frozen=True, slots=True)
-class MeterSample:
+class MeterSnapshot:
     """Everything downstream uses the Victron import-positive convention."""
 
     grid_w: Watts
@@ -85,7 +88,7 @@ class MeterSample:
     timestamp: UnixSeconds
 
     @classmethod
-    def parse(cls, row: Fields) -> MeterSample | str:
+    def parse(cls, row: Fields) -> MeterSnapshot | str:
         state = meter_state(row)
         if state != "online":
             return state
@@ -163,11 +166,43 @@ class GXSnapshot(NamedTuple):
 
 
 @dataclass(frozen=True, slots=True)
-class PowerDecision:
+class BatterySnapshot:
+    """Contemporaneous battery and charging limits, including both MPPTs."""
+
+    soc: Percent
+    voltage: Volts
+    bms_a: Amperes
+    vebus_a: Amperes
+    solar_w: Watts
+
+    @property
+    def bms_w(self) -> Watts:
+        return Watts(self.voltage * self.bms_a)
+
+    def remaining(self) -> WholeWatts:
+        if self.soc == 100.0:
+            return WholeWatts(0)
+        vebus_w = self.voltage * self.vebus_a
+        return WholeWatts(int(max(0, min(self.bms_w - self.solar_w, vebus_w))))
+
+
+@dataclass(frozen=True, slots=True)
+class GridSnapshot:
+    """Validated inputs for one ESS decision, in Victron's sign convention."""
+
+    pair: GridPair
+    battery: BatterySnapshot
+    battery_w: Watts
+    setpoint_w: Watts
+    per_phase: bool
+
+
+@dataclass(frozen=True, slots=True)
+class PowerLimitDecision:
     state: str
     reason: str
-    target_w: int
-    limit_w: int
+    target_w: WholeWatts
+    limit_w: WholeWatts
     limiter_reason: str
     reduction_w: Watts
 

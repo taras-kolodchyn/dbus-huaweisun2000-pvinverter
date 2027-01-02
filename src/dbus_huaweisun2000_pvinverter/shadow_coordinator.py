@@ -80,11 +80,16 @@ class ShadowCoordinator:
             self.victron = victron_shadow.VictronShadow()
         self.refresh()
 
-    def expire(self, pv_lost: bool) -> None:
+    def expire(self, pv_lost: bool, failed_pv: PVObservation | None = None) -> None:
         # Clear holds even if publishing fails. Only a new pair can restore them.
-        row = self.model.reset("stale")
-        row["PairIssue"] = "pv-expired" if pv_lost else "pair-expired"
-        self.victron.expire(pv_lost)
+        if failed_pv is not None:
+            problem, row = self._estimate(failed_pv, None)
+            self.victron.observe(failed_pv.start, None, problem, row)
+            assert row is not None
+        else:
+            row = self.model.reset("stale")
+            row["PairIssue"] = "pv-expired" if pv_lost else "pair-expired"
+            self.victron.expire(pv_lost)
         try:
             self._publish_shadow(row)
         finally:

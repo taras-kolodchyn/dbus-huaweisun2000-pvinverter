@@ -180,14 +180,11 @@ def test_ambiguous_or_invalid_string_configuration_is_rejected(group):
 def test_file_requires_explicit_opt_in_and_keeps_unknown_identity_in_memory(
     tmp_path, monkeypatch
 ):
-    from types import SimpleNamespace
-
     mod = module()
     profile = tmp_path / "config.json"
     monkeypatch.setattr(mod, "CONFIG", profile)
     monkeypatch.setattr(mod, "HISTORY", tmp_path / "history.json")
-    settings = SimpleNamespace(get_meter_timezone=lambda: UTC, get=lambda key: 1)
-    assert mod.configured(settings, "M3") is None
+    assert mod.configured("M3", 1, UTC) is None
     for invalid in (
         {"alarms": "false"},
         {"groups": [GROUP, GROUP]},
@@ -195,14 +192,14 @@ def test_file_requires_explicit_opt_in_and_keeps_unknown_identity_in_memory(
         [],
     ):
         profile.write_text(json.dumps(invalid))
-        assert mod.configured(settings, "M3") is None
+        assert mod.configured("M3", 1, UTC) is None
     profile.write_text("{}")
-    instance = mod.configured(settings, "unknown")
+    instance = mod.configured("unknown", 1, UTC)
     assert not instance.alarms
     assert instance.update(reading(0), NOON)["Strings/1/State"] == "unassigned"
     assert not mod.HISTORY.exists()
     profile.write_text(json.dumps(PROFILE))
-    instance = mod.configured(settings, "M3")
+    instance = mod.configured("M3", 1, UTC)
     assert instance.alarms
     instance.update(reading(5), NOON + 5)
     assert mod.HISTORY.exists()
@@ -271,6 +268,9 @@ def test_truncated_history_cannot_restore_a_spurious_temperature_peak(tmp_path):
     p = tmp_path / "log.json"
     monitor(p).update(reading(1, temp=63), NOON)
     saved = json.loads(p.read_text())
+    # Exercise the v1 domain validator in the absence of a usable mirror.
+    saved.pop("crc32")
+    (tmp_path / "log.json.bak").unlink()
     for broken in (
         False,
         [dict(date="2026-02-01", max=600, stats={})],
@@ -307,11 +307,13 @@ def test_transaction_failure_does_not_overwrite_previous_history(tmp_path, monke
     def full(_):
         raise OSError("disk full")
 
-    monkeypatch.setattr(module().os, "fsync", full)
+    monkeypatch.setattr("os.fsync", full)
     row = monitor(p).update(reading(1, temp=55), NOON + 1)
     assert row["Health/TemperatureMaxToday"] == 55
     assert p.read_bytes() == before
-    assert list(tmp_path.iterdir()) == [p]
+    backup = tmp_path / "log.json.bak"
+    assert backup.read_bytes() == before
+    assert set(tmp_path.iterdir()) == {p, backup}
 
 
 def test_profile_requires_group_layout():

@@ -491,3 +491,49 @@ def test_meter_only_expiry_does_not_cancel_island_or_generator_policies():
     )
     model.expire(True)
     assert model.evaluate(107, (107, gx_sample(**island)), 1)["Limit"] is None
+
+
+def test_typed_grid_decision_does_not_depend_on_mutable_dbus_rows():
+    from dataclasses import FrozenInstanceError
+    from dbus_huaweisun2000_pvinverter.samples import (
+        GridPair,
+        GridSnapshot,
+        BatterySnapshot,
+        PowerLimitDecision,
+    )
+    from dbus_huaweisun2000_pvinverter.shadow_targets import (
+        battery_snapshot,
+        grid_snapshot,
+        grid_target,
+    )
+
+    row = gx_sample()
+    row["EssMode"] = "optimized"
+    row["Hub4Mode"] = 2
+    pair = GridPair.parse(
+        dict(
+            State="active",
+            Generation=12000,
+            GridPower=0,
+            **{"L1/GridPower": -1000, "L2/GridPower": 0, "L3/GridPower": 1000},
+        )
+    )
+    battery = battery_snapshot(row)
+    assert isinstance(battery, BatterySnapshot)
+    assert battery.remaining() == 13000 and battery.solar_w == 3000
+    grid = grid_snapshot(row, pair, battery)
+    assert isinstance(grid, GridSnapshot)
+    row.update(GridSetpoint=6000, Voltage=1, BatteryPower=15000)
+    assert grid_target(grid).watts == 8950
+    with pytest.raises(FrozenInstanceError):
+        grid.setpoint_w = 42
+    model, result = ready()
+    assert isinstance(model._decision, PowerLimitDecision)
+    assert result["Limit"] == model._decision.limit_w
+
+
+@pytest.mark.parametrize("key", ["GridSetpoint", "BatteryPower"])
+@pytest.mark.parametrize("invalid", [True, float("nan"), float("inf"), "1"])
+def test_malformed_grid_inputs_never_reach_target_calculation(key, invalid):
+    row = step(VictronShadow(), 100, gx_sample(**{key: invalid}))
+    assert row["Reason"] == "invalid-grid-or-battery-power" and row["Limit"] is None

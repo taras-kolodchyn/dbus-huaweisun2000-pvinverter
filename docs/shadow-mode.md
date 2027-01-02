@@ -38,6 +38,17 @@ The installed service checks elapsed time once a second on the GLib main loop an
 - When a pair expires, `State` becomes `stale` and `PairIssue` becomes `pair-expired`. The meter values, both estimates and the grid estimate from Victron are cleared. Fresh PV alone cannot renew the meter reading. Island and generator calculations can still use fresh PV and GX data.
 - When an in-flight cycle exceeds 12 seconds, the service reports `/Connected = 0` and `pv-expired`. It clears instantaneous PV power, meter data, readiness and Shadow limits. The same applies to missing PV updates when the configured interval is shorter than 12 seconds. An intentional interval of 12 seconds or longer can expire the pair between polls without counting a link failure.
 - The service discards the late reply and clears cached measurements once the worker returns. It uses a single Modbus worker. With a one-second polling interval, consecutive timeouts delay retries by 5, 10, 20 and then 30 seconds. Only fresh data can restore estimates.
+- A previous PV reading may expire while the next request is still within its own deadline. The old values clear immediately on detection. A timely new result can restore them. If the new request also fails, the driver counts one failure for that cycle and applies one backoff step.
+- If publishing the offline status fails, the driver retries on the next watchdog tick or worker completion. This retry uses no Modbus reads. A fresh publication supersedes an older pending invalidation. While D-Bus itself is unavailable, clients can still show the last values they received.
+
+The watchdog also checks whether the worker has finished before its GLib notification arrives. If a notification was delayed, lost or rejected, the watchdog can collect the result once. The same deadline and failure rules apply. A late notification for that result has no effect on the next read.
+
+Two read-only paths on the installed PV service track this behavior. Both reset on restart.
+
+| Path | Meaning |
+| --- | --- |
+| `/Diagnostics/Poll/WatchdogCompletions` | Count of results collected by the watchdog, including expired or failed reads. This can increase when the timer simply runs before an idle callback. |
+| `/Diagnostics/Poll/LastRecoveredStage` | Most recent stage collected this way, one of `pv`, `meter` or `probe`. Initially empty. |
 
 The watchdog requires a running GLib loop. It cannot interrupt a blocked socket or issue an inverter command. If a read never returns, diagnostics stay offline and the service does not open a second connection.
 
