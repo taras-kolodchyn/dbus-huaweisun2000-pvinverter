@@ -457,3 +457,16 @@ def test_gain_rejects_a_text_response_instead_of_coercing_it(monkeypatch):
     monkeypatch.setattr(inverter, "read_raw_value", lambda *a, **kw: "100")
     with pytest.raises(ValueError, match="numeric register"):
         inverter.read(make_register(gain=10))
+
+
+def test_connection_key_tracks_client_endpoint_and_socket_identity(monkeypatch):
+    clients = install_fake_client(monkeypatch)
+    device = inv.Sun2000("lab.invalid", port=1502, modbus_unit=7)
+    client = clients[0]
+    client.socket = first = object()
+    assert device.connection_key == ("lab.invalid", 1502, 7, first)
+    client.port = 502
+    client.socket = second = object()
+    assert device.connection_key == ("lab.invalid", 502, 7, second)
+    client.socket = None
+    assert device.connection_key[-1] is None

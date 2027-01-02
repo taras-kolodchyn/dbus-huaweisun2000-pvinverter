@@ -15,7 +15,7 @@ things smooth.
    ```bash
    black --check .
    flake8 .
-   flake8 --select=C901 --max-complexity=10 src tools ci
+   flake8 --select=C901 --max-complexity=10 src tools ci service/manage.py
    python3.12 -m mypy
    python3.12 tests/integration/check_pymodbus.py
    pytest --maxfail=1 --disable-warnings -q

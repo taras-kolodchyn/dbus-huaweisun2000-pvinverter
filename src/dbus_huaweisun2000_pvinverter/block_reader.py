@@ -92,16 +92,7 @@ class BlockReader:
                 group["end"],
                 err,
             )
-            if cached_values is not None:
-                if group is _PV_INPUT_DATA_RANGE:
-                    self._pv_refresh_failed = True
-                self._log.debug(
-                    "Using cached values for range %s-%s after read failure",
-                    group["start"],
-                    group["end"],
-                )
-                return dict(cached_values)
-            return {}
+            return self._after_failed_read(group, cached_values, err)
 
         values = self._decode_group_payload(
             group,
@@ -110,6 +101,23 @@ class BlockReader:
         )
         self._cache.store(group, values)
         return values
+
+    def _after_failed_read(
+        self, group: ReadGroup, cached_values: Batch | None, err: Exception
+    ) -> Batch:
+        if cached_values is not None:
+            if "/Ac/MaxPower" in group["registers"]:
+                # A missed refresh cannot extend the one-hour rating lease.
+                raise ConnectionError("Expired inverter rating") from err
+            if group is _PV_INPUT_DATA_RANGE:
+                self._pv_refresh_failed = True
+            self._log.debug(
+                "Using cached values for range %s-%s after read failure",
+                group["start"],
+                group["end"],
+            )
+            return dict(cached_values)
+        return {}
 
     @staticmethod
     def _build_group_read_kwargs(

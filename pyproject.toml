@@ -41,5 +41,5 @@ version_scheme = "no-guess-dev"
 [tool.mypy]
 python_version = "3.12"
 strict = true
-files = ["src", "tools", "ci"]
+files = ["src", "tools", "ci", "service/manage.py"]
 mypy_path = "src:tools:typings"

@@ -224,6 +224,8 @@ def gx_services(address):
     add("vebus.test", gx.VEBUS)
     add("solarcharger.a", gx.MPPT, "Mppt1/")
     add("solarcharger.b", gx.MPPT, "Mppt2/")
+    sample["ChargeCurrentLimit"] = 0
+    add("battery.replacement", gx.BATTERY)
     return services, connections
 
 
@@ -345,12 +347,34 @@ def check_shadow(address):
         assert replayed["PerPhase/RampSlowSeconds"] == 20
         assert replayed["DeviceStatus"] == 512
         assert 0 <= time.time() - replayed["LastUpdateTimestamp"] <= 12
+
+        def switch_bms():
+            services[0]["/ActiveBmsService"] = "com.victronenergy.battery.replacement"
+            driver.diagnostics.poll_victron()
+            return False
+
+        GLib.idle_add(switch_bms)
+        wait_for("Limit", None)
+        wait_for("ChargeCurrentLimit", None)
+
+        def read_new_bms():
+            driver.diagnostics.poll_victron()
+            return False
+
+        GLib.idle_add(read_new_bms)
+        wait_for("ChargeCurrentLimit", 0)
+        wait_for("Reason", "need-new-sample")
+        GLib.idle_add(second_poll)
+        wait_for("Reason", "need-two-samples")
+        assert unwrap_dbus_value(gx_limit.GetValue()) is None
+        GLib.idle_add(second_poll)
+        wait_for("Limit", 8950)
         connector.getData = lambda: None
         GLib.idle_add(driver._update)
         wait_for("State", "inverter-lost")
         assert unwrap_dbus_value(gx_limit.GetValue()) is None
         assert unwrap_dbus_value(limit.GetValue()) is None
-        assert reads == [(37100, 39)] * 2
+        assert reads == [(37100, 39)] * 4
     finally:
         loop.quit()
         worker.join(timeout=2)

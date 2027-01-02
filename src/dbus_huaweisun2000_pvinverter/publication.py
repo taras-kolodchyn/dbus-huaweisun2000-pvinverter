@@ -53,6 +53,7 @@ class PVPublisher:
                 paths["/Ac/StatusCode"] = None
             for path in (
                 "/Ac/Power",
+                "/Ac/MaxPower",
                 "/Dc/Power",
                 "/Yield/Power",
                 "/Ac/L1/Power",

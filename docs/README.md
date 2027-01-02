@@ -28,6 +28,7 @@ The following features are under development for v2.0. The stable v1.2.1 package
 does not include the meter, string diagnostics, Shadow Mode or the power probe.
 The monitoring driver sends no power commands to Huawei.
 
+- [Guarded driver updates and recovery](driver-update.md)
 - [Status codes and communication failures](inverter-status.md)
 - [Smart Meter modes, displays and D-Bus paths](smart-meter.md)
 - [PV strings, alarm history and monitoring thresholds](pv-diagnostics.md)

@@ -37,6 +37,8 @@ One [device worker](../src/dbus_huaweisun2000_pvinverter/device_worker.py) handl
    ```bash
    black --check .
    flake8 .
+   flake8 --select=C901 --max-complexity=10 src tools ci service/manage.py
+   python3.12 -m mypy --strict src tools ci service/manage.py
    python3.12 tests/integration/check_pymodbus.py
    pytest --maxfail=1 --disable-warnings -q
    bash ci/monitoring.sh
@@ -53,7 +55,7 @@ One [device worker](../src/dbus_huaweisun2000_pvinverter/device_worker.py) handl
 
 4. See [CONTRIBUTING.md](../CONTRIBUTING.md) for additional guidelines.
 
-The separate [monitoring job](../ci/monitoring.sh) runs four Venus checks with loopback networking only, a read-only repository and temporary storage. The local command requires the pinned image in Docker's cache. Pass `--pull` to fetch the image before starting the containers. The job covers the monitoring stack, the private ESS lab, slow storage with SIGTERM and 1,000 service cycles. See the [controller lab](venus-controller.md) for the optional AArch64 binary test. The standard CI job uses simulated peers and requires no firmware packages. The main CI job also saves the accelerated 30-day run as `monitoring-soak.json`.
+The separate [monitoring job](../ci/monitoring.sh) runs five Venus checks with loopback networking only, a read-only repository and temporary storage. The local command requires the pinned image in Docker's cache. Pass `--pull` to fetch the image before starting the containers. The job covers the monitoring stack, the private ESS lab, slow storage with SIGTERM 1,000 service cycles and a [real svscan test](../tests/integration/check_supervisor.sh) with a two-second shutdown delay. The latter uses a synthetic process and D-Bus replies in disposable filesystems. See [guarded driver updates](driver-update.md) for the recovery protocol. See the [controller lab](venus-controller.md) for the optional AArch64 binary test. The standard CI job uses simulated peers and requires no firmware packages. The main CI job also saves the accelerated 30-day run as `monitoring-soak.json`.
 
 ## Driver coverage and mutation tests
 
@@ -74,13 +76,16 @@ CI shuffles test items using the GitHub run ID. To reproduce an order, pass that
 export PYTHONPATH="$PWD/src:$PWD/tools"
 reports="$(mktemp -d)"
 export COVERAGE_FILE="$reports/coverage"
-python3.12 -m coverage run --branch --source=src,tools -m pytest -q &&
+python3.12 -m coverage run --branch --source=src,tools,service -m pytest -q &&
+python3.12 -m coverage report --include=service/manage.py --precision=2 --fail-under=95 &&
 python3.12 -m coverage json -o "$reports/coverage.json" &&
 python3.12 ci/quality.py "$reports/coverage.json" &&
 python3.12 tools/mutate_driver.py > "$reports/mutations.json"
 ```
 
 [CI](../.github/workflows/python-ci.yml) checks each threshold against unrounded counts from a single run. [The checker](../ci/quality.py) also verifies that the report covers every Python source file in both trees. The summary shows percentage-point changes against the first parent of the PR head or pushed commit when the earlier suite runs successfully. On a PR the current checkout includes GitHub's test merge. An unavailable comparison never bypasses the current thresholds. For local comparisons pass `--previous /path/to/earlier-coverage.json` to the checker.
+
+CI also requires at least 95% combined line and branch coverage of the standalone update helper. [Update tests](../tests/test_driver_update.py) terminate a child process after each script replacement, both package moves and the start of health verification. They restore files from disk and compare their contents with the original installation. A separate Venus test exercises real daemontools with a simulated service and rejects a changed inverter serial.
 
 The [monitoring contract](../tests/monitoring_paths.txt) lists the D-Bus paths, initial Python value types and access flags of the PV service with meter diagnostics, health, Shadow and the power probe enabled. Review any change to this file against the public interface. Separate tests check live transitions and the read-only indicators. The [PyModbus loopback test](../tests/integration/check_pymodbus.py) records the function code of every request and requires FC03 throughout its monitoring scenarios.
 
@@ -131,10 +136,10 @@ Run the type and complexity checks from the repository root with the development
 
 ```bash
 python3.12 -m mypy
-python3.12 -m flake8 --select=C901 --max-complexity=10 src tools ci
+python3.12 -m flake8 --select=C901 --max-complexity=10 src tools ci service/manage.py
 ```
 
-The [mypy configuration](../pyproject.toml) checks `src/`, `tools/` and `ci/` in strict mode for Python 3.12. The [local stubs](../typings/) describe the subset of PyModbus, D-Bus, GLib and Victron APIs used here. They are for static analysis only and stay outside the driver package. Keep runtime validation for dynamic D-Bus values and recorded JSON. Run the private Venus integration checks when changing the platform bindings.
+The [mypy configuration](../pyproject.toml) checks `src/`, `tools/`, `ci/` and `service/manage.py` in strict mode for Python 3.12. The [local stubs](../typings/) describe the subset of PyModbus, D-Bus, GLib and Victron APIs used here. They are for static analysis only and stay outside the driver package. Keep runtime validation for dynamic D-Bus values and recorded JSON. Run the private Venus integration checks when changing the platform bindings.
 
 ## Docker playground
 

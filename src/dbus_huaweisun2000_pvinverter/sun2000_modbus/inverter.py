@@ -29,6 +29,7 @@ from . import datatypes
 
 Value = datatypes.Value
 Retry = tuple[int, float]
+ConnectionKey = tuple[str, int, int, object]
 
 
 class Response(Protocol):
@@ -126,6 +127,12 @@ class Sun2000:
         self.retry_delay = retry_delay
         self._host = host
         self._port = port
+
+    @property
+    def connection_key(self) -> ConnectionKey:
+        """Keep the actual socket object, even if a library retry reuses its fd."""
+        client = self.inverter
+        return client.host, client.port, self.modbus_unit, client.socket
 
     @staticmethod
     def _is_fast_retry_error(error: object) -> bool:

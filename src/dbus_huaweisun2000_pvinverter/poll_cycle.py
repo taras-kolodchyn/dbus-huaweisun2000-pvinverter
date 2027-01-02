@@ -153,12 +153,15 @@ class PollCoordinator:
         else:
             self._pending = None
 
-    def _retry(self) -> None:
+    def _reset_readers(self) -> None:
         # Only called when no worker owns these caches.
         if self.probe is not None:
             self.probe.reset()
         if self.meter is not None:
             self.meter.reset()
+
+    def _retry(self) -> None:
+        self._reset_readers()
         self._complete(None)
         self.schedule(self.publisher.state.delay_ms)
 
@@ -216,6 +219,10 @@ class PollCoordinator:
             sample = result()
             if sample is None:
                 raise RuntimeError("Modbus returned no data")
+            if getattr(self.connector, "session_restored", False):
+                # No stale meter, partial probe or held decision may cross sockets.
+                self._reset_readers()
+                self.on_expire(Invalidation(Expiry.CYCLE))
             latency = round((time.monotonic() - start) * 1000, 1)
             state = self.publisher.publish(sample, latency)
         except Exception as error:

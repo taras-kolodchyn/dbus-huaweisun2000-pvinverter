@@ -13,14 +13,25 @@ set -euo pipefail
 export DEBIAN_FRONTEND=noninteractive
 
 apt-get update >/dev/null
-apt-get install -y bash coreutils findutils grep procps psmisc sed >/dev/null
+apt-get install -y bash coreutils findutils grep python3 sed >/dev/null
 
+mkdir -p /usr/local/bin
 cat >/usr/local/bin/svc <<'EOF'
 #!/bin/sh
 printf "%s\n" "$*" >> /tmp/svc.log
-exit 0
+echo "$1" > /tmp/svc.state
 EOF
-chmod +x /usr/local/bin/svc
+cat >/usr/local/bin/svstat <<'EOF'
+#!/bin/sh
+if [ -f /tmp/unknown ]; then
+    echo "cannot read status"
+elif [ "$(cat /tmp/svc.state)" = "-d" ]; then
+    echo "$1: down 2 seconds"
+else
+    echo "$1: up (pid 42) 3 seconds"
+fi
+EOF
+chmod +x /usr/local/bin/svc /usr/local/bin/svstat
 
 cat >/usr/local/bin/dbus <<'EOF'
 #!/bin/sh
@@ -121,7 +132,20 @@ fi
 test -L /service/dbus-huaweisun2000-pvinverter
 test "$(readlink /service/dbus-huaweisun2000-pvinverter)" = "/data/dbus-huaweisun2000-pvinverter/service"
 
+touch /tmp/unknown
+if sh uninstall.sh; then
+    echo "Removed service without confirming shutdown" >&2
+    exit 1
+fi
+test -L /service/dbus-huaweisun2000-pvinverter
+grep -qxF "sh /data/dbus-huaweisun2000-pvinverter/install.sh" /data/rc.local
+rm /tmp/unknown
 : >/tmp/svc.log
+sh restart.sh
+grep -qxF -- "-d /service/dbus-huaweisun2000-pvinverter" /tmp/svc.log
+grep -qxF -- "-u /service/dbus-huaweisun2000-pvinverter" /tmp/svc.log
+sh install.sh
+test "$(grep -cF 'sh /data/dbus-huaweisun2000-pvinverter/install.sh' /data/rc.local)" = 1
 (cd / && sh /data/dbus-huaweisun2000-pvinverter/uninstall.sh)
 
 test ! -e /service/dbus-huaweisun2000-pvinverter

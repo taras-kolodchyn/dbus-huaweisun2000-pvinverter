@@ -1,5 +1,6 @@
 import logging
 import os
+import struct
 
 from pymodbus.datastore import ModbusServerContext, ModbusSlaveContext
 from pymodbus.datastore import ModbusSequentialDataBlock
@@ -25,7 +26,17 @@ def encode_u32(value):
     return [(value >> 16) & 0xFFFF, value & 0xFFFF]
 
 
+def encode_text(text, count):
+    payload = text.encode("ascii").ljust(2 * count, b"\0")
+    return list(struct.unpack(f">{count}H", payload))
+
+
 block = ModbusSequentialDataBlock(0, [0] * 40000)
+
+# Keep identity stable across discovery and subsequent TCP connections.
+block.setValues(30000, encode_text("SUN2000-10KTL-M1", 15))
+block.setValues(30015, encode_text("LAB-PV-0001", 10))
+block.setValues(30035, encode_text("LAB-V1", 15))
 
 block.setValues(32069, [encode_u16(2300)])
 block.setValues(32070, [encode_u16(2310)])

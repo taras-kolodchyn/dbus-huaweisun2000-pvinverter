@@ -6,7 +6,7 @@ from contextlib import ExitStack
 import logging
 from typing import TYPE_CHECKING
 
-from . import config
+from . import config, device_identity
 from .connector_modbus import ModbusDataCollector2000Delux
 from .telemetry import Row
 from .device_worker import DeviceWorker
@@ -65,10 +65,12 @@ def discover(
         data = run.wait_for(pending, "Huawei discovery")
         if run.stopping:
             break
-        if data is not None:
+        if data is not None and device_identity.known(
+            data.get("SN"), data.get("Model")
+        ):
             modbus.set_phase_type(data.get("PhaseType"))
             return modbus, data, worker
         delay = min(10.0, run.startup_remaining())
-        LOG.error("Missing static Modbus data, retrying in %.1f seconds", delay)
+        LOG.error("Missing Modbus identity, retrying in %.1f seconds", delay)
         run.run(max(1, int(delay * 1000)))
     return None
