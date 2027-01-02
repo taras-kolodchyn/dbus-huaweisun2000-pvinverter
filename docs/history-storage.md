@@ -6,7 +6,7 @@ The [Smart Meter](smart-meter.md) and [PV diagnostics](pv-diagnostics.md) keep s
 
 ## Restart and recovery
 
-At startup the driver reads each enabled history synchronously. It limits each file to 256 KiB and checks the format, values and device identity before using the data. New snapshots carry a CRC32 checksum for accidental corruption. Existing version 1 files without a checksum remain readable.
+After discovering the inverter, the driver reads the enabled histories in sequence on the device worker. GLib continues to handle signals and settings changes. The PV service registers only after this step completes. The driver limits each file to 256 KiB and checks the format, values and device identity before using the data. New snapshots carry a CRC32 checksum for accidental corruption. Existing version 1 files without a checksum remain readable.
 
 If the main file is missing or unreadable, the driver checks the adjacent `.bak` file. A valid, matching copy restores the in-memory state and queues a repair. A different source in the main file starts a new history without consulting an older mirror. With no usable copy the driver starts with empty history. Check the driver log for rejected files and recovery messages.
 
@@ -33,4 +33,6 @@ If `Failures` keeps rising, check free space and write access on `/data`. After 
 
 ## Shutdown
 
-On SIGTERM or SIGINT the service stops dispatching polls and late replies. It waits for an active Modbus read to return, then gives the writer up to two seconds to finish pending work, bypassing retry delays. A failed final save or timeout produces a log entry. The two-second limit applies only to the writer. The driver then disconnects Modbus, removes GLib sources and closes the settings bus. An uncaught failure in a managed callback leaves the main loop and the process exits with status 1.
+SIGTERM, SIGINT and settings changes that require a restart follow the same shutdown path. The service stops dispatching polls, ignores late replies and cancels queued work. The device worker owns the connection through its final disconnect. The main thread waits up to five seconds for that worker. If a library call is still blocked, the driver logs a timeout and allows the process to exit. Only the worker can close the live socket while the process runs.
+
+The writer then gets up to two seconds to finish pending work, bypassing retry delays. A failed final save or timeout produces a log entry. These two waits have separate budgets. The driver removes GLib sources and closes the settings bus. An uncaught failure in a managed callback leaves the main loop and the process exits with status 1.

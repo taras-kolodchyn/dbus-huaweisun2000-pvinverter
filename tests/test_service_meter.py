@@ -13,9 +13,10 @@ from driver_lab.service import (
 )
 
 
+@pytest.mark.parametrize("preloaded", [False, True])
 @pytest.mark.parametrize("shadow_mode", [0, 1])
 def test_indicator_service_reuses_samples_and_has_no_writable_paths(
-    tmp_path, monkeypatch, shadow_mode
+    tmp_path, monkeypatch, shadow_mode, preloaded
 ):
     monkeypatch.setattr(
         "dbus_huaweisun2000_pvinverter.diagnostics.STATE_FILE", tmp_path / "meter.json"
@@ -54,14 +55,20 @@ def test_indicator_service_reuses_samples_and_has_no_writable_paths(
     connector.invSun2000 = types.SimpleNamespace(read_range=read)
     pv_name = "com.victronenergy.pvinverter.sun2000"
     ui_name = "com.victronenergy.switch.huawei_smart_meter"
+    from dbus_huaweisun2000_pvinverter.meter_energy import MeterEnergy
+
+    energy = MeterEnergy(tmp_path / "meter.json") if preloaded else None
     svc = m.DbusSun2000Service(
         pv_name,
         settings,
         m._build_dbus_paths(),
         connector,
         service_factory=create_service,
+        energy=energy,
         timeout_add=SpyTimeout().add,
     )
+    if preloaded:
+        settings.get_meter_timezone.assert_not_called()
     assert set(services) == {pv_name, ui_name}
     ui = services[ui_name]
     assert ui.registered and ui.bus is settings.dbus_conn

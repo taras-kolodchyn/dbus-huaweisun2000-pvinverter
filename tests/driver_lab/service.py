@@ -12,6 +12,13 @@ class FakeSettingsForService:
             "update_time_ms": 1000,
         }
 
+    def request_timezone(self):
+        from concurrent.futures import Future
+
+        result = Future()
+        result.set_result(None)
+        return result
+
     def get_vrm_instance(self):
         return 123
 

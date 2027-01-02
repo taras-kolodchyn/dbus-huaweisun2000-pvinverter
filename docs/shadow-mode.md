@@ -41,6 +41,15 @@ The installed service checks elapsed time once a second on the GLib main loop an
 - A previous PV reading may expire while the next request is still within its own deadline. The old values clear immediately on detection. A timely new result can restore them. If the new request also fails, the driver counts one failure for that cycle and applies one backoff step.
 - If publishing the offline status fails, the driver retries on the next watchdog tick or worker completion. This retry uses no Modbus reads. A fresh publication supersedes an older pending invalidation. While D-Bus itself is unavailable, clients can still show the last values they received.
 
+The watchdog also checks whether the worker has finished before its GLib notification arrives. If a notification was delayed, lost or rejected, the watchdog can collect the result once. The same deadline and failure rules apply. A late notification for that result has no effect on the next read.
+
+Two read-only paths on the installed PV service track this behavior. Both reset on restart.
+
+| Path | Meaning |
+| --- | --- |
+| `/Diagnostics/Poll/WatchdogCompletions` | Count of results collected by the watchdog, including expired or failed reads. This can increase when the timer simply runs before an idle callback. |
+| `/Diagnostics/Poll/LastRecoveredStage` | Most recent stage collected this way, one of `pv`, `meter` or `probe`. Initially empty. |
+
 The watchdog requires a running GLib loop. It cannot interrupt a blocked socket or issue an inverter command. If a read never returns, diagnostics stay offline and the service does not open a second connection.
 
 ## Victron source and battery diagnostics

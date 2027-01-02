@@ -9,7 +9,6 @@ import os
 import sys
 import time
 from collections.abc import Callable, Mapping
-from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
 from typing import Any
 
@@ -18,7 +17,9 @@ from dbus.mainloop.glib import DBusGMainLoop
 
 from . import bootstrap, config, lifecycle, pv_diagnostics
 from .connector_modbus import ModbusDataCollector2000Delux
-from .diagnostics import Diagnostics
+from .diagnostics import Diagnostics, load_meter
+from .meter_energy import MeterEnergy
+from .device_worker import Reader
 from .history_writer import HistoryWriter
 from .service_paths import (
     add_identity,
@@ -84,9 +85,10 @@ class DbusSun2000Service:
         *,
         service_factory: Callable[..., VeDbusService] = VeDbusService,
         timeout_add: Callable[[int, Callable[[], bool]], object] = GLib.timeout_add,
-        read_executor: ThreadPoolExecutor | None = None,
+        read_executor: Reader | None = None,
         monitor: pv_diagnostics.Monitor | None = None,
         writer: HistoryWriter | None = None,
+        energy: MeterEnergy | None = None,
         post: Callable[[Callable[[], None]], None] | None = None,
     ) -> None:
         self._dbusservice = service_factory(servicename, register=False)
@@ -116,7 +118,7 @@ class DbusSun2000Service:
         )
         self._dbusservice.register()
         if settings.get("smart_meter") == config.SMART_METER_INDICATORS:
-            diag.start_indicators(service_factory, serialnumber)
+            diag.start_indicators(service_factory, serialnumber, energy)
 
         self._cycle = PollCoordinator(
             data_connector,
@@ -145,7 +147,9 @@ class DbusSun2000Service:
         lag = max(0.0, now - self._last_tick - 1)
         self._last_tick = now
         self._cycle.watchdog()
-        self.diagnostics.storage_tick(round(lag * 1000, 1))
+        self.diagnostics.storage_tick(
+            round(lag * 1000, 1), self._cycle.recovered, self._cycle.last_recovery
+        )
         return True
 
     def _schedule_next_update(self, delay_ms: int) -> None:
@@ -207,14 +211,12 @@ def main() -> None:
             settings = HuaweiSUN2000Settings()
             stack.callback(settings.dbus_conn.close)
             run = stack.enter_context(lifecycle.Lifecycle())
+            settings.request_restart = run.request_stop
+            writer = stack.enter_context(HistoryWriter())
             found = bootstrap.discover(settings, run, stack)
             if found is None:
                 return
-            modbus, staticdata = found
-            writer = stack.enter_context(HistoryWriter())
-            reads = stack.enter_context(
-                ThreadPoolExecutor(max_workers=1, thread_name_prefix="modbus")
-            )
+            modbus, staticdata, reads = found
             _serve(settings, modbus, staticdata, reads, run, writer)
     except Exception:
         LOG.exception("Error in main loop")
@@ -225,10 +227,29 @@ def _serve(
     settings: HuaweiSUN2000Settings,
     modbus: ModbusDataCollector2000Delux,
     staticdata: Sample,
-    reads: ThreadPoolExecutor,
+    reads: Reader,
     run: lifecycle.Lifecycle,
     writer: HistoryWriter,
 ) -> None:
+    # Keep all settings and D-Bus calls on GLib. Pass only captured values
+    # to the reader, which is idle between identity discovery and polling.
+    serial = staticdata["SN"]
+    zone = run.wait_for(settings.request_timezone(), "GX time zone", timeout=3)
+    if run.stopping:
+        return
+    unit = settings.get("modbus_unit")
+    host = settings.get("modbus_host")
+    meter = settings.get("smart_meter") == config.SMART_METER_INDICATORS
+
+    def restore() -> tuple[pv_diagnostics.Monitor | None, MeterEnergy | None]:
+        health = pv_diagnostics.configured(serial, unit, zone, writer=writer)
+        energy = load_meter(serial, host, unit, zone, writer) if meter else None
+        return health, energy
+
+    histories = run.wait_for(reads.submit(restore), "history restore")
+    if histories is None:
+        return
+    monitor, energy = histories
     logging.info("Starting up")
     dbuspath = _build_dbus_paths()
     DbusSun2000Service(
@@ -245,7 +266,8 @@ def _serve(
         phase_type=staticdata.get("PhaseType", "Unknown"),
         data_connector=modbus,
         read_executor=reads,
-        monitor=pv_diagnostics.configured(settings, staticdata["SN"], writer=writer),
+        monitor=monitor,
+        energy=energy,
         writer=writer,
         timeout_add=run.timer,
         post=run.post,

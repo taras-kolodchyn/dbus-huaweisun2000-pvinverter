@@ -310,3 +310,35 @@ def test_signed_low_sentinel_is_invalid_even_for_matching_phases():
     from dbus_huaweisun2000_pvinverter.power_shadow import meter_only
 
     assert meter_only(meter(100, (-2147483648, 0, 0)))["State"] == "invalid-meter"
+
+
+def test_typed_huawei_measurements_freeze_phase_signs_and_units():
+    from dataclasses import FrozenInstanceError
+    from dbus_huaweisun2000_pvinverter.samples import InverterSnapshot, MeterSnapshot
+
+    raw_pv, raw_meter = pv(), meter(220, (50, -200, 50))
+    inverter = InverterSnapshot.parse(raw_pv, 219)
+    grid = MeterSnapshot.parse(raw_meter)
+    raw_meter["Power"] = 1500
+    raw_pv["/Ac/Power"] = 120
+    assert inverter.generation_w == 12000 and inverter.started == 219
+    assert grid.grid_w == 100 and grid.phases_w == (-50, 200, -50)
+    with pytest.raises(FrozenInstanceError):
+        grid.grid_w = 50
+
+
+@pytest.mark.parametrize(
+    "soc,bms,ve,solar,expected",
+    [
+        (100, 80, 100, 1000, 0),
+        (90, 80, 100, 1000, 3000),
+        (90, 80, 20, 1000, 1000),
+        (90, 80, 100, 5000, 0),
+    ],
+)
+def test_battery_snapshot_subtracts_dc_solar_once(soc, bms, ve, solar, expected):
+    from dbus_huaweisun2000_pvinverter.samples import BatterySnapshot
+
+    limits = BatterySnapshot(soc, 50, bms, ve, solar)
+    assert limits.bms_w == 4000
+    assert limits.remaining() == expected

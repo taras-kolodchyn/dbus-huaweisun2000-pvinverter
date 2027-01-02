@@ -1,8 +1,7 @@
 """Venus service worker behavior."""
 
 import types
-from contextlib import nullcontext
-from unittest.mock import Mock
+from unittest.mock import MagicMock, Mock
 import pytest
 from driver_lab.bus import FakeDBus
 from driver_lab.service import (
@@ -191,11 +190,15 @@ def test_main_loop_failure_releases_worker_and_logs_the_original_error(
     settings = FakeSettingsForService()
     settings.dbus_conn = Mock()
     monkeypatch.setattr(m, "HuaweiSUN2000Settings", lambda: settings)
-    monkeypatch.setattr(m.lifecycle, "Lifecycle", nullcontext)
+    monkeypatch.setattr(m.lifecycle, "Lifecycle", MagicMock())
     monkeypatch.setattr(
         m.bootstrap,
         "discover",
-        lambda settings, run, stack: (FakeConnectorForService(), {}),
+        lambda settings, run, stack: (
+            FakeConnectorForService(),
+            {},
+            stack.enter_context(m.bootstrap.DeviceWorker(Mock())),
+        ),
     )
     monkeypatch.setattr(m, "_serve", fail_loop)
     with pytest.raises(SystemExit) as status:

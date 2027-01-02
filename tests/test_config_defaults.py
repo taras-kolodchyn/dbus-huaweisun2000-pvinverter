@@ -167,38 +167,53 @@ def test_reject_invalid_indicator_instance(assignment):
         settings.get_indicator_instance()
 
 
-def test_runtime_mutable_settings_do_not_request_restart(monkeypatch):
+def test_runtime_mutable_settings_do_not_request_restart():
     settings = HuaweiSUN2000Settings()
-    exit_calls = []
-
-    monkeypatch.setattr(
-        settings_module.sys, "exit", lambda code=0: exit_calls.append(code)
-    )
-
+    settings.request_restart = Mock()
     settings.set("position", 2)
     settings.set("custom_name", "Huawei Runtime")
+    settings.request_restart.assert_not_called()
 
-    assert exit_calls == []
 
-
-def test_connection_settings_still_request_restart(monkeypatch):
+def test_connection_settings_still_request_restart():
     settings = HuaweiSUN2000Settings()
-
-    def _raise_exit(code=0):
-        raise SystemExit(code)
-
-    monkeypatch.setattr(settings_module.sys, "exit", _raise_exit)
-
-    with pytest.raises(SystemExit):
-        settings.set("modbus_host", "192.0.2.20")
-    with pytest.raises(SystemExit):
-        settings.set("smart_meter", 1)
-    with pytest.raises(SystemExit):
-        settings.set("shadow_mode", 1)
-    with pytest.raises(SystemExit):
-        settings.set("power_probe", 1)
+    settings.request_restart = Mock()
+    settings.set("modbus_host", "192.0.2.20")
+    settings.set("smart_meter", 1)
+    settings.set("shadow_mode", 1)
+    settings.set("power_probe", 1)
+    assert settings.request_restart.call_count == 4
 
 
 def test_numeric_and_invalid_log_levels():
     assert config._resolve_log_level("30") == logging.WARNING
     assert config._resolve_log_level("nonsense") == logging.INFO
+
+
+def test_async_timezone_is_read_only_and_only_first_reply_counts():
+    settings = HuaweiSUN2000Settings()
+    settings.dbus_conn = Mock()
+    pending = settings.request_timezone()
+    assert not pending.done()
+    args = settings.dbus_conn.call_async.call_args.args
+    assert args[:4] == (
+        "com.victronenergy.settings",
+        "/Settings/System/TimeZone",
+        "com.victronenergy.BusItem",
+        "GetValue",
+    )
+    args[-2]("Europe/Kyiv")
+    args[-1](TimeoutError("late failure"))
+    assert pending.result().key == "Europe/Kyiv"
+    settings.dbus_conn.get_object.assert_not_called()
+    second = settings.request_timezone()
+    settings.dbus_conn.call_async.call_args.args[-1](TimeoutError())
+    assert second.result() is None
+    settings.dbus_conn.call_async.side_effect = OSError("no bus")
+    assert settings.request_timezone().result() is None
+
+
+def test_standalone_settings_do_not_exit_the_host_process():
+    settings = HuaweiSUN2000Settings()
+    settings.set("modbus_host", "unit.invalid")
+    assert settings.get("modbus_host") == "unit.invalid"

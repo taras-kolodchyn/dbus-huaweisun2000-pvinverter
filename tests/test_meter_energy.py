@@ -266,3 +266,37 @@ def test_openings_must_be_a_list_of_integer_counters(tmp_path, rows):
     path = tmp_path / "history"
     path.write_text(json.dumps(dict(version=1, period=1, source="A", days=rows)))
     assert MeterEnergy(path, source="A", zone=UTC).period == 0
+
+
+def test_midnight_disk_full_worker_retry_and_corrupt_restart(tmp_path):
+    import errno
+    from threading import Event
+    from dbus_huaweisun2000_pvinverter.history_writer import HistoryWriter
+    from dbus_huaweisun2000_pvinverter.history import write_snapshot
+
+    path = tmp_path / "meter.json"
+    attempted, full = Event(), Event()
+
+    def persist(target, data):
+        if full.is_set():
+            attempted.set()
+            raise OSError(errno.ENOSPC, "no space")
+        write_snapshot(target, data)
+
+    with HistoryWriter(write=persist, retry=0.01) as writer:
+        energy = MeterEnergy(path, zone=UTC, writer=writer)
+        energy.observe(sample("2027-01-01", 100, 20))
+        assert writer.flush(2)
+        full.set()
+        energy.observe(sample("2027-01-02T00:00:01", 120, 24))
+        assert attempted.wait(2)
+        energy.observe(sample("2027-01-02T00:00:40", 121, 24))
+        full.clear()
+        assert writer.flush(2) and writer.status().failures >= 1
+    path.write_text("{")
+    restored = MeterEnergy(path, zone=UTC)
+    restored.observe(sample("2027-01-02T08:00:01", 128, 26))
+    assert restored.reading() == Reading(8, 2)
+    assert restored.reading().balance == 6
+    restored.select(1)
+    assert restored.reading() == Reading(20, 4)

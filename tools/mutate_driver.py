@@ -33,7 +33,14 @@ PLAN: Plan = {
     ),
     "poll_cycle.py": (
         "test_poll_watchdog.py",
-        ("probe_rating", "watchdog", "_fail", "_deliver", "_finish_meter"),
+        (
+            "probe_rating",
+            "watchdog",
+            "_check_expiry",
+            "_fail",
+            "_deliver",
+            "_finish_meter",
+        ),
     ),
     "block_reader.py": (
         "test_connector_*.py",
@@ -63,8 +70,8 @@ PLAN: Plan = {
         "test_victron_shadow.py",
         (
             "ess_mode",
-            "charge_budget",
-            "remaining",
+            "battery_snapshot",
+            "grid_snapshot",
             "source_matches",
             "grid_target",
             "source_target",
@@ -82,7 +89,10 @@ PLAN: Plan = {
         "test_smart_meter.py",
         ("decode_meter", "_decode_field", "poll"),
     ),
-    "samples.py": ("test_power_shadow.py", ("is_power", "pv_output", "parse")),
+    "samples.py": (
+        "test_power_shadow.py",
+        ("is_power", "pv_output", "parse", "remaining", "bms_w"),
+    ),
     "power_shadow.py": ("test_power_shadow.py", ("_fresh", "_pair", "_estimate")),
     "power_readiness.py": ("test_power_readiness.py", ("read_register", "verdict")),
     "power_limiter.py": ("test_power_limiter.py", ("update", "_validate", "_bounded")),

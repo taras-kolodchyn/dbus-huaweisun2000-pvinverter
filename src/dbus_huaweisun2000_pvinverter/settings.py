@@ -5,6 +5,7 @@ from __future__ import annotations
 import logging
 import os
 import sys
+from concurrent.futures import Future
 from datetime import UTC, datetime, timedelta, tzinfo
 from typing import Any, Callable, Self, TYPE_CHECKING
 
@@ -70,6 +71,7 @@ class HuaweiSUN2000Settings(object):
     RUNTIME_MUTABLE_SETTINGS = {"custom_name", "position"}
 
     def __init__(self) -> None:
+        self.request_restart: Callable[[], None] | None = None
         # path, default value, min, max, logging silent or not
         supported_settings = {
             "modbus_host": [
@@ -183,17 +185,9 @@ class HuaweiSUN2000Settings(object):
             )
             return
 
-        logging.info(
-            f"setting changed, setting: {setting}, old: {oldvalue}, new: {newvalue}"
-        )
-        logging.info(
-            "Exiting due to new setting. The service will get restarted and pick up "
-            "the new setting."
-        )
-        # I consider this to be a bit of a hack, but it works for now. If there are
-        # config changes, the service exits and gets restarted and thus picks up the
-        # new settings values.
-        sys.exit(0)
+        logging.info("Requesting service restart after changing %s", setting)
+        if self.request_restart is not None:
+            self.request_restart()
 
     def get(self, setting: str) -> Any:
         return self.settings[setting]
@@ -231,23 +225,62 @@ class HuaweiSUN2000Settings(object):
             logging.warning("Using English Huawei labels: %s", exc)
             return None
 
+    @staticmethod
+    def _zone(name: str) -> Zone:
+        try:
+            from zoneinfo import ZoneInfo
+
+            return ZoneInfo(name)
+        except (ImportError, KeyError):
+            return _GLibZone(name)
+
+    def request_timezone(self) -> Future[Zone]:
+        """Read localsettings without blocking GLib while the service starts."""
+        result: Future[Zone] = Future()
+
+        def resolve(value: object) -> None:
+            if result.done():
+                return
+            try:
+                if isinstance(value, Exception):
+                    raise value
+                zone = self._zone(str(value))
+            except Exception as error:
+                logging.warning(
+                    "Using OS local time for Smart Meter periods: %s", error
+                )
+                zone = None
+            result.set_result(zone)
+
+        try:
+            self.dbus_conn.call_async(
+                "com.victronenergy.settings",
+                "/Settings/System/TimeZone",
+                "com.victronenergy.BusItem",
+                "GetValue",
+                "",
+                (),
+                resolve,
+                resolve,
+                timeout=2,
+            )
+        except Exception as exc:
+            resolve(exc)
+        return result
+
     def get_meter_timezone(self) -> Zone:
-        # Read the GX setting without creating or changing a global setting.
+        # Standalone adapters without a running event loop.
         try:
             item = self.dbus_conn.get_object(
                 "com.victronenergy.settings",
                 "/Settings/System/TimeZone",
                 introspect=False,
             )
-            name = str(
-                item.GetValue(dbus_interface="com.victronenergy.BusItem", timeout=2)
+            return self._zone(
+                str(
+                    item.GetValue(dbus_interface="com.victronenergy.BusItem", timeout=2)
+                )
             )
-            try:
-                from zoneinfo import ZoneInfo
-
-                return ZoneInfo(name)
-            except (ImportError, KeyError):
-                return _GLibZone(name)
         except Exception as exc:
             logging.warning("Using OS local time for Smart Meter periods: %s", exc)
             return None

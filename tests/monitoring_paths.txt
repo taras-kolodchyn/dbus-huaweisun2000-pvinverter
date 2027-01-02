@@ -46,6 +46,8 @@
 /Diagnostics/Health/TemperatureMaxToday NoneType ro
 /Diagnostics/LastUpdateTimestamp NoneType ro
 /Diagnostics/LatencyAverage NoneType ro
+/Diagnostics/Poll/LastRecoveredStage str ro
+/Diagnostics/Poll/WatchdogCompletions int ro
 /Diagnostics/PollingMode str ro
 /Diagnostics/PowerControl/AutoRecovery int ro
 /Diagnostics/PowerControl/Blockers str ro

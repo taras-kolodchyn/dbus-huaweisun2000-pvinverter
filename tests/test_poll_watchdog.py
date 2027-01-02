@@ -400,3 +400,72 @@ def test_fresh_meter_supersedes_a_failed_pair_invalidation(rig, monkeypatch):
     assert rig.paths["/Diagnostics/SmartMeter/Power"] == 0
     assert rig.paths["/Diagnostics/Shadow/PairIssue"] == "pair-skew"
     assert rig.paths["/Diagnostics/FailureCount"] == 0
+
+
+@pytest.mark.parametrize("stage", ["pv", "meter", "probe"])
+@pytest.mark.parametrize("fault", ["rejected", "lost", "late", "expired"])
+def test_watchdog_collects_finished_read_once_even_if_post_fails(rig, stage, fault):
+    start(rig)
+    tick = rig.timers.calls[0][1]
+    rig.clock.now += 6
+    rig.timers.func()
+    for _ in range(("pv", "meter", "probe").index(stage)):
+        rig.respond()
+    queued = []
+
+    def post(cb):
+        if fault == "rejected":
+            raise RuntimeError("cannot add GLib source")
+        if fault != "lost":
+            queued.append(cb)
+
+    rig.service._cycle._post = post
+    operation, future = rig.work.pop()
+    future.set_result(operation())
+    rig.service._cycle._post = None
+    rig.clock.now += 300 if fault == "expired" else 1
+    tick()
+    rig.drain()
+    assert rig.service._cycle.recovered == 1
+    assert rig.service._cycle.last_recovery == stage
+    assert rig.paths["/Connected"] == int(fault != "expired")
+    assert rig.paths["/Diagnostics/FailureCount"] == int(fault == "expired")
+    delay = rig.timers.ms
+    if fault == "expired":
+        assert delay == 5000
+        assert rig.paths["/Ac/Power"] is None
+    rig.clock.now += delay / 1000
+    rig.timers.func()
+    assert len(rig.work) == 1
+    for cb in queued:
+        cb()
+        cb()
+    assert len(rig.work) == 1
+    rig.drain()
+    assert rig.paths["/Connected"] == 1
+    assert rig.paths["/Diagnostics/Shadow/Total/Limit"] == 14000
+    assert rig.service._cycle.recovered == 1
+
+
+def test_lost_notification_for_failed_read_preserves_single_backoff(rig):
+    start(rig)
+    rig.timers.func()
+    callbacks = []
+    rig.service._cycle._post = callbacks.append
+    _, future = rig.work.pop()
+    future.set_exception(OSError("loopback connection lost"))
+    rig.service._cycle._post = None
+    tick = rig.timers.calls[0][1]
+    tick()
+    callbacks.pop()()
+    tick()
+    assert rig.paths["/Connected"] == 0
+    assert rig.paths["/Ac/Power"] is None
+    assert rig.paths["/Diagnostics/FailureCount"] == 1
+    assert rig.timers.ms == 5000
+    assert not rig.work
+    rig.clock.now += 5
+    rig.timers.func()
+    rig.drain()
+    assert rig.paths["/Connected"] == 1
+    assert rig.service._cycle.recovered == 1

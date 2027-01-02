@@ -4,7 +4,6 @@ Run in the network-disabled Venus container. Every file lives under a private
 temporary directory. No system bus, device configuration or TCP client is used.
 """
 
-from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC
 import json
 import os
@@ -26,6 +25,7 @@ from driver_lab.service import FakeSettingsForService, m  # noqa: E402
 from driver_lab.bus import FakeDBus  # noqa: E402
 from dbus_huaweisun2000_pvinverter import diagnostics  # noqa: E402
 from dbus_huaweisun2000_pvinverter.history import write_snapshot  # noqa: E402
+from dbus_huaweisun2000_pvinverter.device_worker import DeviceWorker  # noqa: E402
 from dbus_huaweisun2000_pvinverter.history_writer import HistoryWriter  # noqa: E402
 
 
@@ -116,7 +116,7 @@ def scenario(folder, delay):
         patch.object(diagnostics, "STATE_FILE", path),
         m.lifecycle.Lifecycle() as run,
         HistoryWriter(write=slow_disk) as writer,
-        ThreadPoolExecutor(max_workers=1) as pool,
+        DeviceWorker(lambda: None) as pool,
     ):
         service = m.DbusSun2000Service(
             "test.simulated",

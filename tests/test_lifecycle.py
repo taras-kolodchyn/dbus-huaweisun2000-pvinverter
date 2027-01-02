@@ -1,6 +1,6 @@
 """The CLI owns GLib sources and closes them after its last reader exits."""
 
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor
 import signal
 from types import SimpleNamespace
 from unittest.mock import Mock
@@ -167,6 +167,14 @@ def test_termination_waits_for_inflight_read_and_drops_its_glib_reply(
     monkeypatch.setattr(m, "_serve", serve)
     device.invSun2000.disconnect.side_effect = lambda: events.append("disconnect")
     settings.dbus_conn.close.side_effect = lambda: events.append("bus closed")
+
+    def drive():
+        import time
+
+        time.sleep(0.001)
+        loop.callbacks.pop(max(loop.callbacks))()
+
+    loop.main.run.side_effect = drive
     m.main()
     assert events == ["loop stopped", "read returned", "disconnect", "bus closed"]
     assert not loop.callbacks
@@ -203,15 +211,14 @@ def test_explicit_failure_status_reaches_the_cli_process():
 
     command = """
 import sys
-from unittest.mock import Mock
-from contextlib import nullcontext
+from unittest.mock import MagicMock, Mock
 sys.path[:0]=['src','tests']
 from driver_lab.service import m
 m._configure_logging=lambda:None
 m.DBusGMainLoop=Mock()
 m.HuaweiSUN2000Settings=Mock()
-m.lifecycle.Lifecycle=nullcontext
-m.bootstrap.discover=lambda *a: (Mock(),{})
+m.lifecycle.Lifecycle=MagicMock()
+m.bootstrap.discover=lambda *a: (Mock(),{},Mock())
 def crash(*args):
     raise RuntimeError('simulated main loop outage')
 m._serve=crash
@@ -227,3 +234,127 @@ m.main()
     assert child.returncode == 1
     assert "Error in main loop" in child.stderr
     assert "simulated main loop outage" in child.stderr
+
+
+def test_restart_quiesces_late_callbacks_even_after_exit(loop):
+    with m.lifecycle.Lifecycle() as run:
+        run.request_stop()
+        run.request_stop()
+        run.run(100)
+        loop.main.run.assert_not_called()
+        loop.main.quit.assert_called_once()
+    run.post(lambda: pytest.fail("post after teardown"))
+    assert not loop.callbacks
+
+
+def test_discovery_and_file_io_run_off_glib(loop, monkeypatch, tmp_path):
+    import time
+    from threading import current_thread
+    from dbus_huaweisun2000_pvinverter import diagnostics
+
+    settings, _, device = fake_device(monkeypatch, "unit.invalid")
+    settings.values.update(smart_meter=2, modbus_unit=1)
+    main_thread = current_thread()
+    seen = []
+
+    def identity(**kwargs):
+        seen.append(current_thread())
+        return dict(
+            Model="M3",
+            ModelID=1,
+            SN="fake",
+            PN="a",
+            FirmwareVersion="1",
+            SoftwareVersion="1",
+            HardwareVersion="1",
+        )
+
+    device.getStaticData.side_effect = identity
+
+    def load(*args, **kwargs):
+        seen.append(current_thread())
+        return None
+
+    monkeypatch.setattr(m.pv_diagnostics, "configured", load)
+    monkeypatch.setattr(diagnostics, "STATE_FILE", tmp_path / "meter.json")
+
+    def pump():
+        time.sleep(0.001)
+        loop.callbacks.pop(max(loop.callbacks))()
+
+    loop.main.run.side_effect = pump
+
+    def start(**kwargs):
+        assert current_thread() is main_thread
+        assert kwargs["energy"] is not None
+        settings.request_restart()
+
+    monkeypatch.setattr(m, "DbusSun2000Service", start)
+    m.main()
+    assert len(seen) == 2 and seen[0] is seen[1] and main_thread not in seen
+    assert not loop.callbacks
+    device.invSun2000.disconnect.assert_called_once()
+
+
+@pytest.mark.parametrize("stage", ["zone", "history"])
+def test_stop_between_startup_stages_never_registers_pv(loop, monkeypatch, stage):
+    settings, _, device = fake_device(monkeypatch, "lab.invalid")
+    serve = Mock()
+    monkeypatch.setattr(m, "DbusSun2000Service", serve)
+    with m.lifecycle.Lifecycle() as run:
+        if stage == "zone":
+            settings.request_timezone = Future
+        worker = Mock()
+        worker.submit.return_value = Future()
+        loop.main.run.side_effect = loop.signals[signal.SIGTERM]
+        m._serve(settings, device, {"SN": "lab"}, worker, run, Mock())
+        assert run.stopping
+    serve.assert_not_called()
+    assert worker.submit.call_count == int(stage == "history")
+    assert not loop.callbacks
+
+
+def test_unavailable_device_honors_total_startup_deadline(loop, monkeypatch):
+    settings, _, device = fake_device(monkeypatch, "lab.invalid")
+    device.getStaticData.return_value = None
+    now = [100]
+    monkeypatch.setattr(m.lifecycle, "monotonic", lambda: now[0])
+
+    def immediate(worker, action):
+        result = Future()
+        result.set_result(action())
+        return result
+
+    monkeypatch.setattr(m.bootstrap.DeviceWorker, "submit", immediate)
+
+    def advance():
+        now[0] += 10
+        loop.callbacks.pop(max(loop.callbacks))()
+
+    loop.main.run.side_effect = advance
+    with pytest.raises(SystemExit) as error:
+        m.main()
+    assert error.value.code == 1
+    assert now[0] == 220
+    assert device.getStaticData.call_count == 12
+    device.invSun2000.disconnect.assert_called_once()
+    assert not loop.callbacks
+
+
+def test_stop_while_discovery_waits_for_retry(loop, monkeypatch):
+    settings, _, device = fake_device(monkeypatch, "lab.invalid")
+
+    def immediate(action):
+        pending = Future()
+        pending.set_result(None)
+        return pending
+
+    worker = Mock()
+    worker.__enter__ = Mock(return_value=worker)
+    worker.__exit__ = Mock(return_value=False)
+    worker.submit.side_effect = immediate
+    monkeypatch.setattr(m.bootstrap, "DeviceWorker", lambda close: worker)
+    loop.main.run.side_effect = lambda: loop.signals[signal.SIGINT]()
+    m.main()
+    worker.submit.assert_called_once()
+    assert not loop.callbacks

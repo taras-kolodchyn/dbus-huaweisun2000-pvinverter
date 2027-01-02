@@ -242,13 +242,18 @@ def test_startup_waits_for_host_and_complete_identity(monkeypatch, oneshot, dela
                 settings.set("modbus_host", "test.invalid")
                 return
             if services and oneshot is None:
-                assert len(timer) == 1  # No stop timer in continuous operation.
+                assert [ms for ms, *_ in timer if ms != 50] == [10000]
                 return
+            import time
+
+            if timer[-1][0] == 50:
+                time.sleep(0.001)
             _, callback, args = timer[-1]
             assert not callback(*args)
 
         def quit(self):
-            stopped.append(timer[-1][0])
+            if timer[-1][0] != 50:
+                stopped.append(timer[-1][0])
 
     class Collector:
         def __init__(self, host, port, modbus_unit, power_correction_factor):

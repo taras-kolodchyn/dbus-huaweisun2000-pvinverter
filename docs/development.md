@@ -6,12 +6,22 @@
 
 - `src/dbus_huaweisun2000_pvinverter/` - packaged Python source
 - `tests/` - unit, property, state machine and integration tests
-- `ci/` - coverage thresholds and comparison against the previous commit
+- `ci/` - coverage thresholds, comparisons and the isolated monitoring checks
 - `tools/` - offline analysis and simulation utilities
 - `service/` - run scripts used by the Venus OS init system
 - `docs/` - technical guides for this version of the driver
 
 `main.py` assembles the service and owns cleanup order. `bootstrap.py` handles discovery, `lifecycle.py` tracks GLib timers, worker replies and signals, and `diagnostics.py` publishes optional monitoring data. The [history layer](history-storage.md) separates file validation and replacement from background scheduling.
+
+### Startup and shutdown
+
+The service waits for a configured host without a deadline. Once a host is available, discovery and history loading share a 120-second startup budget. Each device or history operation has a 60-second limit. Missing static data triggers a retry after up to ten seconds. A timeout stops startup and exits with status 1 so a supervisor can restart the service.
+
+One [device worker](../src/dbus_huaweisun2000_pvinverter/device_worker.py) handles discovery, history reads and subsequent polling. GLib processes signals and settings changes while checking startup results every 50 ms. The asynchronous GX time zone request has a two-second D-Bus timeout and falls back to OS local time on error. The startup loop allows three seconds for that callback. Changing the host or another restart-only setting requests [orderly shutdown](history-storage.md#shutdown). Position and custom name changes still apply in place.
+
+### Shadow Mode inputs
+
+`InverterSnapshot` and `MeterSnapshot` validate raw fields before pairing them. `BatterySnapshot` carries voltage, state of charge, BMS and VE.Bus current limits and the combined solar charger power. `GridSnapshot` combines the pair and battery with the grid setpoint, battery flow and phase mode. The grid calculation reads this immutable snapshot. `PowerLimitDecision` keeps target and limit in whole watts. These types distinguish units and clock domains during static checks. The D-Bus adapters still handle heterogeneous fields and validate values at runtime.
 
 ## Local workflow
 
@@ -29,6 +39,7 @@
    flake8 .
    python3.12 tests/integration/check_pymodbus.py
    pytest --maxfail=1 --disable-warnings -q
+   bash ci/monitoring.sh
    bash docker/test_install_uninstall.sh
    ```
 
@@ -41,6 +52,8 @@
    ```
 
 4. See [CONTRIBUTING.md](../CONTRIBUTING.md) for additional guidelines.
+
+The separate [monitoring job](../ci/monitoring.sh) runs four Venus checks with loopback networking only, a read-only repository and temporary storage. The local command requires the pinned image in Docker's cache. Pass `--pull` to fetch the image before starting the containers. The job covers the monitoring stack, the private ESS lab, slow storage with SIGTERM and 1,000 service cycles. See the [controller lab](venus-controller.md) for the optional AArch64 binary test. The standard CI job uses simulated peers and requires no firmware packages. The main CI job also saves the accelerated 30-day run as `monitoring-soak.json`.
 
 ## Driver coverage and mutation tests
 

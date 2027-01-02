@@ -31,11 +31,20 @@ from .victron_reader import VictronReader
 
 if TYPE_CHECKING:
     from vedbus import VeDbusService
-    from .settings import HuaweiSUN2000Settings
+    from .settings import HuaweiSUN2000Settings, Zone
     from .connector_modbus import ModbusDataCollector2000Delux
     from .poll_cycle import PVObservation, Invalidation
 
 LOG = logging.getLogger(__name__)
+
+
+def load_meter(
+    serial: str, host: str, unit: int, zone: Zone, writer: HistoryWriter | None
+) -> MeterEnergy:
+    identity = host if _is_missing_static_metadata(serial) else serial
+    return MeterEnergy(
+        STATE_FILE, writer=writer, source=f"{identity}/{unit}/{zone}", zone=zone
+    )
 
 
 class Diagnostics:
@@ -64,11 +73,15 @@ class Diagnostics:
         for path, value in self._storage.items():
             bus.add_path(path, value, writeable=False)
 
-    def _storage_row(self, lag_ms: float) -> Sample:
+    def _storage_row(
+        self, lag_ms: float, recovered: int = 0, stage: str = ""
+    ) -> Sample:
         if self._writer is None:
             return {}
         status = self._writer.status()
         return {
+            "/Diagnostics/Poll/WatchdogCompletions": recovered,
+            "/Diagnostics/Poll/LastRecoveredStage": stage,
             "/Diagnostics/Storage/State": status.state,
             "/Diagnostics/Storage/Pending": status.pending,
             "/Diagnostics/Storage/Failures": status.failures,
@@ -79,8 +92,8 @@ class Diagnostics:
             "/Diagnostics/Storage/WatchdogLagMs": lag_ms,
         }
 
-    def storage_tick(self, lag_ms: float) -> None:
-        row = self._storage_row(lag_ms)
+    def storage_tick(self, lag_ms: float, recovered: int, stage: str) -> None:
+        row = self._storage_row(lag_ms, recovered, stage)
         if row == self._storage:
             return
         try:
@@ -172,6 +185,7 @@ class Diagnostics:
         self,
         service_factory: Callable[..., VeDbusService],
         serialnumber: str,
+        energy: MeterEnergy | None,
     ) -> None:
         language = self.language
         settings = self._settings
@@ -184,18 +198,14 @@ class Diagnostics:
                 bus=settings.dbus_conn,
                 register=False,
             )
-            zone = settings.get_meter_timezone()
-            identity = (
-                settings.get("modbus_host")
-                if _is_missing_static_metadata(serialnumber)
-                else serialnumber
-            )
-            energy = MeterEnergy(
-                STATE_FILE,
-                writer=self._writer,
-                source=f"{identity}/{settings.get('modbus_unit')}/{zone}",
-                zone=zone,
-            )
+            if energy is None:
+                energy = load_meter(
+                    serialnumber,
+                    settings.get("modbus_host"),
+                    settings.get("modbus_unit"),
+                    settings.get_meter_timezone(),
+                    self._writer,
+                )
             self.indicators = meter_indicators.MeterIndicators(
                 service, instance, energy, language=language
             )

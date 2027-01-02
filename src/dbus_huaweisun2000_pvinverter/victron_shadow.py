@@ -7,7 +7,8 @@ from .samples import (
     Fields,
     GridPair,
     GXSnapshot,
-    PowerDecision,
+    PowerLimitDecision,
+    WholeWatts,
     Watts,
     is_power,
     pv_output,
@@ -16,7 +17,7 @@ from .telemetry import Row
 from .shadow_targets import (
     Blocked,
     Target,
-    charge_budget as _charge_budget,
+    battery_snapshot,
     ess_mode,
     source_matches,
     source_target,
@@ -73,7 +74,7 @@ class VictronShadow:
         self._context: tuple[object, ...] | None = None
         self._matched: tuple[float, float] | None = None
         self._limiter: PowerLimiter | None = None
-        self._decision: PowerDecision | None = None
+        self._decision: PowerLimitDecision | None = None
 
     def expire(self, pv_lost: bool) -> None:
         self._pair = "meter-timeout"
@@ -137,7 +138,6 @@ class VictronShadow:
         inputs = [row[f"L{i}/InputPower"] for i in (1, 2, 3)]
         if row["Mode"] == "generator" and all(map(is_power, inputs)):
             row["Backfeed"] = sum(max(0, -p) for p in inputs)
-        row["ChargeBudget"] = _charge_budget(row)
         return gx_time
 
     def _stop(self, row: Row, state: str, reason: str) -> Row:
@@ -177,6 +177,8 @@ class VictronShadow:
         meter_time = self._meter_clock(row, now)
         previous, self._last_seen = self._last_seen, self._pv_time
         gx_time = self._gx(row, now, snapshot)
+        battery = battery_snapshot(row)
+        row["ChargeBudget"] = battery.remaining() if battery is not None else None
         blocked = self._blocker(row, now, gx_time)
         if blocked:
             return self._stop(row, blocked.state, blocked.reason)
@@ -185,7 +187,7 @@ class VictronShadow:
             self._stop(row, "generator", "avoid-backfeed")
             row.update(Target=0, Limit=0, Reduction=self._generation)
             return row
-        outcome = source_target(row, self._pair, self._pair_time, now)
+        outcome = source_target(row, self._pair, self._pair_time, now, battery)
         if isinstance(outcome, Blocked):
             return self._stop(row, outcome.state, outcome.reason)
         self._check_context(row, previous)
@@ -268,11 +270,11 @@ class VictronShadow:
             reason = "battery-full"
         elif row["ChargeBudget"] == 0:
             reason = "no-charge-headroom"
-        self._decision = PowerDecision(
+        self._decision = PowerLimitDecision(
             row["Mode"],
             reason,
-            target,
-            decision.limit_watts,
+            WholeWatts(target),
+            WholeWatts(decision.limit_watts),
             decision.reason,
             Watts(max(0, row["Generation"] - decision.limit_watts)),
         )

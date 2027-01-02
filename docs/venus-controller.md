@@ -24,6 +24,8 @@ run_venus_test tools/simulate_dbus_power_limit.py --ceiling-watts 11000 --retain
 run_venus_test tests/integration/check_smart_dongle.py
 run_venus_test tests/integration/check_venus_ess.py
 run_venus_test -I tests/integration/check_history_lifecycle.py
+run_venus_test -I tests/integration/check_service_cycles.py
+run_venus_test -I tests/integration/check_monitoring_stack.py
 ```
 
 Each `--request SECOND WATTS` sends one `SetValue` call before that simulated second's poll. Second 0 is reserved for the initial sample. Supply at most one call per second. The default requests 9,000 W at seconds 1 and 6. The CSV comes from D-Bus reads on the client connection.
@@ -46,6 +48,10 @@ The integration check covers D-Bus change signals, zero and repeated requests, i
 
 The [history and lifecycle check](../tests/integration/check_history_lifecycle.py) runs real GLib timers with a synthetic bus and inverter in a temporary directory. It delays the writer by 0.1, 1, 5 and 60 seconds. During the longest delay it also stalls a PV read for 15 seconds and checks that the watchdog clears stale values before either operation finishes. Each scenario sends SIGTERM to the test process itself and compares the saved file with its mirror. The reported lag measures the excess delay of a separate 100 ms heartbeat.
 
+The [service cycle check](../tests/integration/check_service_cycles.py) runs the watchdog before a queued reply and then exercises the driver entry point 1,000 times with real GLib and simulated devices. It checks publication, shutdown order, worker and timer cleanup, and open descriptor counts after warmup. Use `--cycles 5` for a short run.
+
+The [monitoring stack check](../tests/integration/check_monitoring_stack.py) connects the real PyModbus client to a loopback register server. It drops a completion notification, holds a Modbus reply beyond the freshness window and injects an exception on the first offline publication. A private D-Bus client verifies that stale values clear and fresh measurements resume. The daemon stays up during this test. The service then restarts on a different loopback address with a corrupt primary history, restores the mirror and stops during an active read. The server requires a single connection per start and FC03 throughout. The PV service must keep `/Ac/PowerLimit` absent.
+
 ## Test with the Victron Venus OS 3.90 controller
 
 The optional [controller check](../tests/integration/check_venus_controller.py) starts Victron's **hub4control 1.4.6** from the [candidate feed](https://updates.victronenergy.com/feeds/venus/candidate/packages/scarthgap/cortexa53/) on a disposable Unix D-Bus. The [pinned package list](../tests/integration/venus-3.90-beta22.sha256) pairs the AArch64 build with the Venus OS 3.90 beta22 version marker. This runs the controller binary with simulated settings, system, battery, grid meter, VE.Bus and PV hardware. It does not boot a Cerbo firmware image. The writable limit exists only in the lab. The test never imports GX settings or opens a Modbus connection.
@@ -55,14 +61,18 @@ Prepare an external directory on an ARM64 Linux Docker host or Apple Silicon wit
 ```bash
 lab=$(mktemp -d)
 python3 -IBS tests/integration/prepare_venus_controller.py "$lab/cache" "$lab/root" --download
-run_pv_controller() {
+run_controller_lab() {
   docker run --rm --pull=never --platform linux/amd64 --network none \
     --user 65534:65534 --cap-drop ALL --security-opt no-new-privileges --read-only \
     --tmpfs /tmp --tmpfs /run -v "$PWD:/workspace:ro" -w /workspace \
     -v "$lab/root:/venus:ro" --entrypoint python3 \
     victronenergy/venus-docker@sha256:41432b730af7e3cb1268713e1f17bf12561d1b662f1b82520b52a9daafdd2882 \
-    -B tests/integration/check_venus_controller.py "$@"
+    -B "$@"
 }
+run_pv_controller() {
+  run_controller_lab tests/integration/check_venus_controller.py "$@"
+}
+run_controller_lab -I tests/integration/check_monitoring_stack.py --controller
 run_pv_controller --position 2 --monitor
 run_pv_controller --position 2
 run_pv_controller --zero
@@ -71,7 +81,9 @@ run_pv_controller --mode 2 --seconds 48
 run_pv_controller --mode 2 --seconds 48 --gradient 5
 ```
 
-Each command prints JSON on stdout and controller logs on stderr. Position 1 means AC-Out and position 2 means AC-In 2. The site starts with a full battery, a 30 kW inverter generating 12 kW, phase loads of 2/3/4 kW, and a 50 W grid import setpoint. The check verifies the process behind each D-Bus call and compares the first request to the driver's Shadow Mode calculation.
+The first command adds the pinned controller to the read-only monitoring stack. It checks the controller's process identity, observes it reading the PV service and checks that it sends no limit requests during the outage and recovery. The other commands run the controller model. Each command prints JSON on stdout and controller logs on stderr.
+
+In the controller model, position 1 means AC-Out and position 2 means AC-In 2. The site starts with a full battery, a 30 kW inverter generating 12 kW, phase loads of 2/3/4 kW, and a 50 W grid import setpoint. The check verifies the process behind each D-Bus call and compares the first request to the driver's Shadow Mode calculation.
 
 | Scenario | Observed behavior on the beta22 fixture |
 | --- | --- |

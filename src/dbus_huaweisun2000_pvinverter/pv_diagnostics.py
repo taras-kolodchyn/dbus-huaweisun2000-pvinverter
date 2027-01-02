@@ -277,19 +277,18 @@ class Monitor:
 
 
 def configured(
-    settings: Any, serial: str, *, writer: HistoryWriter | None = None
+    serial: str, unit: int, zone: Any, *, writer: HistoryWriter | None = None
 ) -> Monitor | None:
     """An absent or malformed opt-in file must leave ordinary polling intact."""
     try:
         profile = json.loads(CONFIG.read_text())
         groups(profile)
-        zone = settings.get_meter_timezone()
         device = (
             serial
             if serial and serial.lower() not in ("x", "unknown", "none")
             else None
         )
-        source = f"{device}/{settings.get('modbus_unit')}"
+        source = f"{device}/{unit}"
         return Monitor(
             profile,
             zone=zone,

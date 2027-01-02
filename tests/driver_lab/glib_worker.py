@@ -1,12 +1,12 @@
 """Wall-clock scheduler for the isolated Venus image with one real worker."""
 
-from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 import time
 from unittest.mock import patch
 
 from gi.repository import GLib
 
+from dbus_huaweisun2000_pvinverter.device_worker import DeviceWorker
 from .venus import service
 
 
@@ -17,6 +17,7 @@ class GLibWorker:
     def __init__(self):
         self.loop = GLib.MainLoop()
         self.peak = self.pending = 0
+        self.active = None
         self.error = None
         self.last_tick = self.now
         self.jitter = 0.0
@@ -37,7 +38,7 @@ class GLibWorker:
     @contextmanager
     def install(self, tick):
         with (
-            ThreadPoolExecutor(max_workers=1) as self.pool,
+            DeviceWorker(lambda: None) as self.pool,
             patch.object(service.GLib, "idle_add", self.idle_add, create=True),
         ):
             self.last_tick = self.now
@@ -49,14 +50,17 @@ class GLibWorker:
                     GLib.source_remove(source)
 
     def submit(self, action):
-        if self.pending:
+        # The watchdog can claim a result before its idle notification.
+        # Count pending notifications separately from in-flight operations.
+        if self.active is not None and not self.active.done():
             raise AssertionError("overlapping worker operations")
+        self.active = self.pool.submit(action)
         self.pending += 1
-        self.peak = max(self.peak, self.pending)
-        return self.pool.submit(action)
+        self.peak = 1
+        return self.active
 
     def idle_add(self, callback, value):
-        # GLib receives a future's result function and delivers it on its thread.
+        # A stale notification must still be drained by the loop.
         def deliver():
             self.pending -= 1
             try:
