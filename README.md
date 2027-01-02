@@ -1507,7 +1507,9 @@ This procedure is specific to the site above. The [offline report](tools/venus_u
 ### Project layout
 
 - `src/dbus_huaweisun2000_pvinverter/` - packaged Python source
-- `tests/` - self-contained unit tests with lightweight stubs
+- `tests/` - unit, property, state machine and integration tests
+- `ci/` - coverage thresholds and comparison against the previous commit
+- `tools/` - offline analysis and simulation utilities
 - `service/` - run scripts used by the Venus OS init system
 - `img/` - screenshots bundled with releases
 
@@ -1517,7 +1519,7 @@ This procedure is specific to the site above. The [offline report](tools/venus_u
 
    ```bash
    python3.12 -m pip install --upgrade pip
-   python3.12 -m pip install '.[dev]'
+   python3.12 -m pip install -e '.[dev]'
    ```
 
 2. Run quality checks locally:
@@ -1544,46 +1546,34 @@ This procedure is specific to the site above. The [offline report](tools/venus_u
 
 See the [validation history](docs/validation-history.md) for earlier results through `ccb30b9`.
 
-Run these checks from the checkout with the development dependencies installed. The full suite uses loopback sockets for the Smart Dongle emulator. No GX login, inverter address, trial log or Shadow Mode recording is needed.
+Install the development dependencies and run these checks with Python 3.12. The tests use synthetic inputs, in-memory adapters and local TCP sockets. No GX connection, inverter address or private recording is required.
+
+| Scope | Statements | Branches | Combined |
+| --- | ---: | ---: | ---: |
+| Driver (`src/`) | ≥ 99% | ≥ 98% | Report only |
+| Offline tools (`tools/`) | Report only | ≥ 95% | ≥ 95% |
 
 ```bash
 export PYTHONPATH="$PWD/src:$PWD/tools"
 reports="$(mktemp -d)"
-export COVERAGE_FILE="$reports/driver.coverage"
-python3.12 -m coverage run --branch --source=src -m pytest -q
-python3.12 -m coverage report --show-missing
-python3.12 -m coverage json -o "$reports/coverage.json"
+export COVERAGE_FILE="$reports/coverage"
+python3.12 -m coverage run --branch --source=src,tools -m pytest -q &&
+python3.12 -m coverage json -o "$reports/coverage.json" &&
+python3.12 ci/quality.py "$reports/coverage.json" &&
 python3.12 tools/mutate_driver.py > "$reports/mutations.json"
-echo "$reports"
 ```
 
-The coverage report combines statements and branches. For separate rates, use `covered_lines / num_statements` and `covered_branches / num_branches` under `totals` in the JSON. The scope is the installed driver source tree, excluding the offline tools and test fixtures.
+[CI](.github/workflows/python-ci.yml) checks each threshold against unrounded counts from a single run. [The checker](ci/quality.py) also verifies that the report covers every Python source file in both trees. The summary shows percentage-point changes against the first parent of the PR head or pushed commit when the earlier suite runs successfully. On a PR the current checkout includes GitHub's test merge. An unavailable comparison never bypasses the current thresholds. For local comparisons pass `--previous /path/to/earlier-coverage.json` to the checker.
 
-Check **95% combined coverage and 95% branch coverage** separately for `tools/`. The coverage report checks the combined percentage. The final step checks the branch counts before rounding so high statement coverage cannot hide gaps in decision paths.
+The [monitoring contract](tests/monitoring_paths.txt) lists the D-Bus paths, initial Python value types and access flags of the PV service with meter diagnostics, health, Shadow and the power probe enabled. Review any change to this file against the public interface. Separate tests check live transitions and the read-only indicators. The [PyModbus loopback test](tests/integration/check_pymodbus.py) records the function code of every request and requires FC03 throughout its monitoring scenarios.
+
+[Hypothesis tests](tests/test_power_properties.py) cover signed meter data, PV limits, invalid and stale measurements, daily energy, polling backoff and available charging power. The state machine mixes source transfers, missed commands, outages and restarts with a saved journal. For longer local runs use up to 20,000 examples per property and 500 sequences of up to 50 steps.
 
 ```bash
-export PYTHONPATH="$PWD/src:$PWD/tools"
-reports="$(mktemp -d)"
-export COVERAGE_FILE="$reports/tools.coverage"
-python3.12 -m coverage run --branch --source=tools -m pytest -q &&
-python3.12 -m coverage json -o "$reports/tools.json" &&
-python3.12 -m coverage report --precision=2 --fail-under=95 &&
-python3.12 - "$reports/tools.json" <<'PY'
-import json
-import sys
-from pathlib import Path
-
-totals = json.loads(Path(sys.argv[1]).read_text())["totals"]
-covered, total = totals["covered_branches"], totals["num_branches"]
-if not total:
-    sys.exit("No branches measured")
-print(f"Tool branches covered {covered}/{total} ({covered / total:.2%})")
-if 100 * covered < 95 * total:
-    sys.exit("Tool branch coverage is below 95%")
-PY
+HUAWEI_STRESS=1 python3.12 -m pytest -q tests/test_power_properties.py --hypothesis-show-statistics
 ```
 
-The tool tests compare selected command outputs with isolated Python runs, replay synthetic captures and exercise the Smart Dongle emulator over loopback. The private D-Bus tests use in-memory adapters. These checks do not establish the response of a physical inverter.
+Hypothesis stores failures locally in `.hypothesis/` and prints reproduction data. Preserve a minimized failure as a regression test. The examples exercise software models and simulated devices. Physical inverter timing and recovery require separate validation.
 
 The [mutation plan](tools/mutate_driver.py) targets selected comparisons, boundary conditions, signs and multiplications in the driver. It checks each original test module before changing one operator at a time in a temporary copy. A failing test names the detected change in `killed_by`. A broken baseline, collection failure, skip or timeout invalidates the run. Unreviewed survivors cause a nonzero exit. Reviewed equivalents remain in the raw survivor count. The score describes only the selected mutations and cannot establish device safety.
 
@@ -1593,10 +1583,10 @@ Run the type and complexity checks from the repository root with the development
 
 ```bash
 python3.12 -m mypy
-python3.12 -m flake8 --select=C901 --max-complexity=10 src tools
+python3.12 -m flake8 --select=C901 --max-complexity=10 src tools ci
 ```
 
-The [mypy configuration](pyproject.toml) checks the driver in `src/` and offline utilities in `tools/` in strict mode for Python 3.12. The [local stubs](typings/) describe the subset of PyModbus, D-Bus, GLib and Victron APIs used here. They are for static analysis only and stay outside the driver package. Keep runtime validation for dynamic D-Bus values and recorded JSON. Run the private Venus integration checks when changing the platform bindings.
+The [mypy configuration](pyproject.toml) checks `src/`, `tools/` and `ci/` in strict mode for Python 3.12. The [local stubs](typings/) describe the subset of PyModbus, D-Bus, GLib and Victron APIs used here. They are for static analysis only and stay outside the driver package. Keep runtime validation for dynamic D-Bus values and recorded JSON. Run the private Venus integration checks when changing the platform bindings.
 
 ### Docker playground
 
@@ -1629,7 +1619,7 @@ upgrades dependencies to the newest versions allowed by `pyproject.toml` and run
 the same compatibility test before starting the driver, so an older package
 preinstalled in the image cannot hide an incompatible dependency update.
 CI audits installed dependencies with `pip-audit`, always cleans up the Compose
-stack, and retains coverage, audit results, and failure logs for seven days.
+stack, and retains coverage, mutation results, audit results and failure logs for seven days.
 Actions are pinned to commit SHAs and test images to digests; Dependabot checks
 Actions, Python dependencies, and Compose images weekly.
 

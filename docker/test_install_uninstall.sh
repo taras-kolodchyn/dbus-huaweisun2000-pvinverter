@@ -5,24 +5,24 @@ SCRIPT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 REPO_ROOT=$(cd "$SCRIPT_DIR/.." && pwd)
 IMAGE=${INSTALL_SCRIPT_TEST_IMAGE:-debian:bookworm-slim@sha256:734a72b3d6142a71993b4bc580ca01d8ca687f77a2c422d96a961d3376b179bc}
 
-docker run --rm \
+docker run --rm -i \
     -v "$REPO_ROOT":/repo:ro \
     "$IMAGE" \
-    bash -lc '
+    bash -s <<'CONTAINER'
 set -euo pipefail
 export DEBIAN_FRONTEND=noninteractive
 
 apt-get update >/dev/null
 apt-get install -y bash coreutils findutils grep procps psmisc sed >/dev/null
 
-cat >/usr/local/bin/svc <<'"'"'EOF'"'"'
+cat >/usr/local/bin/svc <<'EOF'
 #!/bin/sh
 printf "%s\n" "$*" >> /tmp/svc.log
 exit 0
 EOF
 chmod +x /usr/local/bin/svc
 
-cat >/usr/local/bin/dbus <<'"'"'EOF'"'"'
+cat >/usr/local/bin/dbus <<'EOF'
 #!/bin/sh
 printf "%s\n" "$*" >> /tmp/dbus.log
 case "$4" in
@@ -54,13 +54,13 @@ chmod +x /usr/local/bin/dbus
 mkdir -p /service /data /var/log/dbus-huaweisun2000 /opt/victronenergy/gui-v2/Victron/VenusOS/data/common /opt/victronenergy/gui-v2/Victron/VenusOS/pages/solar
 printf "preserve-me\n" >/var/log/dbus-huaweisun2000/lock
 
-cat >/opt/victronenergy/gui-v2/Victron/VenusOS/data/common/PvInverter.qml <<'"'"'EOF'"'"'
+cat >/opt/victronenergy/gui-v2/Victron/VenusOS/data/common/PvInverter.qml <<'EOF'
 Device {
     readonly property real voltage: pvInverter.phases.singlePhaseVoltage
 }
 EOF
 
-cat >/opt/victronenergy/gui-v2/Victron/VenusOS/pages/solar/SolarInputListPage.qml <<'"'"'EOF'"'"'
+cat >/opt/victronenergy/gui-v2/Victron/VenusOS/pages/solar/SolarInputListPage.qml <<'EOF'
 Page {
     property string legacy: "original"
 }
@@ -112,16 +112,27 @@ test ! -e /data/dbus-huaweisun2000-pvinverter/service/log/supervise
 
 chmod 644 /data/dbus-huaweisun2000-pvinverter/install.sh
 rm -f /service/dbus-huaweisun2000-pvinverter
-sh /data/rc.local
+# At boot the working directory need not be the installation directory.
+(cd / && sh /data/rc.local) 2>/tmp/boot-errors || { cat /tmp/boot-errors >&2; exit 1; }
+if [ -s /tmp/boot-errors ]; then
+    cat /tmp/boot-errors >&2
+    exit 1
+fi
 test -L /service/dbus-huaweisun2000-pvinverter
 test "$(readlink /service/dbus-huaweisun2000-pvinverter)" = "/data/dbus-huaweisun2000-pvinverter/service"
 
 : >/tmp/svc.log
-bash uninstall.sh
+(cd / && sh /data/dbus-huaweisun2000-pvinverter/uninstall.sh)
 
 test ! -e /service/dbus-huaweisun2000-pvinverter
-! grep -q "/data/dbus-huaweisun2000-pvinverter/install.sh" /data/rc.local
+test ! -L /service/dbus-huaweisun2000-pvinverter
+test -f /data/rc.local
+if grep -qF "/data/dbus-huaweisun2000-pvinverter/install.sh" /data/rc.local; then
+    echo "Boot entry survived uninstall" >&2
+    exit 1
+fi
 grep -qxF "preserve-me" /var/log/dbus-huaweisun2000/lock
 grep -q "singlePhaseVoltage" /opt/victronenergy/gui-v2/Victron/VenusOS/data/common/PvInverter.qml
 grep -q 'property string legacy: "original"' /opt/victronenergy/gui-v2/Victron/VenusOS/pages/solar/SolarInputListPage.qml
-'
+echo "Verified configuration, installation, boot and uninstall"
+CONTAINER

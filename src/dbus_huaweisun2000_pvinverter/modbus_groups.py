@@ -217,7 +217,8 @@ class GroupCache:
 
         updated_at = self._timestamps.get(self.key(group))
         return (
-            updated_at is not None and (self._clock() - updated_at) < refresh_interval
+            updated_at is not None
+            and 0 <= self._clock() - updated_at < refresh_interval
         )
 
     def store(self, group: ReadGroup, values: Batch) -> None:

@@ -4,17 +4,18 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from dataclasses import dataclass, replace
-from typing import Any
 
 from . import config
 
 
-def idle_sample(sample: Mapping[str, Any]) -> bool:
+def idle_sample(sample: Mapping[str, object]) -> bool:
     """No usable reading is never evidence of idle generation."""
     watts = []
     for path in ("/Ac/Power", "/Dc/Power", "/Yield/Power"):
         value = sample.get(path)
-        if value is None:
+        if value is None or isinstance(value, bool):
+            continue
+        if not isinstance(value, (int, float, str, bytes)):
             continue
         try:
             watts.append(abs(float(value)))
@@ -62,7 +63,7 @@ class PollState:
         return base
 
     def success(
-        self, sample: Mapping[str, Any], now: float, latency: float
+        self, sample: Mapping[str, object], now: float, latency: float
     ) -> PollState:
         return replace(
             self,

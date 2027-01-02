@@ -331,3 +331,17 @@ def test_m3_high_alarm_bits_are_localized(bit, code):
     assert uk["Health/Message"] != en["Health/Message"]
     assert "Unknown" not in en["Health/Message"]
     assert "Невідоме" not in uk["Health/Message"]
+
+
+def test_reused_block_cannot_extend_a_string_fault_across_recovery():
+    m = monitor()
+    confirmed = daylight(m, amps=0)
+    repeated = m.update(reading(360, amps=0), NOON + 365)
+    assert repeated[KEY + "State"] == "possible-disconnect"
+    for name in ("ComparedSecondsToday", "LostKWhToday"):
+        assert repeated[KEY + name] == confirmed[KEY + name]
+    recovered = m.update(reading(370), NOON + 370)
+    assert recovered[KEY + "State"] == "normal"
+    again = m.update(reading(380, amps=0), NOON + 380)
+    assert again[KEY + "State"] == "pending"
+    assert again[KEY + "LostKWhToday"] == confirmed[KEY + "LostKWhToday"]

@@ -9,13 +9,13 @@ things smooth.
 1. Install the development dependencies:
    ```bash
    python3.12 -m pip install --upgrade pip
-   python3.12 -m pip install '.[dev]'
+   python3.12 -m pip install -e '.[dev]'
    ```
 2. Run the linters and unit tests before opening a pull request:
    ```bash
    black --check .
    flake8 .
-   flake8 --select=C901 --max-complexity=10 src tools
+   flake8 --select=C901 --max-complexity=10 src tools ci
    python3.12 -m mypy
    python3.12 tests/integration/check_pymodbus.py
    pytest --maxfail=1 --disable-warnings -q
@@ -30,6 +30,21 @@ Run the [offline checks](README.md#driver-coverage-and-mutation-tests) when
 changing register decoding, freshness rules or Shadow Mode. Compare simulated
 decisions and energy totals against the same inputs before and after a refactor.
 Keep hardware and optional Venus imports out of offline calculation modules.
+
+## Monitoring boundaries
+
+Keep FC03 block selection and per-inverter caches in `block_reader.py`.
+`connector_modbus.py` converts the results into measurements. Keep the original
+monotonic start time with each PV observation through the entire cycle.
+`poll_cycle.py` serializes PV, meter and readiness reads. A failed publication
+must invalidate that observation before further diagnostics.
+`publication.py` updates the PV service, and `shadow_coordinator.py` matches
+meter and GX data on the main thread. Neither the models nor the simulator
+should acquire the real Modbus connection.
+
+The PR workflow checks [coverage and mutations](README.md#driver-coverage-and-mutation-tests).
+When changing D-Bus paths, review initial types, access and the values after
+loss of communication. Keep the monitoring service free of writable ESS limits.
 
 ## Coding guidelines
 

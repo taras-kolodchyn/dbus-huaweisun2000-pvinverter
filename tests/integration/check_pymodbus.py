@@ -10,6 +10,9 @@ import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "src"))
 
+from dbus_huaweisun2000_pvinverter.connector_modbus import (  # noqa: E402
+    ModbusDataCollector2000Delux,
+)
 from dbus_huaweisun2000_pvinverter.power_readiness import PowerProbe  # noqa: E402
 from dbus_huaweisun2000_pvinverter.smart_meter import SmartMeterMonitor  # noqa: E402
 from dbus_huaweisun2000_pvinverter.sun2000_modbus.inverter import (  # noqa: E402
@@ -21,7 +24,9 @@ from dbus_huaweisun2000_pvinverter.sun2000_modbus.registers import (  # noqa: E4
     InverterEquipmentRegister,
 )
 
-REGISTERS = {32069: 2300, 32080: 0, 32081: 5800}
+REGISTERS = dict.fromkeys(range(32008, 32091), 0)
+REGISTERS.update({32069: 2300, 32081: 5800, 32089: 512, 30075: 0, 30076: 30000})
+REGISTERS.update({32106: 0, 32107: 460, 32114: 0, 32115: 120})
 REGISTERS.update(dict.fromkeys(range(37100, 37139), 0))
 REGISTERS.update({37100: 1, 37113: 65535, 37114: 65036, 37125: 1, 37138: 1})
 REGISTERS.update(
@@ -59,6 +64,7 @@ class RegisterServer(socketserver.BaseRequestHandler):
             payload = self.receive(length - 1)
             if payload is None:
                 return
+            self.server.functions.append(payload[0])
             function, address, count = struct.unpack(">BHH", payload)
             if protocol != 0 or unit not in (0, 7) or function != 3:
                 response = bytes([function | 0x80, 3])
@@ -93,6 +99,7 @@ class RealPymodbusTest(unittest.TestCase):
         with socketserver.ThreadingTCPServer(
             ("127.0.0.1", 0), RegisterServer
         ) as server:
+            server.functions = []
             server.daemon_threads = True
             worker = threading.Thread(target=server.serve_forever, daemon=True)
             worker.start()
@@ -153,11 +160,19 @@ class RealPymodbusTest(unittest.TestCase):
                         self.assertEqual(
                             driver.read(InverterEquipmentRegister.ActivePower), 5800
                         )
+                # Exercise the real collector too, including optional alarm reads.
+                collector = ModbusDataCollector2000Delux(
+                    inverter_factory=lambda **kwargs: driver
+                )
+                collector.enable_diagnostics(alarms=True)
+                self.assertEqual(collector.getData()["/Ac/Power"], 5800)
+                self.assertEqual(collector.getData()["/Diagnostics/DeviceStatus"], 512)
             finally:
                 if driver is not None:
                     driver.disconnect()
                 server.shutdown()
                 worker.join(timeout=5)
+            self.assertEqual(set(server.functions), {3}, server.functions)
 
 
 if __name__ == "__main__":

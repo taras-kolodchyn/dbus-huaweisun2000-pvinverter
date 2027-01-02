@@ -1,6 +1,45 @@
-# Driver validation history through ccb30b9
+# Driver validation history through ecc988f
 
 This archive preserves the results previously reported in [PR #12](https://github.com/taras-kolodchyn/dbus-huaweisun2000-pvinverter/pull/12). Counts and scenarios refer to the named revisions. Older tests include controls that have since been removed. Simulations describe offline behavior only. See the [local checks](../README.md#driver-coverage-and-mutation-tests) for the current procedure.
+
+The install checks for these older revisions could return success before testing installation. The later lifecycle test requires a completion marker and checks boot and removal from `/` under `sh`.
+
+## Offline tool coverage · ecc988f
+
+**2,677 tests and 242 subtests passed** locally on Python 3.15.3. Black, Flake8/C901, strict mypy (94 files) and `git diff --check` passed.
+
+| `tools/` | dfa1478 | aea9f45 | ecc988f |
+|---|---:|---:|---:|
+| Statements | 80.94% | 97.13% | 10,154/10,366 (97.95%) |
+| Branches | 78.52% | 93.74% | **3,733/3,896 (95.82%)** |
+| Combined | 80.28% | 96.21% | **97.37%** |
+
+Both local 95% checks passed with `--branch --source=tools`. With the same 62 files and exclusions as aea9f45, 80 new tests added 81 covered branches across 15 modules without losses. README checks raw branch counts.
+
+Tests cover malformed Modbus replies, crash recovery, stale readings, shading, generator limits and GX backups. Tests and README only. No hardware writes or changes to trial 42019.
+
+[Python CI](https://github.com/taras-kolodchyn/dbus-huaweisun2000-pvinverter/actions/runs/53271989132) matched both counts on Python 3.12.16. Audit, PyModbus TCP, install/uninstall, Compose and [CodeQL](https://github.com/taras-kolodchyn/dbus-huaweisun2000-pvinverter/actions/runs/53271985193) passed.
+
+aea9f45 · 2,597 tests + 242 subtests · [CI](https://github.com/taras-kolodchyn/dbus-huaweisun2000-pvinverter/actions/runs/53270140825) · [CodeQL](https://github.com/taras-kolodchyn/dbus-huaweisun2000-pvinverter/actions/runs/53270137018)
+
+## Offline tool refactor checks · dfa1478
+
+2,443 local tests passed, including 13 regressions for foreign limits, ramps, inputs and meter history.
+
+| McCabe complexity | ccb30b9 | dfa1478 |
+|---|---:|---:|
+| Functions over 10 in `src/` and `tools/` | 46 | 0 |
+| Highest score | 27 | 10 |
+| `ess_response._measure` | 27 | 9 |
+| `analyze_ess_trial.read_trial` | 23 | 7 |
+| `VenusPlanner.tick` | 22 | 7 |
+| `replay_victron_shadow.replay` | 21 | 9 |
+
+**Against ccb30b9**, 18 CLI outputs matched byte for byte (synthetic day, AC coupling, grid return, fault sweeps, write budgets, five 90 s timer cases). All 568 serialized results matched too (56 Shadow and house reports or traces, 300 seeded analyses with altered readings, 192 ESS and 20 timer/recovery simulations).
+
+**Four offline lab suites passed** on Python 3.12.3 with private D-Bus and networking disabled. Venus OS 3.90 beta22 `hub4control` 1.4.6 sent no limit requests in monitoring mode. First limits matched Shadow (8,950 W Total on AC-In 2 and AC-Out, 5,950 W Per Phase on AC-Out). All three returned to 30,000 W 58 simulated seconds after the last effective request. Physical timer expiry remains unverified.
+
+[Python CI](https://github.com/taras-kolodchyn/dbus-huaweisun2000-pvinverter/actions/runs/53267871406) and [CodeQL](https://github.com/taras-kolodchyn/dbus-huaweisun2000-pvinverter/actions/runs/53267865580) passed for dfa1478.
 
 ## Driver and simulator refactor · [ccb30b9](https://github.com/taras-kolodchyn/dbus-huaweisun2000-pvinverter/commit/ccb30b9afc5e25b9d2d950db1a060b06d1647c6d)
 

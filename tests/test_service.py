@@ -358,17 +358,16 @@ def test_shadow_only_consumes_existing_reads_and_never_advertises_control():
 
 
 def test_precise_gx_time_stays_bound_to_the_poll(monkeypatch):
-    svc = object.__new__(m.DbusSun2000Service)
-    svc._settings = {"position": 2}
-    svc._victron = m.victron_shadow.VictronShadow()
-    svc._gx_reader = types.SimpleNamespace(snapshot=(21.25, {}))
-    svc._dbusservice = FakeService("test.service")
-    svc._refresh_panel = Mock()
+    from dbus_huaweisun2000_pvinverter import shadow_coordinator
+
+    bus = FakeService("test.service")
+    reader = types.SimpleNamespace(snapshot=None)
+    shadow = m.ShadowCoordinator(bus, reader, lambda: 2, Mock())
     clock = types.SimpleNamespace(
         monotonic=Mock(side_effect=[22, 23, 24, 30]),
         time=Mock(side_effect=[1022, 1024.1]),
     )
-    monkeypatch.setattr(m, "time", clock)
+    monkeypatch.setattr(shadow_coordinator, "time", clock)
     root = m.victron_shadow.ROOT
     for poll, expected in [
         (21.25, 1021.25),
@@ -376,11 +375,11 @@ def test_precise_gx_time_stays_bound_to_the_poll(monkeypatch):
         (23.5, 1023.6),
         (23.5, None),
     ]:
-        svc._gx_reader.snapshot = (poll, {})
-        svc._refresh_victron()
-        assert svc._dbusservice.paths[root + "GxTimestamp"] == pytest.approx(expected)
+        reader.snapshot = (poll, {})
+        shadow.refresh()
+        assert bus.paths[root + "GxTimestamp"] == pytest.approx(expected)
         stamp = None if expected is None else int(expected)
-        assert svc._dbusservice.paths[root + "LastUpdateTimestamp"] == stamp
+        assert bus.paths[root + "LastUpdateTimestamp"] == stamp
     assert clock.time.call_count == 2
 
 
@@ -425,11 +424,13 @@ def test_shadow_failure_leaves_pv_and_meter_polling_intact():
     )
     paths = svc._dbusservice.paths = FaultyPaths(svc._dbusservice.paths)
     svc._smart_meter.poll = Mock(return_value={"State": "online", "Power": 700})
-    svc._shadow.update = Mock(return_value={"State": "active", "Total/Limit": 100})
+    svc._shadow.model.update = Mock(
+        return_value={"State": "active", "Total/Limit": 100}
+    )
     svc._update()
     assert paths["/Diagnostics/Shadow/State"] == "error"
     assert paths["/Diagnostics/Shadow/Total/Limit"] is None
-    svc._shadow.update.side_effect = ValueError("test calculation error")
+    svc._shadow.model.update.side_effect = ValueError("test calculation error")
     svc._update()
     assert paths["/Diagnostics/Shadow/State"] == "error"
     connector.power_sample_valid = False
@@ -1105,11 +1106,11 @@ def test_update_diagnostics_tracks_rolling_latency_average(monkeypatch):
     svc, connector = build_service()
     p = svc._dbusservice.paths
     ticks = iter((1, 1.1, 2, 2.2, 3, 3.3, 4))
-    monkeypatch.setattr(
-        m,
-        "time",
-        types.SimpleNamespace(monotonic=lambda: next(ticks), time=lambda: 123.0),
-    )
+    from dbus_huaweisun2000_pvinverter import poll_cycle, publication
+
+    clock = types.SimpleNamespace(monotonic=lambda: next(ticks), time=lambda: 123.0)
+    monkeypatch.setattr(poll_cycle, "time", clock)
+    monkeypatch.setattr(publication, "time", clock)
     for _ in range(3):
         svc._update()
     connector.getData = lambda: None
@@ -1326,7 +1327,9 @@ def test_position_change_rejects_non_integral_or_boolean_topology(value):
     assert service._settings.get("position") == 1
 
 
-@pytest.mark.parametrize("oneshot,delay", [("50", 100), ("invalid", 2000)])
+@pytest.mark.parametrize(
+    "oneshot,delay", [("50", 100), ("invalid", 2000), (None, None)]
+)
 def test_startup_waits_for_host_and_complete_identity(monkeypatch, oneshot, delay):
     settings = FakeSettingsForService()
     settings.values.update(modbus_host="0.0.0.0", modbus_port=502, modbus_unit=1)
@@ -1339,6 +1342,9 @@ def test_startup_waits_for_host_and_complete_identity(monkeypatch, oneshot, dela
         def run(self):
             if settings.get("modbus_host") == "0.0.0.0":
                 settings.set("modbus_host", "test.invalid")
+                return
+            if services and oneshot is None:
+                assert len(timer) == 1  # No stop timer in continuous operation.
                 return
             _, callback, args = timer[-1]
             assert not callback(*args)
@@ -1368,7 +1374,10 @@ def test_startup_waits_for_host_and_complete_identity(monkeypatch, oneshot, dela
         def set_phase_type(self, value):
             self.topology = value
 
-    monkeypatch.setenv("DBUS_HUAWEISUN2000_ONESHOT", oneshot)
+    if oneshot is None:
+        monkeypatch.delenv("DBUS_HUAWEISUN2000_ONESHOT", raising=False)
+    else:
+        monkeypatch.setenv("DBUS_HUAWEISUN2000_ONESHOT", oneshot)
     monkeypatch.setattr(m, "HuaweiSUN2000Settings", lambda: settings)
     monkeypatch.setattr(m, "ModbusDataCollector2000Delux", Collector)
     monkeypatch.setattr(m, "DbusSun2000Service", lambda **kw: services.append(kw))
@@ -1386,7 +1395,7 @@ def test_startup_waits_for_host_and_complete_identity(monkeypatch, oneshot, dela
         logger = logging.getLogger(name)
         monkeypatch.setattr(logger, "level", logger.level)
     m.main()
-    assert stopped == [10000, delay]
+    assert stopped == ([10000] if delay is None else [10000, delay])
     assert reads == ["test.invalid", "test.invalid"]
     (service,) = services
     assert service["serialnumber"] == "fake"
@@ -1510,8 +1519,8 @@ def test_shadow_error_and_lost_gx_do_not_block_the_next_cycle():
     )
     svc._smart_meter.poll = Mock(return_value={"State": "online", "Power": 150})
     svc._probe.poll = Mock(side_effect=TimeoutError("busy"))
-    svc._victron.observe = Mock(side_effect=ValueError("invalid pair"))
-    svc._publish_shadow = Mock(side_effect=RuntimeError("busy bus"))
+    svc._shadow.victron.observe = Mock(side_effect=ValueError("invalid pair"))
+    svc._shadow._publish_shadow = Mock(side_effect=RuntimeError("busy bus"))
     svc._indicators = types.SimpleNamespace(
         publish=Mock(side_effect=RuntimeError("busy"))
     )
@@ -1521,8 +1530,8 @@ def test_shadow_error_and_lost_gx_do_not_block_the_next_cycle():
     assert paths["/Diagnostics/SmartMeter/Power"] == 150
     assert paths["/Diagnostics/PowerControl/PowerControl"] == 0
     assert timer.called == 2
-    svc._victron.evaluate = Mock(side_effect=ValueError("missing values"))
-    svc._refresh_victron()
+    svc._shadow.victron.evaluate = Mock(side_effect=ValueError("missing values"))
+    svc._shadow.refresh()
     assert paths[m.victron_shadow.ROOT + "State"] == "error"
     assert paths[m.victron_shadow.ROOT + "Limit"] is None
     svc._update()
@@ -1551,18 +1560,18 @@ def test_failed_victron_publication_invalidates_panel_limit_before_recovery():
 
     svc, _ = build_service()
     assert svc._poll_victron() is False
-    svc._refresh_victron()
-    svc._dbusservice = InterruptedService("test.shadow")
-    svc._victron = Mock()
-    svc._victron.evaluate.return_value = dict(State="ready", Limit=2500)
-    svc._refresh_panel = Mock()
-    svc._refresh_victron()
-    invalid = svc._refresh_panel.call_args.kwargs["gx"]
-    assert invalid["State"] == "error"
-    assert invalid["Limit"] is None
-    svc._dbusservice.broken = False
-    svc._refresh_victron()
-    assert svc._refresh_panel.call_args.kwargs["gx"]["Limit"] == 2500
+    bus = InterruptedService("test.shadow")
+    panel = []
+    shadow = m.ShadowCoordinator(bus, None, lambda: 1, panel.append)
+    assert shadow.poll() is False
+    shadow.victron = Mock()
+    shadow.victron.evaluate.return_value = dict(State="ready", Limit=2500)
+    shadow.refresh()
+    assert panel[-1]["State"] == "error"
+    assert panel[-1]["Limit"] is None
+    bus.broken = False
+    shadow.refresh()
+    assert panel[-1]["Limit"] == 2500
 
 
 def test_health_paths_are_read_only_and_invalidated_when_modbus_disconnects(tmp_path):
@@ -1639,3 +1648,95 @@ def test_health_failure_keeps_the_pv_worker_running_without_meter_or_probe(monke
         timer.func()
         assert svc._dbusservice.paths["/UpdateIndex"] == i
         assert timer.called == i + 1
+
+
+def test_reentered_timeout_cannot_queue_a_second_poll_before_probe_finishes(
+    monkeypatch,
+):
+    from concurrent.futures import Future
+
+    work = []
+    replies = []
+
+    def submit(operation):
+        future = Future()
+        work.append((operation, future))
+        return future
+
+    def respond():
+        operation, future = work.pop()
+        future.set_result(operation())
+        callback, result = replies.pop()
+        callback(result)
+
+    monkeypatch.setattr(
+        m.GLib, "idle_add", lambda cb, arg: replies.append((cb, arg)), raising=False
+    )
+    timer = SpyTimeout()
+    settings = FakeSettingsForService()
+    settings.values.update(smart_meter=1, power_probe=1)
+    connector = FakeConnectorForService()
+    connector.getData = lambda: {
+        "/Diagnostics/DeviceStatus": 512,
+        "/Ac/MaxPower": 30000,
+    }
+    connector.invSun2000 = types.SimpleNamespace(
+        read_range=lambda addr, **kw: bytes(kw["quantity"] * 2)
+    )
+    service = m.DbusSun2000Service(
+        "test.overlap",
+        settings,
+        m._build_dbus_paths(),
+        connector,
+        service_factory=FakeService,
+        timeout_add=timer.add,
+        read_executor=types.SimpleNamespace(submit=submit),
+    )
+    assert timer.func() is False
+    for _ in range(3):  # PV, meter, then the readiness probe
+        assert service._update() is False
+        assert len(work) == 1
+        assert timer.called == 1
+        respond()
+    assert not work and not replies
+    assert timer.called == 2
+    assert service._dbusservice.paths["/UpdateIndex"] == 1
+    assert timer.func() is False
+    assert len(work) == 1
+
+
+def test_worker_rejection_cannot_permanently_wedge_the_cycle(monkeypatch):
+    from concurrent.futures import Future
+
+    pending = []
+
+    def submit(operation):
+        if not pending:
+            pending.append("retry")
+            raise RuntimeError("worker unavailable")
+        result = Future()
+        result.set_result(operation())
+        return result
+
+    monkeypatch.setattr(m.GLib, "idle_add", lambda fn, *args: fn(*args), raising=False)
+    timer = SpyTimeout()
+    settings = FakeSettingsForService()
+    settings.values.update(power_probe=1)
+    connector = FakeConnectorForService()
+    connector.invSun2000 = types.SimpleNamespace(read_range=Mock())
+    service = m.DbusSun2000Service(
+        "test.rejected",
+        settings,
+        m._build_dbus_paths(),
+        connector,
+        service_factory=FakeService,
+        timeout_add=timer.add,
+        read_executor=types.SimpleNamespace(submit=submit),
+    )
+    timer.func()
+    assert service._dbusservice.paths["/Connected"] == 0
+    assert timer.called == 2 and timer.ms == 5000
+    timer.func()
+    assert service._dbusservice.paths["/Connected"] == 1
+    assert timer.called == 3
+    assert connector.calls == 1

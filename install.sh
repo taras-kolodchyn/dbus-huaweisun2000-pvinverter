@@ -1,7 +1,7 @@
 #!/bin/bash
 set -eu
 
-SCRIPT_DIR=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" >/dev/null 2>&1 && pwd)
+SCRIPT_DIR=$(cd -- "$(dirname -- "$0")" >/dev/null 2>&1 && pwd)
 SERVICE_NAME=$(basename "$SCRIPT_DIR")
 RC_LOCAL="/data/rc.local"
 GUI_V2_DIR="/opt/victronenergy/gui-v2"

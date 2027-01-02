@@ -68,6 +68,7 @@ sys.path.insert(0, str(SRC_DIR))
 
 import dbus_huaweisun2000_pvinverter.connector_modbus as cm  # noqa: E402
 from dbus_huaweisun2000_pvinverter.sun2000_modbus import datatypes  # noqa: E402
+from dbus_huaweisun2000_pvinverter import modbus_groups as groups  # noqa: E402
 from dbus_huaweisun2000_pvinverter.sun2000_modbus import registers  # noqa: E402
 
 
@@ -129,8 +130,8 @@ def test_missing_rating_keeps_legacy_display_default_but_disables_shadow_estimat
 
 def _build_main_range_payload(values):
     return _build_range_payload(
-        cm._MAIN_DATA_RANGE["start"],
-        cm._MAIN_DATA_RANGE["end"],
+        groups._MAIN_DATA_RANGE["start"],
+        groups._MAIN_DATA_RANGE["end"],
         {
             registers.InverterEquipmentRegister.DeviceStatus: values[
                 registers.InverterEquipmentRegister.DeviceStatus
@@ -176,22 +177,22 @@ def _build_pv_input_range_payload(values):
         _current_key,
         voltage_register,
         current_register,
-    ) in cm._PV_STRING_SPECS:
+    ) in groups._PV_STRING_SPECS:
         if voltage_register in values:
             payload_values[voltage_register] = values[voltage_register]
         if current_register in values:
             payload_values[current_register] = values[current_register]
 
     return _build_range_payload(
-        cm._PV_INPUT_DATA_RANGE["start"],
-        cm._PV_INPUT_DATA_RANGE["end"],
+        groups._PV_INPUT_DATA_RANGE["start"],
+        groups._PV_INPUT_DATA_RANGE["end"],
         payload_values,
     )
 
 
 def _build_combined_live_range_payload(values):
     payload_values = {}
-    for register in cm._MAIN_DATA_RANGE["registers"].values():
+    for register in groups._MAIN_DATA_RANGE["registers"].values():
         if register in values:
             payload_values[register] = values[register]
 
@@ -200,27 +201,27 @@ def _build_combined_live_range_payload(values):
         _current_key,
         voltage_register,
         current_register,
-    ) in cm._PV_STRING_SPECS:
+    ) in groups._PV_STRING_SPECS:
         if voltage_register in values:
             payload_values[voltage_register] = values[voltage_register]
         if current_register in values:
             payload_values[current_register] = values[current_register]
 
     return _build_range_payload(
-        cm._LIVE_COMBINED_DATA_RANGE["start"],
-        cm._LIVE_COMBINED_DATA_RANGE["end"],
+        groups._LIVE_COMBINED_DATA_RANGE["start"],
+        groups._LIVE_COMBINED_DATA_RANGE["end"],
         payload_values,
     )
 
 
-MAIN_RANGE_KEY = (cm._MAIN_DATA_RANGE["start"], cm._MAIN_DATA_RANGE["end"])
+MAIN_RANGE_KEY = (groups._MAIN_DATA_RANGE["start"], groups._MAIN_DATA_RANGE["end"])
 PV_INPUT_RANGE_KEY = (
-    cm._PV_INPUT_DATA_RANGE["start"],
-    cm._PV_INPUT_DATA_RANGE["end"],
+    groups._PV_INPUT_DATA_RANGE["start"],
+    groups._PV_INPUT_DATA_RANGE["end"],
 )
 COMBINED_LIVE_RANGE_KEY = (
-    cm._LIVE_COMBINED_DATA_RANGE["start"],
-    cm._LIVE_COMBINED_DATA_RANGE["end"],
+    groups._LIVE_COMBINED_DATA_RANGE["start"],
+    groups._LIVE_COMBINED_DATA_RANGE["end"],
 )
 
 
@@ -2013,3 +2014,31 @@ def test_cached_groups_are_isolated_and_empty_refresh_cannot_extend_freshness():
     now += 1
     assert not cache.fresh(group, cache.lookup(group))
     assert cache.stamp(group, 0) == 100
+
+
+def test_clock_regression_never_reuses_future_block_as_fresh():
+    client = DiagnosticDongle(values=build_values())
+    now = 100
+    collector = cm.ModbusDataCollector2000Delux(
+        inverter_factory=lambda **kw: client, time_fn=lambda: now
+    )
+    collector.getData()
+    now -= 1
+    collector.getData()
+    assert client.read_range_calls.count(COMBINED_LIVE_RANGE_KEY) == 2
+    assert client.read_range_calls.count((30075, 30076)) == 2
+
+
+def test_repeated_alarm_opt_in_preserves_throttle_and_can_be_disabled():
+    client = DiagnosticDongle(values=build_values())
+    now = 100
+    collector = cm.ModbusDataCollector2000Delux(
+        inverter_factory=lambda **kw: client, time_fn=lambda: now
+    )
+    for enabled in (True, True, False):
+        collector.enable_diagnostics(alarms=enabled)
+        collector.getData()
+        assert (collector.diagnostic_sample.alerts is not None) == enabled
+        now += 1
+    assert client.read_range_calls.count((32008, 32010)) == 1
+    assert client.read_range_calls.count((32090, 32090)) == 1
