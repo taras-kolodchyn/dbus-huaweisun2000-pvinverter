@@ -259,3 +259,21 @@ def test_tighter_island_cap_survives_reboot_and_larger_proposal():
     assert sup.tick(16, 14000, 1000, source="island").state == "checking"
     assert sup.tick(17, 14000, 1000, source="island").target_watts == 1000
     assert sup.tick(18, 500, 1000, source="island").command_watts == 500
+
+
+@pytest.mark.parametrize(
+    "time,readback", [(1, 0), (0, 0), (True, 0), (2, -1), (2, 30001), (2, False)]
+)
+def test_invalid_sample_after_generator_cut_cannot_release_the_limit(time, readback):
+    planner = SourceRecovery("lab", RATING, 90)
+    assert planner.tick(1, None, RATING, source="generator").command_watts == 0
+    bad = planner.tick(time, RATING, readback, source="grid")
+    assert bad.state == "conflict" and bad.command_watts is None
+    for t in range(3, 10):
+        assert planner.tick(t, RATING, 0, source="grid").command_watts is None
+
+
+@pytest.mark.parametrize("gap", [0, 7, True, 1.5])
+def test_grid_requalification_requires_a_bounded_integer_gap(gap):
+    with pytest.raises(ValueError, match="fresh proposals"):
+        SourceRecovery("lab", RATING, 90, proposal_gap=gap)

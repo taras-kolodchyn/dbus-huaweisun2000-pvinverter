@@ -185,3 +185,22 @@ def test_writer_crashes_leave_the_simulated_inverter_running(tmp_path):
     assert out["lost-ack"]["observed_w"] == out["confirmed"]["observed_w"] == 9000
     assert out["external"]["observed_w"] == 5000
     assert out["before-send"]["state"] == out["lost-ack"]["state"] == "dispatch-unknown"
+
+
+def test_restart_matrix_never_inherits_command_authority(tmp_path):
+    from simulate_ess_restart import simulate
+
+    results = simulate(tmp_path)
+    assert {key: row["state"] for key, row in results.items()} == {
+        "before-send": "dispatch-unknown",
+        "lost-ack": "dispatch-unknown",
+        "ack": "unconfirmed",
+        "confirmed": "requalify",
+        "external": "foreign-limit",
+        "bad-clock": "clock-untrusted",
+        "generator": "source-unverified",
+        "island": "source-unverified",
+    }
+    for row in results.values():
+        assert row["control_authorized"] is False
+        assert row["command_w"] is None

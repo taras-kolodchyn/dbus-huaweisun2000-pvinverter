@@ -1,21 +1,13 @@
 import csv
 import io
-from pathlib import Path
-import subprocess
-import sys
 
 import pytest
 
-TOOL = Path(__file__).resolve().parents[1] / "tools" / "simulate_power_limit.py"
+from offline_cli import compare_isolated
 
 
 def simulate(*args):
-    # Run without site packages, in particular PyModbus and D-Bus.
-    return subprocess.run(
-        [sys.executable, "-I", "-S", str(TOOL), *args],
-        capture_output=True,
-        text=True,
-    )
+    return compare_isolated("simulate_power_limit.py", *args)
 
 
 def test_demo():

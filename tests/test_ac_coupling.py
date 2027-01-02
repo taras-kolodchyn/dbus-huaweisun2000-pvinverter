@@ -2,10 +2,11 @@ import csv
 import io
 import json
 from pathlib import Path
-import subprocess
 import sys
 
 import pytest
+
+from offline_cli import compare_isolated
 
 TOOLS = Path(__file__).resolve().parents[1] / "tools"
 sys.path.insert(0, str(TOOLS))
@@ -173,11 +174,7 @@ def test_reject_invalid_scenarios(options):
 
 
 def cli(*args):
-    return subprocess.run(
-        [sys.executable, "-I", "-S", str(TOOLS / "simulate_ac_coupling.py"), *args],
-        capture_output=True,
-        text=True,
-    )
+    return compare_isolated("simulate_ac_coupling.py", *args)
 
 
 def test_cli_is_standalone_and_csv_preserves_step():

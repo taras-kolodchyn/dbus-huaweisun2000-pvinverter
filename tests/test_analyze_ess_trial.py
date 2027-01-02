@@ -1,13 +1,11 @@
 import csv
 import io
 import json
-from pathlib import Path
-import subprocess
-import sys
 
 import pytest
 
-TOOLS = Path(__file__).resolve().parents[1] / "tools"
+from offline_cli import compare_isolated as cli
+
 INITIAL = {"40125": 1000, "40126": 30000, "42014": 0, "42017": 500, "42019": 0}
 
 
@@ -55,14 +53,6 @@ def trial(tmp_path):
         dict(state="compared", pending=[], restored=["A", "B"]),
     )
     return tmp_path
-
-
-def cli(tool, *args):
-    return subprocess.run(
-        [sys.executable, "-I", "-S", str(TOOLS / tool), *args],
-        capture_output=True,
-        text=True,
-    )
 
 
 def analyze(path):

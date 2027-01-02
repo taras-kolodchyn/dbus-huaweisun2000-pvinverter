@@ -1559,6 +1559,19 @@ echo "$reports"
 
 The coverage report combines statements and branches. For separate rates, use `covered_lines / num_statements` and `covered_branches / num_branches` under `totals` in the JSON. The scope is the installed driver source tree, excluding the offline tools and test fixtures.
 
+To check the **95% combined coverage target for `tools/`** separately, run the full suite from the checkout. Keep the driver and tool reports in separate files.
+
+```bash
+export PYTHONPATH="$PWD/src:$PWD/tools"
+reports="$(mktemp -d)"
+export COVERAGE_FILE="$reports/tools.coverage"
+python3.12 -m coverage run --branch --source=tools -m pytest -q
+python3.12 -m coverage json -o "$reports/tools.json"
+python3.12 -m coverage report --precision=2 --fail-under=95
+```
+
+The tool tests compare selected command outputs with isolated Python runs, replay synthetic captures and exercise the Smart Dongle emulator over loopback. The private D-Bus tests use in-memory adapters. These checks do not establish the response of a physical inverter.
+
 The [mutation plan](tools/mutate_driver.py) targets selected comparisons, boundary conditions, signs and multiplications in the driver. It checks each original test module before changing one operator at a time in a temporary copy. A failing test names the detected change in `killed_by`. A broken baseline, collection failure, skip or timeout invalidates the run. Unreviewed survivors cause a nonzero exit. Reviewed equivalents remain in the raw survivor count. The score describes only the selected mutations and cannot establish device safety.
 
 ### Strict type checks

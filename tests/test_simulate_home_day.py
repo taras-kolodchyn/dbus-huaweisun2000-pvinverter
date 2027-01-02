@@ -3,10 +3,11 @@
 import csv
 from io import StringIO
 from pathlib import Path
-import subprocess
 import sys
 
 import pytest
+
+from offline_cli import compare_isolated
 
 TOOLS = Path(__file__).resolve().parents[1] / "tools"
 sys.path.insert(0, str(TOOLS))
@@ -207,11 +208,18 @@ def test_island_surplus_is_neither_exported_nor_stored_in_a_full_battery(mode):
     ],
 )
 def test_invalid_cli_settings_fail_before_any_output(flag, value):
-    result = subprocess.run(
-        [sys.executable, "-I", "-S", str(TOOLS / "simulate_home_day.py"), flag, value],
-        capture_output=True,
-        text=True,
-    )
+    result = compare_isolated("simulate_home_day.py", flag, value)
     assert result.returncode == 2
     assert "error:" in result.stderr and "unrecognized arguments" not in result.stderr
     assert not result.stdout
+
+
+def test_unknown_modes_and_invalid_intervals_fail_before_sampling():
+    from simulate_home_day import converters
+
+    with pytest.raises(ValueError, match="per-phase"):
+        next(samples(Config(), "sum", []))
+    with pytest.raises(ValueError, match="seconds"):
+        compare(Config(), interval=2)
+    with pytest.raises(ValueError, match="priority"):
+        converters((0, 0, 0), 0.95, 0, 0, 0, priority="grid")

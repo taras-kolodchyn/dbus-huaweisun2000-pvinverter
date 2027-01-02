@@ -935,3 +935,54 @@ def test_quota_refuses_rebound_without_delaying_a_zero_request(session):
     lab.advance(48000)
     assert lab.device.writes == [9000, 0]
     assert lab.summary()["confirmed"] == 2
+
+
+@pytest.mark.parametrize(
+    "fault,reason",
+    [
+        ("trailing-byte", "invalid-reply"),
+        ("wrong-transaction", "invalid-transaction"),
+        ("wrong-register", "invalid-reply"),
+        ("invalid-pv", "invalid-pv"),
+    ],
+)
+def test_corrupt_response_cannot_confirm_or_retry_a_cut(
+    session, monkeypatch, fault, reason
+):
+    lab = session(policy="adaptive-blocks")
+    lab.advance(2000)
+    assert lab.observed == 30000
+    exchange = lab.device.exchange
+
+    def reply(op):
+        frame = exchange(op)
+        if op.kind == "pv" and fault == "invalid-pv":
+            return frame[:-4] + (30001).to_bytes(4, "big")
+        if op.watts is None:
+            return frame
+        if fault == "trailing-byte":
+            return frame + b"\x00"
+        if fault == "wrong-transaction":
+            return (op.tx - 1).to_bytes(2, "big") + frame[2:]
+        if fault == "wrong-register":
+            return frame[:-4] + (40125).to_bytes(2, "big") + frame[-2:]
+        return frame
+
+    monkeypatch.setattr(lab.device, "exchange", reply)
+    if fault != "invalid-pv":
+        assert lab.request(9000)
+    lab.advance(15000)
+    assert lab.state == reason and lab.observed is None
+    assert not lab.request(0) and not lab.request(30000)
+    lab.advance(30000)
+    assert lab.confirmed == 0
+    assert lab.device.writes == ([] if fault == "invalid-pv" else [9000])
+
+
+@pytest.mark.parametrize("signal", [None, 0, 1, "false"])
+def test_ambiguous_night_signal_does_not_cancel_verification(session, signal):
+    lab = started(session)
+    with pytest.raises(ValueError, match="day/night"):
+        lab.night(signal)
+    lab.advance(5000)
+    assert lab.observed == 9000 and lab.confirmed == 1
