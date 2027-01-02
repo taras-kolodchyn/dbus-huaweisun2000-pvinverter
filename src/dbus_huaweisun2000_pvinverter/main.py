@@ -15,7 +15,7 @@ from typing import Any
 from gi.repository import GLib
 from dbus.mainloop.glib import DBusGMainLoop
 
-from . import bootstrap, config, lifecycle, pv_diagnostics
+from . import bootstrap, config, lifecycle, pv_diagnostics, recovery
 from .connector_modbus import ModbusDataCollector2000Delux
 from .diagnostics import Diagnostics, load_meter
 from .meter_energy import MeterEnergy
@@ -30,6 +30,7 @@ from .formatters import FORMATTERS  # noqa: F401 - retained for service clients
 from .telemetry import Row as Sample
 from .polling import PollState
 from .poll_cycle import PollCoordinator
+from .poll_watchdog import ModbusStall
 from .publication import PVPublisher
 from .settings import HuaweiSUN2000Settings
 
@@ -212,12 +213,26 @@ def main() -> None:
             stack.callback(settings.dbus_conn.close)
             run = stack.enter_context(lifecycle.Lifecycle())
             settings.request_restart = run.request_stop
+            guard = recovery.reserve(run)
+            if run.stopping:
+                return
+            if guard is not None:
+                guard.check_endpoint(settings)
             writer = stack.enter_context(HistoryWriter())
             found = bootstrap.discover(settings, run, stack)
             if found is None:
                 return
             modbus, staticdata, reads = found
-            _serve(settings, modbus, staticdata, reads, run, writer)
+            if guard is not None:
+                guard.verify(modbus.identity)
+            try:
+                _serve(settings, modbus, staticdata, reads, run, writer)
+            except ModbusStall:
+                stack.close()
+                recovery.arm(modbus.identity, guard)
+                raise
+            if guard is not None and modbus.power_sample_valid:
+                recovery.STATE.unlink(missing_ok=True)
     except Exception:
         LOG.exception("Error in main loop")
         raise SystemExit(1) from None

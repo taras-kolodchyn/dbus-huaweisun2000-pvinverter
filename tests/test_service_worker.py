@@ -190,7 +190,9 @@ def test_main_loop_failure_releases_worker_and_logs_the_original_error(
     settings = FakeSettingsForService()
     settings.dbus_conn = Mock()
     monkeypatch.setattr(m, "HuaweiSUN2000Settings", lambda: settings)
-    monkeypatch.setattr(m.lifecycle, "Lifecycle", MagicMock())
+    lifecycle = MagicMock()
+    lifecycle.return_value.__enter__.return_value.stopping = False
+    monkeypatch.setattr(m.lifecycle, "Lifecycle", lifecycle)
     monkeypatch.setattr(
         m.bootstrap,
         "discover",

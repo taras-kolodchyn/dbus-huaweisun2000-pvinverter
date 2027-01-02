@@ -144,3 +144,12 @@ def test_valid_backup_is_restored_and_queued_in_background(tmp_path):
         assert restored.period == 0
         assert writer.status().recovered == 1
     assert path.read_bytes() == original
+
+
+def test_boot_guard_requires_a_checksum_even_though_legacy_history_allows_none(
+    tmp_path,
+):
+    path = tmp_path / "guard"
+    path.write_text(json.dumps(snapshot()))
+    with pytest.raises(ValueError):
+        history.read_snapshot(path, require_checksum=True)

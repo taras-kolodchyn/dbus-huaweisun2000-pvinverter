@@ -15,7 +15,7 @@ from gi.repository import GLib
 
 from . import power_readiness, pv_diagnostics
 from .publication import PVPublisher
-from .poll_watchdog import Expiry, Phase, PollWatchdog
+from .poll_watchdog import Expiry, ModbusStall, Phase, PollWatchdog
 from .samples import Fields, MonotonicSeconds, is_power
 from .smart_meter import SmartMeterMonitor
 from .telemetry import Row
@@ -109,6 +109,15 @@ class PollCoordinator:
             self._deliver(pending)
         else:
             self._check_expiry()
+            if (
+                pending is not None
+                and self._watch.stalled(time.monotonic())
+                and not pending.future.done()
+            ):
+                # The worker still owns the socket. Fence its queued completion
+                # before unwinding Lifecycle, even if it returns during shutdown.
+                self._pending_read = None
+                raise ModbusStall(f"Modbus worker stalled during {pending.stage}")
         return True
 
     def _check_expiry(self) -> None:

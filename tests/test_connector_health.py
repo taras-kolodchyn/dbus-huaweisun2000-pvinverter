@@ -79,7 +79,10 @@ def test_expired_string_cache_does_not_appear_live_in_diagnostics():
     c.getData()
     client.failed = True
     now = 3
-    c.getData()
+    data = c.getData()
+    for path in ("/Pv/V", "/Pv/I", "/Dc/0/Voltage", "/Dc/0/Current"):
+        assert data[path] is None
+    assert data["/Ac/Power"] is not None
     assert c.diagnostic_sample.strings == []
     assert c.diagnostic_sample.temperature == 43.2
     client.failed = False

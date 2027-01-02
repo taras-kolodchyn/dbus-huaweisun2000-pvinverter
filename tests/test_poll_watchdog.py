@@ -490,3 +490,66 @@ def test_reverified_session_cannot_reuse_an_old_meter_or_probe_cycle(rig):
     assert rig.paths["/Diagnostics/Shadow/Total/Limit"] is None
     rig.drain()
     assert [r[0] for r in rig.reads if isinstance(r, tuple)] == [37100, 40125]
+
+
+@pytest.mark.parametrize("stage", ["pv", "meter", "probe"])
+def test_permanent_stall_stops_service_once_without_accepting_late_reply(rig, stage):
+    tick = start(rig)
+    rig.clock.now += 6
+    rig.timers.func()
+    for _ in range(("pv", "meter", "probe").index(stage)):
+        rig.respond()
+    before = rig.reads.copy()
+    rig.clock.now += 13
+    assert tick()
+    assert rig.paths["/Connected"] == 0
+    rig.clock.now += 287
+    assert tick()
+    rig.clock.now += 0.01
+    with pytest.raises(TimeoutError, match=stage):
+        tick()
+    assert rig.paths["/Diagnostics/FailureCount"] == 1
+    assert rig.paths["/Diagnostics/Shadow/Victron/Limit"] is None
+    assert rig.reads == before and len(rig.work) == 1
+    scheduled = rig.timers.calls.copy()
+    rig.respond()
+    rig.service._update()
+    tick()
+    assert rig.paths["/Connected"] == 0
+    assert not rig.work and rig.timers.calls == scheduled
+
+
+def test_completed_but_unannounced_read_does_not_require_process_restart(rig):
+    tick = start(rig)
+    rig.timers.func()
+    rig.clock.now += 3600
+    action, future = rig.work.pop()
+    rig.service._cycle._post = lambda cb: None
+    future.set_result(action())
+    rig.service._cycle._post = None
+    tick()
+    assert rig.paths["/Connected"] == 0 and rig.timers.ms == 5000
+    rig.clock.now += 5
+    rig.timers.func()
+    rig.drain()
+    assert rig.paths["/Connected"] == 1
+
+
+def test_worker_finishing_during_offline_publication_still_drains(rig):
+    tick = start(rig)
+    cycle = rig.service._cycle
+    rig.timers.func()
+    rig.clock.now += 301
+    action, future = rig.work.pop()
+    cycle._post = lambda cb: None
+    publish = cycle.publisher.publish_offline
+
+    def finish(*args):
+        publish(*args)
+        future.set_result(action())
+
+    cycle.publisher.publish_offline = finish
+    assert tick()
+    assert tick()
+    assert rig.timers.ms == 5000 and rig.paths["/Connected"] == 0
+    assert rig.paths["/Diagnostics/FailureCount"] == 1

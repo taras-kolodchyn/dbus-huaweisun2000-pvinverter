@@ -84,3 +84,21 @@ SERVICE_METRICS: dict[str, RegisterMetric | DerivedMetric] = {
     **DIRECT_REGISTER_METRICS,
     **DERIVED_SERVICE_METRICS,
 }
+
+# Every new measurement expires with its sample unless explicitly retained.
+# Status text is set separately so it can describe an offline transition.
+RETAINED_METRICS = frozenset(
+    {
+        "/Ac/NumberOfPhases",
+        *(
+            f"/Ac/{prefix}Energy/{period}"
+            for prefix in ("", "L1/", "L2/", "L3/")
+            for period in ("Forward", "Today")
+        ),
+    }
+)
+LIVE_METRICS = tuple(
+    path
+    for path in SERVICE_METRICS
+    if path not in RETAINED_METRICS and path != "/Status"
+) + ("/StatusCode", "/Diagnostics/DeviceStatus", "/Latency")
