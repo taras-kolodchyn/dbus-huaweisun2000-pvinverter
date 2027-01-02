@@ -1,0 +1,14 @@
+{
+  "dependencies": {
+    "marked": "17.0.5",
+    "sanitize-html": "2.19.0"
+  },
+  "name": "sun2000-field-guide",
+  "scripts": {
+    "build": "node build.cjs"
+  },
+  "engines": {
+    "node": ">=22.13.0"
+  },
+  "private": true
+}

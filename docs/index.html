@@ -1,0 +1,1498 @@
+<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="referrer" content="no-referrer"><meta name="description" content="Illustrated setup, configuration and troubleshooting for Huawei SUN2000 inverters on Victron GX and VRM. Compare stable v1.2.1 and upcoming v2.0."><meta name="theme-color" content="#102b3f"><title>Huawei SUN2000 · Victron GX</title><style>* {
+  box-sizing: border-box;
+}
+html {
+  font:
+    16px/1.62 -apple-system,
+    BlinkMacSystemFont,
+    "Segoe UI",
+    Arial,
+    sans-serif;
+  color: #172f43;
+  background: #f4f7f9;
+  scroll-padding-top: 24px;
+}
+body {
+  margin: 0;
+}
+button,
+input,
+select {
+  font: inherit;
+  color: inherit;
+}
+button,
+summary {
+  cursor: pointer;
+}
+a {
+  color: #056996;
+  text-underline-offset: 3px;
+  text-decoration-thickness: 1px;
+}
+a:hover {
+  color: #003e56;
+}
+a[href^="https"]::after {
+  content: " ↗";
+  font-size: 12px;
+}
+#wrap {
+  display: grid;
+  grid-template-columns: 280px minmax(0, 1fr);
+  max-width: 1300px;
+  margin: auto;
+  background: white;
+  box-shadow: 0 0 48px #0c293b0a;
+}
+aside {
+  padding: 28px 16px 20px;
+  background: #102b3f;
+  position: sticky;
+  top: 0;
+  align-self: start;
+  height: 100vh;
+  height: 100dvh;
+  overflow: auto;
+  color: #deedf5;
+  scrollbar-width: thin;
+}
+.brand {
+  color: white;
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  font-weight: 690;
+  font-size: 21px;
+  line-height: 1.2;
+  letter-spacing: -0.4px;
+  text-decoration: none;
+  margin: 0 9px 25px;
+}
+.brand:hover {
+  color: white;
+}
+.brand small {
+  display: block;
+  font-weight: 450;
+  font-size: 13px;
+  letter-spacing: 0.1px;
+  margin-top: 3px;
+  color: #acc9d7;
+}
+.brand svg {
+  width: 37px;
+  height: 37px;
+  color: #70decf;
+}
+input[type="search"] {
+  width: 100%;
+  background: #17384e;
+  border: 1px solid #49677b;
+  border-radius: 7px;
+  padding: 8px 12px;
+  font-size: 15px;
+}
+input::placeholder {
+  color: #b9cedb;
+}
+nav h3 {
+  font-size: 11px;
+  letter-spacing: 1.3px;
+  text-transform: uppercase;
+  color: #8edccf;
+  margin: 23px 11px 7px;
+}
+nav h3.dev {
+  color: #ffce83;
+}
+nav a {
+  display: block;
+  font-size: 14px;
+  line-height: 1.32;
+  text-decoration: none;
+  border-radius: 6px;
+  padding: 8px 11px;
+  color: #d9e6ed;
+}
+nav a span {
+  font-size: 12px;
+  margin-right: 10px;
+  opacity: 0.77;
+  font-variant-numeric: tabular-nums;
+}
+nav a[aria-current] {
+  background: #d5f6ef;
+  color: #083b42;
+  font-weight: 650;
+}
+nav a:hover {
+  background: #25516a;
+  color: white;
+}
+nav small {
+  color: #a9c5d1;
+  display: block;
+  margin-top: 4px;
+}
+nav div:not(:has(a:not([hidden]))) {
+  display: none;
+}
+aside footer {
+  margin: 28px 9px 0;
+  font-size: 12px;
+  color: #b4cbda;
+}
+aside footer a {
+  color: white;
+}
+#phone {
+  display: none;
+}
+main {
+  min-width: 0;
+  min-height: 100vh;
+  padding: 32px clamp(24px, 5.5vw, 88px) 68px;
+}
+article {
+  max-width: 815px;
+  margin: auto;
+  overflow-wrap: anywhere;
+}
+.js article:not(.current) {
+  display: none;
+}
+header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  border-bottom: 1px solid #dbe4eb;
+  padding-bottom: 14px;
+  color: #48667a;
+  font-size: 13px;
+}
+header a {
+  color: #456378;
+  text-decoration: none;
+}
+header b {
+  letter-spacing: 1px;
+  text-transform: uppercase;
+  font-size: 11px;
+  color: #0a7169;
+}
+header b.dev {
+  color: #934809;
+}
+h1,
+h2,
+h3 {
+  line-height: 1.22;
+  color: #102b3f;
+  text-wrap: balance;
+}
+h1 {
+  font-size: clamp(30px, 3.25vw, 46px);
+  letter-spacing: -1.4px;
+  margin: 30px 0 18px;
+}
+h2 {
+  margin: 38px 0 10px;
+  font-size: 25px;
+  letter-spacing: -0.6px;
+}
+h3 {
+  margin: 30px 0 12px;
+  font-size: 20px;
+  letter-spacing: -0.3px;
+}
+h1 + h2 {
+  margin-top: 12px;
+}
+p {
+  margin: 12px 0 16px;
+}
+h1 + p {
+  font-size: 17px;
+}
+li {
+  margin: 8px 0;
+}
+ol,
+ul {
+  padding-left: 23px;
+}
+blockquote {
+  background: #fff6e6;
+  border-left: 4px solid #dd8d2e;
+  padding: 12px 18px;
+  margin: 24px 0;
+  font-size: 15px;
+  border-radius: 0 8px 8px 0;
+  color: #633c0f;
+}
+blockquote p {
+  margin: 4px 0;
+}
+figure {
+  margin: 24px 0 12px;
+  border-radius: 9px;
+  overflow: hidden;
+  border: 1px solid #d6e1e8;
+  background: #f2f6f8;
+}
+figure button {
+  padding: 0;
+  border: 0;
+  display: block;
+  width: 100%;
+  cursor: zoom-in;
+  background: #112939;
+}
+img {
+  max-width: 100%;
+  display: block;
+  margin: auto;
+}
+figure img {
+  max-height: 545px;
+  object-fit: contain;
+}
+figcaption {
+  font-size: 12px;
+  padding: 7px 12px;
+  color: #4c6475;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+figcaption span {
+  color: #056996;
+  font-size: 13px;
+}
+figure + p > em:only-child {
+  font-size: 15px;
+  color: #4d6678;
+}
+pre,
+code {
+  font:
+    0.9em/1.58 ui-monospace,
+    Menlo,
+    Consolas,
+    monospace;
+}
+code {
+  background: #edf3f6;
+  padding: 2px 5px;
+  border-radius: 4px;
+  color: #124a63;
+}
+pre {
+  background: #102b3f;
+  padding: 16px 18px;
+  color: #e1f3fb;
+  overflow-x: auto;
+  border-radius: 9px;
+  margin: 20px 0;
+  tab-size: 4;
+}
+pre code {
+  font-size: 14px;
+  color: inherit;
+  background: none;
+  padding: 0;
+}
+.codebar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-size: 12px;
+  letter-spacing: 0.5px;
+  background: #1e4159;
+  color: white;
+  padding: 6px 10px 6px 18px;
+  border-radius: 9px 9px 0 0;
+  margin-top: 20px;
+}
+.codebar + pre {
+  border-radius: 0 0 9px 9px;
+  margin-top: 0;
+}
+.codebar button,
+dialog button {
+  border: 1px solid #83aab9;
+  background: none;
+  border-radius: 6px;
+  padding: 3px 10px;
+  color: white;
+}
+.table {
+  margin: 18px 0 24px;
+  overflow: auto;
+  max-width: 100%;
+  border: 1px solid #d7e2e9;
+  border-radius: 9px;
+}
+table {
+  border-collapse: collapse;
+  width: 100%;
+  font-size: 15px;
+}
+tr:not(:last-child) td,
+th {
+  border-bottom: 1px solid #d7e2e9;
+}
+td,
+th {
+  text-align: left;
+  padding: 11px 13px;
+  vertical-align: top;
+}
+th {
+  background: #edf5f8;
+  color: #173d54;
+  line-height: 1.3;
+}
+td + td,
+th + th {
+  border-left: 1px solid #e2eaee;
+}
+tr:nth-child(even) {
+  background: #f8fbfc;
+}
+details {
+  margin: 21px 0;
+  border-block: 1px solid #d6e1e8;
+  padding: 13px 0;
+}
+summary {
+  font-weight: 650;
+  color: #08678c;
+}
+.next {
+  display: flex;
+  justify-content: space-between;
+  gap: 20px;
+  padding-top: 18px;
+  border-top: 1px solid #dce5eb;
+  margin-top: 42px;
+  font-size: 14px;
+}
+.next a:last-child {
+  text-align: right;
+}
+.flow {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+  padding: 19px 12px;
+  background: #f1f7fa;
+  border-radius: 9px;
+  font-size: 13px;
+}
+.flow b {
+  padding: 8px 11px;
+  border-radius: 6px;
+  background: #143b55;
+  color: white;
+}
+.flow span {
+  color: #056e68;
+  font-weight: 600;
+}
+dialog {
+  padding: 0;
+  border: 0;
+  background: #102b3f;
+  color: white;
+  max-width: 96vw;
+  border-radius: 10px;
+  max-height: 94vh;
+}
+dialog::backdrop {
+  background: #071825e8;
+}
+dialog div {
+  padding: 12px 16px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 20px;
+  font-size: 14px;
+}
+dialog img {
+  max-height: 78vh;
+  max-width: 95vw;
+  object-fit: contain;
+}
+dialog button {
+  flex-shrink: 0;
+}
+@media (max-width: 780px) {
+  html {
+    scroll-padding-top: 74px;
+    font-size: 15.5px;
+  }
+  #wrap {
+    display: block;
+  }
+  aside {
+    display: none;
+    top: 56px;
+    height: calc(100dvh - 56px);
+    position: fixed;
+    left: 0;
+    width: min(335px, 94vw);
+    z-index: 3;
+    box-shadow: 15px 20px 48px #051e3a3d;
+    padding-top: 12px;
+  }
+  aside.open {
+    display: block;
+  }
+  .brand {
+    display: none;
+  }
+  #phone {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 10px 17px;
+    background: #102b3f;
+    color: white;
+    height: 56px;
+    position: sticky;
+    top: 0;
+    z-index: 4;
+  }
+  #phone button {
+    padding: 4px 10px;
+    border-radius: 6px;
+    border: 1px solid #82a4b6;
+    background: none;
+    font-size: 14px;
+  }
+  main {
+    padding: 20px 17px 45px;
+  }
+  header {
+    font-size: 12px;
+  }
+  h1 {
+    margin-top: 19px;
+  }
+  h2 {
+    font-size: 22px;
+  }
+  th,
+  td {
+    font-size: 13px;
+    line-height: 1.45;
+    padding: 9px 7px;
+  }
+  th {
+    overflow-wrap: normal;
+  }
+  pre code {
+    font-size: 13px;
+  }
+  dialog div {
+    font-size: 12px;
+  }
+  pre {
+    padding: 12px;
+  }
+}
+@media print {
+  #wrap {
+    display: block;
+  }
+  aside,
+  #phone,
+  dialog,
+  .next,
+  .codebar,
+  header a,
+  figcaption span {
+    display: none !important;
+  }
+  article,
+  .js article:not(.current) {
+    display: block;
+    break-before: page;
+  }
+  article:first-child {
+    break-before: auto;
+  }
+  main {
+    padding: 0;
+  }
+  figure,
+  pre,
+  tr {
+    break-inside: avoid;
+  }
+  pre {
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+    color: #17354b;
+  }
+  figure img {
+    max-height: 340px;
+  }
+  html {
+    font-size: 12px;
+    background: white;
+  }
+}
+
+figure img {
+  height: auto;
+}
+aside footer .download {
+  display: inline-block;
+  border: 1px solid #698694;
+  border-radius: 7px;
+  padding: 8px 13px;
+  font-size: 14px;
+  font-weight: 600;
+  text-decoration: none;
+  background: #17384e;
+}
+aside footer a:hover {
+  color: #8edccf;
+}
+aside footer .download {
+  margin-bottom: 12px;
+}
+
+header .save {
+  margin-left: auto;
+  color: #006759;
+  font-weight: 600;
+}
+@media (max-width: 420px) {
+  header {
+    gap: 7px;
+  }
+  header .save {
+    margin-left: 0;
+  }
+}
+</style></head><body><div id="phone"><strong>SUN2000 · GX</strong><button aria-controls="contents" aria-expanded="false">☰ Chapters</button></div><div id="wrap"><aside id="contents"><a class="brand" href="#Home"><svg aria-hidden="true" viewBox="0 0 40 40" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round"><circle cx="20" cy="20" r="9"/><path d="M20 2v4M20 34v4M2 20h4M34 20h4M7 7l3 3M30 30l3 3M7 33l3-3M30 10l3-3"/></svg><div>SUN2000<small>Victron GX · Field guide</small></div></a><input type="search" aria-label="Filter chapters" placeholder="Filter chapters by text"><output aria-live="polite"></output><nav><div><h3>Guide</h3><a href="#Home">Overview</a><a href="#Driver-versions">Compare driver versions</a></div><div><h3>Stable · v1.2.1</h3><a href="#Before-you-start"><span>01</span>Before you start</a><a href="#Install-on-Venus-OS"><span>02</span>Install on Venus OS</a><a href="#Configure-the-inverter"><span>03</span>Configure the inverter</a><a href="#Verify-on-GX"><span>04</span>Verify on Cerbo GX</a><a href="#Verify-in-VRM"><span>05</span>Verify in VRM</a></div><div><h3>Help · v1.2.1</h3><a href="#Troubleshooting">Troubleshooting</a><a href="#Update-and-remove">Update and remove</a></div><div><h3 class="dev">v2.0 · In development</h3><small style="padding:0 11px 6px;color:#ffde9e">Cerbo GX only · Venus OS v3.90+</small><a href="#Inverter-status">Inverter status</a><a href="#Huawei-Smart-Meter">Huawei Smart Meter</a><a href="#PV-strings-and-health">PV strings and health</a><a href="#Shadow-Mode">Shadow Mode</a><a href="#Power-diagnostics">Power diagnostics</a></div></nav><footer><a class="download" download href="SUN2000-Guide.html">↓ Download offline guide</a><br>2 January 2027 · English<br><a href="https://github.com/taras-kolodchyn/dbus-huaweisun2000-pvinverter">Project on GitHub</a></footer></aside><main><article id="Home"><header><b>Field guide</b><a class="save" download href="SUN2000-Guide.html">↓ Save offline</a><a href="https://github.com/taras-kolodchyn/dbus-huaweisun2000-pvinverter/wiki/Home" rel="noopener noreferrer" target="_blank">View on Wiki</a></header><h1>Huawei SUN2000 on Victron GX</h1><p>See how much power your SUN2000 is producing, check each phase and follow production in the VRM Portal. The driver reads the inverter over Modbus TCP and publishes a PV inverter service on your GX.</p>
+<p><strong>Stable · <a target="_blank" rel="noopener noreferrer" href="https://github.com/taras-kolodchyn/dbus-huaweisun2000-pvinverter/releases/tag/v1.2.1">v1.2.1</a></strong> for GX installations.</p>
+<blockquote>
+<p><strong>v2.0 is in development</strong> on <code>main</code>. It will support <strong>Cerbo GX only, with Venus OS v3.90 or later</strong>. Earlier versions of Venus OS and other GX devices will be unsupported. <a href="#Driver-versions">Compare features and check your installation</a>.</p>
+</blockquote>
+<p><strong><a href="#Before-you-start">Start here</a></strong> · <a href="#Install-on-Venus-OS">Install on Venus OS</a> · <a target="_blank" rel="noopener noreferrer" href="https://github.com/taras-kolodchyn/dbus-huaweisun2000-pvinverter/releases/download/v1.2.1/dbus-huaweisun2000-pvinverter.zip">Download ZIP</a> · <a href="#Troubleshooting">Fix missing readings</a></p>
+<figure><button aria-label="Enlarge · Huawei SUN2000 on Cerbo GX showing live AC output, three phases and position"><img src="assets/gx-position.png" width="1859" height="711" decoding="async" alt="Huawei SUN2000 on Cerbo GX showing live AC output, three phases and position"></button><figcaption>Cerbo GX · GUI-v2<span>Enlarge ⤢</span></figcaption></figure>
+<p><em>Overview → Solar → Huawei SUN2000. This inverter is delivering <strong>545 W</strong> on AC input 2.</em></p>
+<h3 id="Home--explore-the-live-screens">Explore the live screens</h3>
+<div class="table"><table>
+<thead>
+<tr>
+<th><a href="#Verify-on-GX">Cerbo GX</a></th>
+<th><a href="#Verify-in-VRM">VRM Portal</a></th>
+</tr>
+</thead>
+<tbody><tr>
+<td>Find the inverter under Solar, check each phase and identify the device.</td>
+<td>Match the PV inverter to the GX and compare power with daily energy.</td>
+</tr>
+</tbody></table></div>
+<figure><button aria-label="Enlarge · VRM shows how the PV inverter and solar chargers contribute to total solar power"><img src="assets/vrm-flow.png" width="1860" height="970" decoding="async" alt="VRM shows how the PV inverter and solar chargers contribute to total solar power"></button><figcaption>VRM Portal<span>Enlarge ⤢</span></figcaption></figure>
+<p><em>On this installation, 697 W from the inverter and 667 W from the chargers add up to 1,364 W of solar power.</em></p>
+<h3 id="Home--install-and-verify-v121">Install and verify v1.2.1</h3>
+<div class="table"><table>
+<thead>
+<tr>
+<th>Step</th>
+<th>You are ready to continue when…</th>
+</tr>
+</thead>
+<tbody><tr>
+<td><strong>01</strong> <a href="#Before-you-start">Check compatibility</a></td>
+<td>You know your model, firmware, Modbus host, port and unit ID.</td>
+</tr>
+<tr>
+<td><strong>02</strong> <a href="#Install-on-Venus-OS">Install the driver</a></td>
+<td>The service is up and waiting for an address.</td>
+</tr>
+<tr>
+<td><strong>03</strong> <a href="#Configure-the-inverter">Configure the inverter</a></td>
+<td>The GX reads AC power from your inverter.</td>
+</tr>
+<tr>
+<td><strong>04</strong> <a href="#Verify-on-GX">Verify on GX</a></td>
+<td>You can identify the inverter, position and phase readings.</td>
+</tr>
+<tr>
+<td><strong>05</strong> <a href="#Verify-in-VRM">Verify in VRM</a></td>
+<td>The same inverter is present in the device list.</td>
+</tr>
+</tbody></table></div>
+<p>Already running the driver? <a href="#Update-and-remove">Restart, update, roll back or remove it</a>.</p>
+<h3 id="Home--v20-in-development">v2.0 in development</h3>
+<p>These guides describe work in progress for Cerbo GX on Venus OS v3.90 or later. The <a href="#Driver-versions">version comparison</a> explains which screens and commands you can expect on the stable release.</p>
+<ul>
+<li><a href="#Inverter-status">Inverter status</a> — distinguish a shutdown from a communication failure.</li>
+<li><a href="#Huawei-Smart-Meter">Huawei Smart Meter</a> — read import, export and daily energy in English or Ukrainian.</li>
+<li><a href="#PV-strings-and-health">PV strings and health</a> — interpret string readings and alarm history.</li>
+<li><a href="#Shadow-Mode">Shadow Mode</a> — compare two simulated limits.</li>
+<li><a href="#Power-diagnostics">Power diagnostics</a> — check register visibility and open a local preview.</li>
+</ul>
+<figure><button aria-label="Enlarge · Huawei Smart Meter on GX showing daily energy and live power by phase"><img src="assets/gx-switches.png" width="1860" height="1221" decoding="async" alt="Huawei Smart Meter on GX showing daily energy and live power by phase"></button><figcaption>Cerbo GX · GUI-v2<span>Enlarge ⤢</span></figcaption></figure>
+<p><em>v2.0 development · <a href="#Huawei-Smart-Meter">Read the meter</a>. A positive daily balance can coexist with export right now.</em></p>
+<h3 id="Home--about-the-examples">About the examples</h3>
+<p>The English screenshots come from a working Cerbo GX running Venus OS v3.87 and its VRM installation. The v3.87 captures illustrate the interface during development. This firmware is outside the v2.0 support range. Select an image to enlarge it. Captures were taken at different times and cropped for privacy. The test system also runs the optional meter module, so the device list includes an extra row.</p>
+<p>The monitoring driver sends no power commands to Huawei. The shell examples use sample addresses and settings. The <a href="#Power-diagnostics">local HTML examples</a> use demonstration data.</p>
+<p><a target="_blank" rel="noopener noreferrer" href="https://github.com/taras-kolodchyn/dbus-huaweisun2000-pvinverter/blob/main/CONTRIBUTING.md">Contributing</a> · <a target="_blank" rel="noopener noreferrer" href="https://github.com/taras-kolodchyn/dbus-huaweisun2000-pvinverter/tree/main/docs">Development and test guides</a> · <a target="_blank" rel="noopener noreferrer" href="https://github.com/taras-kolodchyn/dbus-huaweisun2000-pvinverter/discussions">Discussions</a> · <a target="_blank" rel="noopener noreferrer" href="https://github.com/taras-kolodchyn/dbus-huaweisun2000-pvinverter/issues/new">Report a problem</a></p>
+<div class="next"><span></span><a href="#Driver-versions">Compare driver versions →</a></div></article><article id="Driver-versions"><header><b>Field guide</b><a href="https://github.com/taras-kolodchyn/dbus-huaweisun2000-pvinverter/wiki/Driver-versions" rel="noopener noreferrer" target="_blank">View on Wiki</a></header><h1>Compare driver versions</h1><h2 id="Driver-versions--which-guide-should-i-use">Which guide should I use?</h2>
+<blockquote>
+<p><strong>v2.0 will support only Cerbo GX running Venus OS v3.90 or later.</strong> Earlier Venus OS versions and other GX devices will be unsupported.</p>
+</blockquote>
+<p><strong>Installing on a GX?</strong> Use the <a target="_blank" rel="noopener noreferrer" href="https://github.com/taras-kolodchyn/dbus-huaweisun2000-pvinverter/releases/download/v1.2.1/dbus-huaweisun2000-pvinverter.zip">v1.2.1 release ZIP</a> and <a href="#Install-on-Venus-OS">follow the installation steps</a>. For an existing installation, start with <a href="#Update-and-remove">Update and remove</a>.</p>
+<p><strong>Testing v2.0?</strong> Work is underway on <code>main</code>. The branch contains unfinished features and can change between commits. There is no v2.0 release yet. The <a target="_blank" rel="noopener noreferrer" href="https://github.com/taras-kolodchyn/dbus-huaweisun2000-pvinverter/tree/main/docs">technical guides</a> describe the development code.</p>
+<h2 id="Driver-versions--check-the-cerbo-gx-firmware">Check the Cerbo GX firmware</h2>
+<p>On the GX, open <strong>Settings → General → Firmware</strong>. You can also read the installed Venus OS version from the GX shell.</p>
+<pre><code class="language-sh">cat /opt/victronenergy/version
+</code></pre>
+<p>Check the firmware of the GX itself. The Huawei inverter firmware and the driver version are separate values. If your Cerbo GX runs v3.87, for example, follow the v1.2.1 guide. The v2.0 support minimum is v3.90.</p>
+<h2 id="Driver-versions--compare-features">Compare features</h2>
+<div class="table"><table>
+<thead>
+<tr>
+<th>What you want to see</th>
+<th>Stable v1.2.1</th>
+<th>v2.0 in development</th>
+</tr>
+</thead>
+<tbody><tr>
+<td>GX requirements</td>
+<td>Venus OS v3.71+ with GUI-v2. Tested on Cerbo GX through v3.87.</td>
+<td><strong>Cerbo GX only, Venus OS v3.90+</strong></td>
+</tr>
+<tr>
+<td>Live PV power, AC phases and energy</td>
+<td><a href="#Verify-on-GX">GX</a> and <a href="#Verify-in-VRM">VRM</a></td>
+<td>Same PV inverter service</td>
+</tr>
+<tr>
+<td>Inverter operating state</td>
+<td>A fixed Running code helps VRM identify the inverter. Check for fresh readings.</td>
+<td><a href="#Inverter-status">Huawei status and connection state</a></td>
+</tr>
+<tr>
+<td>Import, export and daily meter balance</td>
+<td>No Huawei meter panel</td>
+<td>Optional <a href="#Huawei-Smart-Meter">Smart Meter indicators</a> on GX and VRM</td>
+</tr>
+<tr>
+<td>PV string detail and inverter health</td>
+<td>No optional string monitor</td>
+<td><a href="#PV-strings-and-health">Read-only D-Bus diagnostics</a></td>
+</tr>
+<tr>
+<td>Compare export limit strategies</td>
+<td>Unavailable</td>
+<td><a href="#Shadow-Mode">Shadow Mode estimates</a> using three-phase meter data</td>
+</tr>
+<tr>
+<td>Check supported power registers</td>
+<td>No register probe</td>
+<td>Optional <a href="#Power-diagnostics">power diagnostics</a></td>
+</tr>
+</tbody></table></div>
+<p>Neither driver sends power commands to Huawei. The v2.0 estimates do not change the inverter output or ESS settings.</p>
+<h2 id="Driver-versions--check-the-installed-driver">Check the installed driver</h2>
+<p>In the <strong>GX shell</strong>, run these read-only commands. The first lists supported options. The second shows the settings stored on this GX. Keep the output private because it includes your Modbus address.</p>
+<pre><code class="language-sh">cd /data/dbus-huaweisun2000-pvinverter &amp;&amp;
+sh configure.sh --help &amp;&amp;
+sh configure.sh --show
+</code></pre>
+<ul>
+<li><strong>No <code>--smart-meter</code> option</strong> is expected on v1.2.1. If PV readings are current, a missing Huawei Smart Meter panel is normal on this release.</li>
+<li><strong><code>--smart-meter</code>, <code>--shadow-mode</code> and <code>--power-probe</code> appear</strong> in the development script. Their presence indicates support. Check <code>--show</code> to see which options are enabled.</li>
+<li><strong>An exact version</strong> requires the original release tag or the commit used for installation. The options alone cannot identify a specific build. The firmware field under <strong>Huawei SUN2000 → Device</strong> identifies the inverter firmware.</li>
+</ul>
+<h2 id="Driver-versions--why-the-screenshots-differ">Why the screenshots differ</h2>
+<p>The <a href="#Verify-on-GX">GX walkthrough</a> shows a system with both the PV inverter and the optional meter module. On v1.2.1, select the <strong>Huawei SUN2000</strong> row showing watts. The extra meter row comes from a development installation running Venus OS v3.87. That firmware will be unsupported in v2.0.</p>
+<figure><button aria-label="Enlarge · GX Devices with Huawei SUN2000 showing 551 W and a separate Huawei Smart Meter module"><img src="assets/gx-devices.png" width="1859" height="739" decoding="async" alt="GX Devices with Huawei SUN2000 showing 551 W and a separate Huawei Smart Meter module"></button><figcaption>Cerbo GX · GUI-v2<span>Enlarge ⤢</span></figcaption></figure>
+<p><em>The PV row shows power. The meter row shows the state of a separate display module.</em></p>
+<p><a href="#Before-you-start">Stable setup</a> · <a href="#Troubleshooting">Troubleshooting</a> · <a target="_blank" rel="noopener noreferrer" href="https://github.com/taras-kolodchyn/dbus-huaweisun2000-pvinverter/blob/da0b8c84c5b2ba72556c29b2bd67c65f91bfccc7/docs/README.md">Development reference</a></p>
+<div class="next"><a href="#Home">← Overview</a><a href="#Before-you-start">Before you start →</a></div></article><article id="Before-you-start"><header><b>Stable · v1.2.1</b><a href="https://github.com/taras-kolodchyn/dbus-huaweisun2000-pvinverter/wiki/Before-you-start" rel="noopener noreferrer" target="_blank">View on Wiki</a></header><h1>Before you start</h1><p><strong>Step 01 of 05</strong> · <a target="_blank" rel="noopener noreferrer" href="https://github.com/taras-kolodchyn/dbus-huaweisun2000-pvinverter/releases/tag/v1.2.1">v1.2.1</a> · <a href="#Home">Installation overview</a> · <a href="#Troubleshooting">Help</a></p>
+<h2 id="Before-you-start--check-your-equipment-for-v121">Check your equipment for v1.2.1</h2>
+<blockquote>
+<p>Planning for <a href="#Driver-versions">v2.0</a>? <strong>v2.0 will support only Cerbo GX running Venus OS v3.90 or later.</strong> Earlier Venus OS versions and other GX devices will be unsupported.</p>
+</blockquote>
+<p>You need shell access to the GX and the connection details of your Huawei Modbus TCP endpoint. You can check local production before connecting to VRM.</p>
+<div class="table"><table>
+<thead>
+<tr>
+<th>Component</th>
+<th>What to check</th>
+</tr>
+</thead>
+<tbody><tr>
+<td>GX</td>
+<td>Cerbo GX with GUI-v2. The project reports tests on Venus OS v3.71 through v3.87. Earlier than v3.71 is unsupported. Verify newer versions separately.</td>
+</tr>
+<tr>
+<td>Inverter</td>
+<td>The tested model is SUN2000-30KTL-M3. For a different model, check its register support and <a target="_blank" rel="noopener noreferrer" href="https://github.com/taras-kolodchyn/dbus-huaweisun2000-pvinverter/issues">compatibility reports</a>.</td>
+</tr>
+<tr>
+<td>Runtime</td>
+<td>Python 3.12 on Venus OS. The v1.2.1 installer and uninstaller use Bash syntax.</td>
+</tr>
+<tr>
+<td>Connection</td>
+<td>Modbus TCP reachable from the GX, normally on port 502. Use the host and unit ID assigned to this inverter.</td>
+</tr>
+<tr>
+<td>Remote monitoring</td>
+<td>A GX already reporting to the intended VRM installation.</td>
+</tr>
+</tbody></table></div>
+<div class="flow"><b>SUN2000</b><span>Modbus TCP →</span><b>GX driver</b><span>D-Bus →</span><b>PV inverter</b><span>→</span><b>GUI-v2</b><span>or</span><b>GX logging → VRM</b></div>
+
+<h3 id="Before-you-start--1-check-the-gx-shell">1. Check the GX shell</h3>
+<p>Use a shell on the GX for the commands in this guide. The graphical Remote Console is useful for viewing results. Run these checks before making changes.</p>
+<pre><code class="language-sh">cat /opt/victronenergy/version
+python3 --version
+command -v bash dbus svstat wget unzip
+df -h /data
+</code></pre>
+<p>Check that each utility has a path and that there is room to extract the ZIP. If Bash is missing, stop before running the v1.2.1 installer. The release uses Bash-specific syntax even though its boot entry calls <code>sh</code>. Check autostart separately on the target firmware.</p>
+<h3 id="Before-you-start--2-collect-the-connection-details">2. Collect the connection details</h3>
+<p>Record the inverter model and firmware, the reachable IP address of the inverter or its gateway, its TCP port and the Modbus unit ID. The unit ID selects a device on that endpoint. The VRM instance identifies the published device on the GX. They serve different purposes.</p>
+<p>If you already have readings, open <strong>Settings → Devices → Huawei SUN2000 → Device</strong> to compare the product and firmware. On a first installation use your equipment records.</p>
+<figure><button aria-label="Enlarge · GX Device page with the product model, firmware and VRM instance"><img src="assets/gx-product.png" width="1859" height="989" decoding="async" alt="GX Device page with the product model, firmware and VRM instance"></button><figcaption>Cerbo GX · GUI-v2<span>Enlarge ⤢</span></figcaption></figure>
+<h3 id="Before-you-start--3-check-for-an-existing-installation">3. Check for an existing installation</h3>
+<pre><code class="language-sh">ls -ld /data/dbus-huaweisun2000-pvinverter /service/dbus-huaweisun2000-pvinverter
+</code></pre>
+<p>Both paths should be absent on a first install. If either exists, <a href="#Update-and-remove">review the update procedure</a> before replacing anything.</p>
+<p>→ <strong><a href="#Install-on-Venus-OS">Install on Venus OS</a></strong></p>
+<div class="next"><a href="#Driver-versions">← Compare driver versions</a><a href="#Install-on-Venus-OS">Install on Venus OS →</a></div></article><article id="Install-on-Venus-OS"><header><b>Stable · v1.2.1</b><a href="https://github.com/taras-kolodchyn/dbus-huaweisun2000-pvinverter/wiki/Install-on-Venus-OS" rel="noopener noreferrer" target="_blank">View on Wiki</a></header><h1>Install on Venus OS</h1><p><strong>Step 02 of 05</strong> · <a target="_blank" rel="noopener noreferrer" href="https://github.com/taras-kolodchyn/dbus-huaweisun2000-pvinverter/releases/tag/v1.2.1">v1.2.1</a> · <a href="#Home">Installation overview</a> · <a href="#Troubleshooting">Help</a></p>
+<h2 id="Install-on-Venus-OS--1-download-the-release-zip">1. Download the release ZIP</h2>
+<p>Complete the <a href="#Before-you-start">preflight checks</a> first. These commands are for a <strong>new installation</strong>. For a working installation, <a href="#Update-and-remove">stage an update</a>.</p>
+<p>Use the packaged driver for this guide. The <code>main.zip</code> source archive tracks <a href="#Driver-versions">v2.0 development</a> and has a different layout. The planned v2.0 release will support only Cerbo GX on Venus OS v3.90 or later.</p>
+<p>On the <a target="_blank" rel="noopener noreferrer" href="https://github.com/taras-kolodchyn/dbus-huaweisun2000-pvinverter/releases/tag/v1.2.1">v1.2.1 release page</a>, expand <strong>Assets</strong>. Choose <strong>dbus-huaweisun2000-pvinverter.zip</strong>. The two packaged ZIPs in this release have identical contents.</p>
+<p>On the GX, create a fresh working directory. Run the following blocks in the same shell. Stop on any failure.</p>
+<pre><code class="language-sh">cd /data &amp;&amp; mkdir sun2000-v1.2.1 &amp;&amp; cd sun2000-v1.2.1 &amp;&amp;
+wget https://github.com/taras-kolodchyn/dbus-huaweisun2000-pvinverter/releases/download/v1.2.1/dbus-huaweisun2000-pvinverter.zip -O driver.zip &amp;&amp;
+sha256sum driver.zip
+</code></pre>
+<p>Compare the result with the SHA-256 digest for this v1.2.1 asset.</p>
+<pre><code class="language-text">0586151a179bac52d035471ae64ab7f9bd082d2f41249b7d405f70860497f48d
+</code></pre>
+<p>If the GX cannot download directly, copy the same ZIP to <code>/data/sun2000-v1.2.1/driver.zip</code> from your computer and verify the digest on the GX.</p>
+<h2 id="Install-on-Venus-OS--2-install-under-data">2. Install under /data</h2>
+<p>The installer derives the service name from its directory. Keep the final folder name exactly as shown.</p>
+<pre><code class="language-sh">cd /data &amp;&amp;
+mkdir dbus-huaweisun2000-pvinverter &amp;&amp;
+unzip -q sun2000-v1.2.1/driver.zip -d dbus-huaweisun2000-pvinverter &amp;&amp;
+cd dbus-huaweisun2000-pvinverter &amp;&amp;
+ls -1 *.sh &amp;&amp; ls service
+</code></pre>
+<p>Look for <code>install.sh</code>, <code>configure.sh</code>, <code>restart.sh</code>, <code>uninstall.sh</code> and <code>service/run</code>.</p>
+<p>If you see another project folder instead of the scripts, stop and check the ZIP. Once the layout matches, run the installer.</p>
+<pre><code class="language-sh">bash /data/dbus-huaweisun2000-pvinverter/install.sh
+</code></pre>
+<h2 id="Install-on-Venus-OS--3-check-the-supervisor">3. Check the supervisor</h2>
+<p>Wait a few seconds for service discovery before checking these paths.</p>
+<pre><code class="language-sh">svstat /service/dbus-huaweisun2000-pvinverter
+readlink /service/dbus-huaweisun2000-pvinverter
+grep -F dbus-huaweisun2000 /data/rc.local
+</code></pre>
+<p>Expect <code>up</code>, a link into the installation directory under <code>/data</code> and a startup entry for <code>install.sh</code>.</p>
+<p>The entry records the startup command. It does not prove a successful reboot. On v1.2.1, check <code>svstat</code> again after your next planned reboot. See <a href="#Troubleshooting--after-a-reboot">boot troubleshooting</a>.</p>
+<h2 id="Install-on-Venus-OS--4-recognize-the-initial-waiting-state">4. Recognize the initial waiting state</h2>
+<pre><code class="language-sh">tail -n 2 /var/log/dbus-huaweisun2000/current | tai64nlocal
+</code></pre>
+<p>An <strong>up</strong> process can still be waiting for configuration. A fresh installation logs a warning while the host is <code>255.255.255.255</code>. Use the configuration script in the next step.</p>
+<p>→ <strong><a href="#Configure-the-inverter">Configure the inverter</a></strong></p>
+<div class="next"><a href="#Before-you-start">← Before you start</a><a href="#Configure-the-inverter">Configure the inverter →</a></div></article><article id="Configure-the-inverter"><header><b>Stable · v1.2.1</b><a href="https://github.com/taras-kolodchyn/dbus-huaweisun2000-pvinverter/wiki/Configure-the-inverter" rel="noopener noreferrer" target="_blank">View on Wiki</a></header><h1>Configure the inverter</h1><p><strong>Step 03 of 05</strong> · <a target="_blank" rel="noopener noreferrer" href="https://github.com/taras-kolodchyn/dbus-huaweisun2000-pvinverter/releases/tag/v1.2.1">v1.2.1</a> · <a href="#Home">Installation overview</a> · <a href="#Troubleshooting">Help</a></p>
+<h2 id="Configure-the-inverter--1-inspect-the-saved-settings">1. Inspect the saved settings</h2>
+<pre><code class="language-sh">cd /data/dbus-huaweisun2000-pvinverter
+sh configure.sh --show
+</code></pre>
+<p>A fresh installation starts with host <code>255.255.255.255</code>, port <code>502</code> and unit <code>0</code>. Record any existing custom values before changing them.</p>
+<h2 id="Configure-the-inverter--2-set-the-actual-endpoint">2. Set the actual endpoint</h2>
+<p>Replace the example IP address, port and unit ID with the values from <a href="#Before-you-start">Before you start</a>. Run the commands from the installation directory.</p>
+<pre><code class="language-sh">sh configure.sh --host 192.0.2.10 --port 502 --unit 3
+sh configure.sh --show
+</code></pre>
+<p>Confirm the saved host, port and unit with <code>--show</code>. The address <code>192.0.2.10</code> and unit <code>3</code> are examples. A separate inverter needs its own reachable address.</p>
+<h2 id="Configure-the-inverter--3-match-the-physical-location-and-name">3. Match the physical location and name</h2>
+<p>Use <code>0</code> for AC input 1, <code>1</code> for AC output or <code>2</code> for AC input 2. Choose the actual PV connection. The command below describes a rooftop inverter on AC input 2.</p>
+<pre><code class="language-sh">sh configure.sh --position 2 --custom-name "Roof PV"
+</code></pre>
+<p>After restarting, check <strong>Overview → Solar → your inverter → Position</strong>. The example below uses the default name and shows AC input 2.</p>
+<figure><button aria-label="Enlarge · Position shown on the Huawei SUN2000 solar detail page"><img src="assets/gx-position.png" width="1859" height="711" decoding="async" alt="Position shown on the Huawei SUN2000 solar detail page"></button><figcaption>Cerbo GX · GUI-v2<span>Enlarge ⤢</span></figcaption></figure>
+<p>Leave the VRM instance alone unless you need to distinguish an existing instance. Record the old value first. Select an unused PV inverter instance if you change it.</p>
+<pre><code class="language-sh">sh configure.sh --vrm-instance 20
+</code></pre>
+<h2 id="Configure-the-inverter--4-apply-and-verify">4. Apply and verify</h2>
+<p>The script saves settings in <code>com.victronenergy.settings</code>. In the v1.2.1 lab, a changed setting sometimes appeared in <code>--show</code> while the active service still returned the previous value. Restart once after completing configuration, then allow a few seconds for a poll.</p>
+<pre><code class="language-sh">sh restart.sh
+</code></pre>
+<pre><code class="language-sh">service=com.victronenergy.pvinverter.sun2000
+dbus -y "$service" /CustomName GetValue
+dbus -y "$service" /DeviceInstance GetValue
+dbus -y "$service" /Position GetValue
+dbus -y "$service" /Ac/Power GetValue
+</code></pre>
+<p>Compare the name, instance and position to the values you selected. If you used all the examples above, expect <code>Roof PV</code>, <code>20</code> and <code>2</code>.</p>
+<p>If no service appears, <a href="#Troubleshooting">inspect the log</a>. A zero power reading can be normal at night.</p>
+<details>
+<summary>All configuration options in v1.2.1</summary>
+
+<div class="table"><table>
+<thead>
+<tr>
+<th>Option</th>
+<th>Purpose</th>
+</tr>
+</thead>
+<tbody><tr>
+<td><code>--show</code></td>
+<td>Print saved settings. Use as a separate command.</td>
+</tr>
+<tr>
+<td><code>--host</code>, <code>--port</code>, <code>--unit</code></td>
+<td>Modbus endpoint, TCP port and unit ID (0–247).</td>
+</tr>
+<tr>
+<td><code>--position</code></td>
+<td>PV connection, 0–2 as above.</td>
+</tr>
+<tr>
+<td><code>--custom-name</code></td>
+<td>Device name shown on GX. Quote names that contain spaces.</td>
+</tr>
+<tr>
+<td><code>--phase-type</code></td>
+<td><code>auto</code>, <code>single-phase</code> or <code>three-phase</code>. Override only when detection is wrong.</td>
+</tr>
+<tr>
+<td><code>--update-ms</code></td>
+<td>Base interval in milliseconds, 1000–100000. Default 3000. Polling adapts to idle periods and failures.</td>
+</tr>
+<tr>
+<td><code>--power-correction</code></td>
+<td>Factor for calculated phase power. Default 0.995. Leave it unchanged unless you have measured a discrepancy.</td>
+</tr>
+<tr>
+<td><code>--vrm-instance</code></td>
+<td>Nonnegative PV instance. Separate from Modbus addressing.</td>
+</tr>
+</tbody></table></div>
+</details>
+
+<p>→ <strong><a href="#Verify-on-GX">Verify on GX</a></strong></p>
+<div class="next"><a href="#Install-on-Venus-OS">← Install on Venus OS</a><a href="#Verify-on-GX">Verify on Cerbo GX →</a></div></article><article id="Verify-on-GX"><header><b>Stable · v1.2.1</b><a href="https://github.com/taras-kolodchyn/dbus-huaweisun2000-pvinverter/wiki/Verify-on-GX" rel="noopener noreferrer" target="_blank">View on Wiki</a></header><h1>Verify on Cerbo GX</h1><p><strong>Step 04 of 05</strong> · <a target="_blank" rel="noopener noreferrer" href="https://github.com/taras-kolodchyn/dbus-huaweisun2000-pvinverter/releases/tag/v1.2.1">v1.2.1</a> · <a href="#Home">Installation overview</a> · <a href="#Troubleshooting">Help</a></p>
+<h2 id="Verify-on-GX--find-huawei-in-the-solar-total">Find Huawei in the solar total</h2>
+<p>On <strong>Brief</strong>, the sun icon shows combined solar power. Here it reads <strong>1,047 W</strong>. To isolate one source, switch to <strong>Overview</strong>.</p>
+<figure><button aria-label="Enlarge · Cerbo GX Brief with solar generation, battery charge and AC loads"><img src="assets/gx-brief.png" width="1860" height="1090" decoding="async" alt="Cerbo GX Brief with solar generation, battery charge and AC loads"></button><figcaption>Cerbo GX · GUI-v2<span>Enlarge ⤢</span></figcaption></figure>
+<p>On a Cerbo GX display or in <strong>Remote Console</strong>, tap the screen to reveal the bottom bar. Choose <strong>Overview → Solar</strong>. Some versions call this tile <strong>Solar yield</strong>. Under <strong>PV Inverter</strong>, look for <strong>Huawei SUN2000</strong> or your <a href="#Configure-the-inverter">custom name</a>.</p>
+<figure><button aria-label="Enlarge · Solar lists MPPT inputs separately from the Huawei SUN2000 PV inverter producing 542 W"><img src="assets/gx-solar.png" width="1859" height="762" decoding="async" alt="Solar lists MPPT inputs separately from the Huawei SUN2000 PV inverter producing 542 W"></button><figcaption>Cerbo GX · GUI-v2<span>Enlarge ⤢</span></figcaption></figure>
+<p><em>Read the row under PV Inverter. The three MPPT rows above it belong to the solar chargers. A blank Yield Today cell on the Huawei row can coexist with live power readings.</em></p>
+<p>Select the Huawei row to check the connection point and each AC phase.</p>
+<figure><button aria-label="Enlarge · Huawei SUN2000 running at 545 W with L1 through L3 and position AC input 2"><img src="assets/gx-position.png" width="1859" height="711" decoding="async" alt="Huawei SUN2000 running at 545 W with L1 through L3 and position AC input 2"></button><figcaption>Cerbo GX · GUI-v2<span>Enlarge ⤢</span></figcaption></figure>
+<div class="table"><table>
+<thead>
+<tr>
+<th>Field</th>
+<th>What to check</th>
+</tr>
+</thead>
+<tbody><tr>
+<td>Power</td>
+<td><strong>545 W</strong> is the inverter total at this instant. Values change between screenshots.</td>
+</tr>
+<tr>
+<td>Voltage and current</td>
+<td>Read L1, L2 and L3 individually. The top row can show dashes while the phase readings are available.</td>
+</tr>
+<tr>
+<td>L1, L2, L3</td>
+<td>The driver calculates phase power separately. Here 186 + 185 + 179 gives 550 W, slightly above the reported 545 W.</td>
+</tr>
+<tr>
+<td>Position</td>
+<td><strong>AC input 2</strong> matches this installation. Verify yours against the wiring.</td>
+</tr>
+<tr>
+<td>Status</td>
+<td>v1.2.1 uses a fixed running code for detection. Check fresh samples below. <a href="#Inverter-status">Live status</a> is in development for v2.0.</td>
+</tr>
+</tbody></table></div>
+<h2 id="Verify-on-GX--check-the-device-and-its-energy-counters">Check the device and its energy counters</h2>
+<p>Choose <strong>Settings → Devices</strong>. The first row in Settings opens the equipment list.</p>
+<figure><button aria-label="Enlarge · Settings with Devices at the top and the navigation bar below"><img src="assets/gx-settings.png" width="1860" height="1096" decoding="async" alt="Settings with Devices at the top and the navigation bar below"></button><figcaption>Cerbo GX · GUI-v2<span>Enlarge ⤢</span></figcaption></figure>
+<p>Select the row with the inverter name and power in watts. The <strong>Huawei Smart Meter</strong> row below comes from the <a href="#Huawei-Smart-Meter">v2.0 development indicators</a>.</p>
+<figure><button aria-label="Enlarge · Devices lists Huawei SUN2000 at 551 W and a separate Huawei Smart Meter module"><img src="assets/gx-devices.png" width="1859" height="739" decoding="async" alt="Devices lists Huawei SUN2000 at 551 W and a separate Huawei Smart Meter module"></button><figcaption>Cerbo GX · GUI-v2<span>Enlarge ⤢</span></figcaption></figure>
+<p>Read <strong>AC Totals</strong> to compare instantaneous power with cumulative production. In this example the inverter is delivering <strong>552 W</strong> and has recorded <strong>56.78 MWh</strong> over time.</p>
+<figure><button aria-label="Enlarge · Huawei SUN2000 AC phases and AC Totals showing 552 W and 56.78 MWh"><img src="assets/gx-phases.png" width="1859" height="735" decoding="async" alt="Huawei SUN2000 AC phases and AC Totals showing 552 W and 56.78 MWh"></button><figcaption>Cerbo GX · GUI-v2<span>Enlarge ⤢</span></figcaption></figure>
+<p>Scroll down for <strong>Energy L1</strong>, <strong>Energy L2</strong> and <strong>Energy L3</strong>. These are cumulative counters. Use the <strong>Device</strong> row below them to identify the equipment.</p>
+<figure><button aria-label="Enlarge · Energy for each phase and the Device row at the bottom of the inverter page"><img src="assets/gx-energy.png" width="1859" height="660" decoding="async" alt="Energy for each phase and the Device row at the bottom of the inverter page"></button><figcaption>Cerbo GX · GUI-v2<span>Enlarge ⤢</span></figcaption></figure>
+<p>Match <strong>Product</strong>, <strong>Name</strong> and <strong>VRM instance</strong>. This system uses a SUN2000-30KTL-M3 at PV instance <strong>1</strong>. The Modbus unit ID is a separate setting.</p>
+<figure><button aria-label="Enlarge · Device details with model, firmware and VRM instance 1"><img src="assets/gx-product.png" width="1859" height="989" decoding="async" alt="Device details with model, firmware and VRM instance 1"></button><figcaption>Cerbo GX · GUI-v2<span>Enlarge ⤢</span></figcaption></figure>
+<h2 id="Verify-on-GX--confirm-that-samples-are-fresh">Confirm that samples are fresh</h2>
+<p>From the GX shell, check the connection, successful poll count and power.</p>
+<pre><code class="language-sh">service=com.victronenergy.pvinverter.sun2000
+dbus -y "$service" /Connected GetValue
+dbus -y "$service" /Diagnostics/SuccessCount GetValue
+dbus -y "$service" /Ac/Power GetValue
+dbus -y "$service" /Dc/Power GetValue
+dbus -y "$service" /Ac/Energy/Forward GetValue
+</code></pre>
+<p>Expect <code>/Connected</code> to be <code>1</code>. Repeat the check after several polls. A rising success count confirms fresh samples even at steady power. Compare <strong>AC power</strong> to the GX inverter row. D-Bus reports forward energy in kWh, so divide by 1,000 to compare with MWh. For a missing service or stalled counter, see <a href="#Troubleshooting">Troubleshooting</a>.</p>
+<p>→ <strong><a href="#Verify-in-VRM">Verify in VRM</a></strong></p>
+<div class="next"><a href="#Configure-the-inverter">← Configure the inverter</a><a href="#Verify-in-VRM">Verify in VRM →</a></div></article><article id="Verify-in-VRM"><header><b>Stable · v1.2.1</b><a href="https://github.com/taras-kolodchyn/dbus-huaweisun2000-pvinverter/wiki/Verify-in-VRM" rel="noopener noreferrer" target="_blank">View on Wiki</a></header><h1>Verify in VRM</h1><p><strong>Step 05 of 05</strong> · <a target="_blank" rel="noopener noreferrer" href="https://github.com/taras-kolodchyn/dbus-huaweisun2000-pvinverter/releases/tag/v1.2.1">v1.2.1</a> · <a href="#Home">Installation overview</a> · <a href="#Troubleshooting">Help</a></p>
+<h2 id="Verify-in-VRM--1-compare-the-right-sources">1. Compare the right sources</h2>
+<p>Open the installation in VRM. <strong>Dashboard</strong> shows the whole system, <strong>Advanced</strong> contains measurement widgets and <strong>Device list</strong> identifies the equipment. <strong>Remote Console</strong> opens the <a href="#Verify-on-GX">GX interface</a>.</p>
+<figure><button aria-label="Enlarge · Installation menu with Dashboard, Advanced, Device list and Remote Console"><img src="assets/vrm-menu.png" width="374" height="283" decoding="async" alt="Installation menu with Dashboard, Advanced, Device list and Remote Console"></button><figcaption>VRM Portal<span>Enlarge ⤢</span></figcaption></figure>
+<p>Check <strong>Last updated</strong> and <strong>Status</strong> before comparing values. If all readings are stale, check the GX connection to VRM first.</p>
+<figure><button aria-label="Enlarge · VRM reports Realtime and OK next to local time and the dashboard controls"><img src="assets/vrm-realtime.png" width="974" height="111" decoding="async" alt="VRM reports Realtime and OK next to local time and the dashboard controls"></button><figcaption>VRM Portal<span>Enlarge ⤢</span></figcaption></figure>
+<p>On <strong>Dashboard</strong>, find <strong>PV Inverter</strong> and <strong>PV Charger</strong>. With a single Huawei inverter and multiple chargers, compare the Huawei reading to the inverter tile. If you have several PV inverters, use the individual widget in step 3.</p>
+<figure><button aria-label="Enlarge · VRM dashboard with 697 W from the PV inverter, 667 W from chargers and 1364 W total solar power"><img src="assets/vrm-flow.png" width="1860" height="970" decoding="async" alt="VRM dashboard with 697 W from the PV inverter, 667 W from chargers and 1364 W total solar power"></button><figcaption>VRM Portal<span>Enlarge ⤢</span></figcaption></figure>
+<p><strong>697 W + 667 W = 1,364 W.</strong> The PV inverter and chargers both contribute to <strong>Total solar</strong>. The energy figure in kWh tracks production over time.</p>
+<h2 id="Verify-in-VRM--2-match-the-equipment">2. Match the equipment</h2>
+<p>Open <strong>Device list</strong>. Look for the name you assigned and the type <strong>PV Inverter</strong>. Solar chargers and the optional Huawei Smart Meter appear as separate devices. The meter row in this screenshot comes from the v2.0 development driver.</p>
+<figure><button aria-label="Enlarge · Device list with Huawei SUN2000 below two MPPT solar chargers"><img src="assets/vrm-devices.png" width="1480" height="822" decoding="async" alt="Device list with Huawei SUN2000 below two MPPT solar chargers"></button><figcaption>VRM Portal<span>Enlarge ⤢</span></figcaption></figure>
+<p>Expand <strong>Huawei SUN2000</strong>. Compare <strong>Last connection</strong>, <strong>Firmware version</strong> and <strong>Position</strong> with the GX. In this installation the position is <strong>AC input 2</strong>. Check the VRM instance further down the entry. Keep the serial number private.</p>
+<figure><button aria-label="Enlarge · Expanded PV Inverter entry showing firmware, last connection and AC input 2"><img src="assets/vrm-inverter.png" width="1484" height="357" decoding="async" alt="Expanded PV Inverter entry showing firmware, last connection and AC input 2"></button><figcaption>VRM Portal<span>Enlarge ⤢</span></figcaption></figure>
+<h2 id="Verify-in-VRM--3-check-the-individual-inverter">3. Check the individual inverter</h2>
+<p>In <strong>Advanced</strong>, look for <strong>Huawei SUN2000 – PV Inverter Status</strong> if the widget is available. The number in brackets identifies the PV instance. Here <strong>[1]</strong> matches <strong>Settings → Devices → Huawei SUN2000 → Device</strong> on the GX.</p>
+<figure><button aria-label="Enlarge · Advanced PV Inverter Status widget with three AC rows, AC Total and energy counters"><img src="assets/vrm-status.png" width="1106" height="699" decoding="async" alt="Advanced PV Inverter Status widget with three AC rows, AC Total and energy counters"></button><figcaption>VRM Portal<span>Enlarge ⤢</span></figcaption></figure>
+<p>Read <strong>AC Total</strong> in watts and compare the three phase rows with the GX. Allow for different refresh times. If a widget is absent, first check the device list and last connection.</p>
+<h2 id="Verify-in-VRM--4-review-a-complete-day">4. Review a complete day</h2>
+<p>In <strong>Dashboard → Installation data</strong>, choose <strong>System overview</strong> and a completed day. The yellow bars show solar energy by interval. The red bars show consumption and the blue line shows the battery level.</p>
+<figure><button aria-label="Enlarge · Installation data for yesterday with hourly solar production, consumption and battery level"><img src="assets/vrm-energy.png" width="1860" height="793" decoding="async" alt="Installation data for yesterday with hourly solar production, consumption and battery level"></button><figcaption>VRM Portal<span>Enlarge ⤢</span></figcaption></figure>
+<p>This is a system chart. Use the inverter widget for Huawei alone. The optional v2.0 <a href="#Huawei-Smart-Meter">Smart Meter</a> has a separate <strong>Switches</strong> panel for grid exchange.</p>
+<div class="table"><table>
+<thead>
+<tr>
+<th>What you see</th>
+<th>Where to look next</th>
+</tr>
+</thead>
+<tbody><tr>
+<td>All devices have old readings</td>
+<td>Check the GX connection and selected installation.</td>
+</tr>
+<tr>
+<td>Other devices update but Huawei is missing</td>
+<td>Check the last successful poll and compare the PV name and instance to the <a href="#Configure-the-inverter">configuration</a>.</td>
+</tr>
+<tr>
+<td>PV appears but there is no meter</td>
+<td>The released v1.2.1 driver publishes PV data. The indicators require a <a href="#Driver-versions">v2.0 development build</a> and meter mode 2.</td>
+</tr>
+</tbody></table></div>
+<p>→ <a href="#Troubleshooting">Fix missing readings</a> · <a href="#Update-and-remove">Maintain the installation</a></p>
+<div class="next"><a href="#Verify-on-GX">← Verify on Cerbo GX</a><a href="#Troubleshooting">Troubleshooting →</a></div></article><article id="Troubleshooting"><header><b>Help · v1.2.1</b><a href="https://github.com/taras-kolodchyn/dbus-huaweisun2000-pvinverter/wiki/Troubleshooting" rel="noopener noreferrer" target="_blank">View on Wiki</a></header><h1>Troubleshooting</h1><p><strong>v1.2.1 · GX shell</strong> · <a href="#Configure-the-inverter">Configuration</a> · <a href="#Update-and-remove">Maintenance</a></p>
+<h2 id="Troubleshooting--where-do-readings-stop">Where do readings stop?</h2>
+<div class="table"><table>
+<thead>
+<tr>
+<th>Check in order</th>
+<th>If the answer is no</th>
+</tr>
+</thead>
+<tbody><tr>
+<td>1. Is the service up?</td>
+<td>Check the installation directory and startup entry.</td>
+</tr>
+<tr>
+<td>2. Is a real address saved?</td>
+<td>Set the host and unit.</td>
+</tr>
+<tr>
+<td>3. Is the successful poll count rising?</td>
+<td>Check the log and Modbus endpoint.</td>
+</tr>
+<tr>
+<td>4. Is the inverter visible on the GX?</td>
+<td>Check the device name and position.</td>
+</tr>
+</tbody></table></div>
+<p>If all four checks pass, verify the VRM installation and device instance.</p>
+<h2 id="Troubleshooting--gx-works-but-vrm-looks-wrong">GX works but VRM looks wrong</h2>
+<p>Compare the <strong>PV Inverter</strong> tile with the inverter row on <a href="#Verify-on-GX">GX</a>. The combined solar total can also include chargers. When several inverters share the site, use <strong>Advanced → PV Inverter Status</strong> and match the number in brackets to the GX instance.</p>
+<figure><button aria-label="Enlarge · VRM individual PV inverter widget for instance 1 with status and AC totals"><img src="assets/vrm-status.png" width="1106" height="699" decoding="async" alt="VRM individual PV inverter widget for instance 1 with status and AC totals"></button><figcaption>VRM Portal<span>Enlarge ⤢</span></figcaption></figure>
+<h2 id="Troubleshooting--an-option-or-the-meter-panel-is-missing">An option or the meter panel is missing</h2>
+<p>If PV readings work but <code>--smart-meter</code>, <code>--shadow-mode</code> or <code>--power-probe</code> is unknown, <a href="#Driver-versions">check which options your driver supports</a>. The v1.2.1 ZIP does not include these options. Reinstalling the same ZIP will not add them.</p>
+<h2 id="Troubleshooting--get-a-first-reading">Get a first reading</h2>
+<pre><code class="language-sh">svstat /service/dbus-huaweisun2000-pvinverter
+sh /data/dbus-huaweisun2000-pvinverter/configure.sh --show
+tail -n 20 /var/log/dbus-huaweisun2000/current | tai64nlocal
+</code></pre>
+<ul>
+<li><strong>No service path</strong> — check the <a href="#Install-on-Venus-OS">directory layout and installation</a>.</li>
+<li><strong>Repeatedly down or a changing PID</strong> — inspect the first failure in the log. Verify the Python version and dependencies before retrying.</li>
+<li><strong>Waiting for host</strong> — replace <code>255.255.255.255</code> with the actual Modbus endpoint. Check <a href="#Configure-the-inverter">configuration</a>.</li>
+<li><strong>Saved values differ from live values</strong> — restart once and read back the published name, instance and position.</li>
+</ul>
+<h2 id="Troubleshooting--tcp-connection-fails">TCP connection fails</h2>
+<p>Check the address and port from the GX network, then verify that Modbus TCP is available on the selected endpoint. A working VRM connection alone does not establish a local Modbus connection.</p>
+<h2 id="Troubleshooting--tcp-connects-but-there-is-no-reply">TCP connects but there is no reply</h2>
+<p>A TCP connection can succeed even if the requested Modbus unit is wrong. In the lab, a request to unit 2 timed out while unit 1 responded. Other communication failures can produce the same timeout. Confirm the configured unit with the installer or gateway documentation before changing it.</p>
+<h2 id="Troubleshooting--verify-recovery">Verify recovery</h2>
+<pre><code class="language-sh">service=com.victronenergy.pvinverter.sun2000
+dbus -y "$service" /Connected GetValue
+dbus -y "$service" /Ac/Power GetValue
+dbus -y "$service" /Diagnostics/SuccessCount GetValue
+dbus -y "$service" /Diagnostics/ConsecutiveFailures GetValue
+</code></pre>
+<p>Expect <code>/Connected</code> to return <code>1</code> again.</p>
+<p>Allow for the retry delay in the log. Check for a rising success count and a return to zero consecutive failures. If the GX has fresh readings, <a href="#Verify-in-VRM">continue in VRM</a>.</p>
+<h2 id="Troubleshooting--after-a-reboot">After a reboot</h2>
+<p>Check <code>/data/rc.local</code> for the installer entry and look for shell errors. In v1.2.1 the installer uses <code>BASH_SOURCE</code> and the startup entry invokes <code>sh</code>. If that shell lacks Bash syntax, a manual install can succeed and boot can still fail. Record the shell and firmware versions. If the service link is absent and the directory is intact, rerun <code>bash /data/dbus-huaweisun2000-pvinverter/install.sh</code> to restore it for this session. Check the next planned boot separately.</p>
+<h2 id="Troubleshooting--reporting-a-problem">Reporting a problem</h2>
+<p><a target="_blank" rel="noopener noreferrer" href="https://github.com/taras-kolodchyn/dbus-huaweisun2000-pvinverter/issues/new">Open an issue</a> with the driver tag or commit, Venus OS version, inverter and gateway models, expected result, last successful time, connection state and a short log excerpt. Mention whether the problem occurs locally, in Remote Console or only in VRM. Remove IP addresses, site names, coordinates, serial numbers, URLs containing IDs and credentials before posting.</p>
+<div class="next"><a href="#Verify-in-VRM">← Verify in VRM</a><a href="#Update-and-remove">Update and remove →</a></div></article><article id="Update-and-remove"><header><b>Help · v1.2.1</b><a href="https://github.com/taras-kolodchyn/dbus-huaweisun2000-pvinverter/wiki/Update-and-remove" rel="noopener noreferrer" target="_blank">View on Wiki</a></header><h1>Update and remove</h1><p><strong>v1.2.0 → v1.2.1</strong> · Use the GX shell. This procedure interrupts monitoring. The driver settings live in GX LocalSettings, separately from the installed files.</p>
+<h2 id="Update-and-remove--restart-only">Restart only</h2>
+<p>Use this command to reload saved settings without changing the installed version.</p>
+<pre><code class="language-sh">sh /data/dbus-huaweisun2000-pvinverter/restart.sh
+</code></pre>
+<h2 id="Update-and-remove--stage-the-update">Stage the update</h2>
+<p>Record the output of <code>configure.sh --show</code> privately, the current version and a known-good reading. Keep a separate backup of local modifications. Download and verify the v1.2.1 ZIP following <a href="#Install-on-Venus-OS">Install, step 1</a>. Keep this shell open throughout the update. <strong>Stop if any check fails.</strong> Do not overwrite previous backups.</p>
+<pre><code class="language-sh">cd /data
+n=dbus-huaweisun2000-pvinverter
+sh "$n/configure.sh" --show
+test -d "$n" &amp;&amp;
+test ! -e "$n.previous" &amp;&amp; test ! -L "$n.previous" &amp;&amp;
+mkdir "$n.next" &amp;&amp;
+unzip -q sun2000-v1.2.1/driver.zip -d "$n.next" &amp;&amp;
+test -f "$n.next/install.sh" &amp;&amp; test -f "$n.next/service/run" &amp;&amp;
+echo "Staged"
+</code></pre>
+<p>Continue only after <strong>Staged</strong>. Avoid installing from the temporary folder. Its name would be used as the service name.</p>
+<h2 id="Update-and-remove--stop-the-old-service">Stop the old service</h2>
+<p>These steps also apply to a rollback or removal. Confirm that <code>svstat</code> prints <strong>down</strong> before running the uninstaller.</p>
+<pre><code class="language-sh">cd /data
+n=dbus-huaweisun2000-pvinverter
+svc -d "/service/$n"
+sleep 3
+svstat "/service/$n"
+</code></pre>
+<p>Then remove the supervisor link and startup entry. Allow time for the previous supervisor to exit.</p>
+<pre><code class="language-sh">bash "/data/$n/uninstall.sh"
+sleep 7
+test ! -L "/service/$n" &amp;&amp; echo "Service link removed"
+grep -F "$n/install.sh" /data/rc.local
+ps | grep -E '[s]upervise dbus-huaweisun2000-pvinverter|[p]ython3 .*dbus_huaweisun2000_pvinverter'
+</code></pre>
+<p>The last two checks should print nothing. If a previous worker remains, wait and check again. <strong>Do not start another copy while it is still running.</strong> For permanent removal, skip to <a href="#Update-and-remove--remove">Remove</a>.</p>
+<h2 id="Update-and-remove--switch-versions">Switch versions</h2>
+<pre><code class="language-sh">cd /data &amp;&amp;
+test -f "$n.next/install.sh" &amp;&amp;
+test ! -e "$n.previous" &amp;&amp; test ! -L "$n.previous" &amp;&amp;
+mv "$n" "$n.previous" &amp;&amp;
+mv "$n.next" "$n" &amp;&amp;
+bash "$n/install.sh"
+</code></pre>
+<p>Wait for discovery and a successful poll. Inspect the saved settings and compare the published values with your earlier reading.</p>
+<pre><code class="language-sh">svstat "/service/$n"
+sh "$n/configure.sh" --show
+dbus -y com.victronenergy.pvinverter.sun2000 /DeviceInstance GetValue
+dbus -y com.victronenergy.pvinverter.sun2000 /Ac/Power GetValue
+</code></pre>
+<p>Check the <a href="#Verify-on-GX">device page</a> and confirm the same instance and a new sample before finishing the update.</p>
+<h2 id="Update-and-remove--roll-back">Roll back</h2>
+<p>If the new service is installed, first repeat <a href="#Update-and-remove--stop-the-old-service">Stop the old service</a>. Confirm your previous folder exists. Keep the failed version separately.</p>
+<pre><code class="language-sh">cd /data &amp;&amp;
+test -f "$n.previous/install.sh" &amp;&amp;
+test ! -e "$n.failed" &amp;&amp; test ! -L "$n.failed" &amp;&amp;
+mv "$n" "$n.failed" &amp;&amp;
+mv "$n.previous" "$n" &amp;&amp;
+bash "$n/install.sh"
+</code></pre>
+<p>If staging stopped after the first rename and the active directory is absent, restore the saved folder to its original name before running its installer. Rolling back files does not undo settings changes. Check the recorded values again.</p>
+<h2 id="Update-and-remove--remove">Remove</h2>
+<p>Follow <a href="#Update-and-remove--stop-the-old-service">Stop the old service</a> only. Verify that the link and boot entry are absent. Keep the installation directory for recovery until you have backed up anything you need.</p>
+<p><strong>Lab check.</strong> Venus Docker ran the packaged v1.2.0 and v1.2.1 code with an isolated Modbus simulator. Each switch restored one driver process, instance 20 and 5800 W. The test covered restart, update, rollback and removal. Physical GX reboot behavior still depends on the target image.</p>
+<div class="next"><a href="#Troubleshooting">← Troubleshooting</a><a href="#Inverter-status">Inverter status →</a></div></article><article id="Inverter-status"><header><b class="dev">v2.0 · In development</b><a href="https://github.com/taras-kolodchyn/dbus-huaweisun2000-pvinverter/wiki/Inverter-status" rel="noopener noreferrer" target="_blank">View on Wiki</a></header><h1>Inverter status</h1><blockquote>
+<p><strong>v2.0 · In development</strong> · <a href="#Driver-versions">Compare versions</a></p>
+<p><strong>Cerbo GX only · Venus OS v3.90 or later.</strong> Earlier Venus OS versions and other GX devices will be unsupported.</p>
+<p>This guide covers <a target="_blank" rel="noopener noreferrer" href="https://github.com/taras-kolodchyn/dbus-huaweisun2000-pvinverter/commit/0426f523e788d879a2fca8898c1dcd9c36f0a2da">development commit 0426f52</a>. The <a href="#Install-on-Venus-OS">stable v1.2.1 ZIP</a> does not include this feature.</p>
+</blockquote>
+<h2 id="Inverter-status--is-the-inverter-off-or-unreachable">Is the inverter off or unreachable?</h2>
+<p>Check <strong>communication first</strong>. In v1.2.1 a fixed running code helps VRM recognize the device. The v2.0 development driver reads Huawei register 32089 and maps it to Victron status codes. The distinction matters when production drops to zero.</p>
+<pre><code class="language-sh">service=com.victronenergy.pvinverter.sun2000
+dbus -y "$service" /Connected GetValue
+dbus -y "$service" /Diagnostics/DeviceStatus GetValue
+dbus -y "$service" /Status GetValue
+dbus -y "$service" /StatusCode GetValue
+</code></pre>
+<p>A connected simulator returned <code>1</code>, <code>512</code>, <code>On-grid</code> and <code>7</code> in that order. The English GX detail page shows <strong>Running</strong> for code 7.</p>
+<figure><button aria-label="Enlarge · Example of Running on the Huawei SUN2000 AC phase page"><img src="assets/gx-phases.png" width="1859" height="735" decoding="async" alt="Example of Running on the Huawei SUN2000 AC phase page"></button><figcaption>Cerbo GX · GUI-v2<span>Enlarge ⤢</span></figcaption></figure>
+<div class="table"><table>
+<thead>
+<tr>
+<th>Victron <code>/StatusCode</code></th>
+<th>Driver interpretation</th>
+</tr>
+</thead>
+<tbody><tr>
+<td>0</td>
+<td>Starting</td>
+</tr>
+<tr>
+<td>7</td>
+<td>Running, including limited output and self-derating</td>
+</tr>
+<tr>
+<td>8</td>
+<td>Standby or a non-fault shutdown</td>
+</tr>
+<tr>
+<td>10</td>
+<td>Fault, OVGR, communication shutdown or rapid cutoff</td>
+</tr>
+<tr>
+<td>99</td>
+<td>Unknown state or no mapped equivalent while connected</td>
+</tr>
+</tbody></table></div>
+<p><code>/Ac/StatusCode</code> mirrors <code>/StatusCode</code>. Both 512 (normal on-grid) and 513 (limited) map to 7. Use the raw value when the difference matters.</p>
+<h2 id="Inverter-status--when-the-connection-drops">When the connection drops</h2>
+<p>A failed poll or <a target="_blank" rel="noopener noreferrer" href="https://github.com/taras-kolodchyn/dbus-huaweisun2000-pvinverter/blob/da0b8c84c5b2ba72556c29b2bd67c65f91bfccc7/docs/shadow-mode.md#when-polling-stalls">poll timeout</a> invalidates instantaneous power readings. A missing value means the last reading is stale. A valid reading of 0 W means the driver measured no output. Cumulative energy counters are preserved.</p>
+<p>When the simulator stopped, <code>/Connected</code> fell to <code>0</code>, both numeric status readings returned <code>[]</code> and the meter state changed to <code>inverter-offline</code>.</p>
+<p>In that output, <code>[]</code> is the D-Bus tool's representation of an invalid value. Do not interpret it as code 0. Before the first successful poll the numeric paths can also be unavailable. Check <code>/Diagnostics/LastUpdateTimestamp</code> and <a href="#Troubleshooting">the log</a> before interpreting the equipment state.</p>
+<p><a target="_blank" rel="noopener noreferrer" href="https://github.com/taras-kolodchyn/dbus-huaweisun2000-pvinverter/blob/da0b8c84c5b2ba72556c29b2bd67c65f91bfccc7/docs/inverter-status.md">Status and communication reference</a> · <a href="#PV-strings-and-health">PV health</a></p>
+<div class="next"><a href="#Update-and-remove">← Update and remove</a><a href="#Huawei-Smart-Meter">Huawei Smart Meter →</a></div></article><article id="Huawei-Smart-Meter"><header><b class="dev">v2.0 · In development</b><a href="https://github.com/taras-kolodchyn/dbus-huaweisun2000-pvinverter/wiki/Huawei-Smart-Meter" rel="noopener noreferrer" target="_blank">View on Wiki</a></header><h1>Huawei Smart Meter</h1><blockquote>
+<p><strong>v2.0 · In development</strong> · <a href="#Driver-versions">Compare versions</a></p>
+<p><strong>Cerbo GX only · Venus OS v3.90 or later.</strong> Earlier Venus OS versions and other GX devices will be unsupported.</p>
+<p>This guide covers <a target="_blank" rel="noopener noreferrer" href="https://github.com/taras-kolodchyn/dbus-huaweisun2000-pvinverter/commit/0426f523e788d879a2fca8898c1dcd9c36f0a2da">development commit 0426f52</a>. The <a href="#Install-on-Venus-OS">stable v1.2.1 ZIP</a> does not include this feature.</p>
+</blockquote>
+<h2 id="Huawei-Smart-Meter--where-to-find-the-meter">Where to find the meter</h2>
+<p>Changing the meter mode restarts the driver and briefly interrupts monitoring. Use a SUN2000 that exposes the meter through the same Modbus unit. Use GUI-v2. These screenshots show an earlier test installation on Venus OS v3.87. That firmware will be unsupported in v2.0. The display module uses its own instance.</p>
+<div class="table"><table>
+<thead>
+<tr>
+<th>Setting</th>
+<th>Result</th>
+</tr>
+</thead>
+<tbody><tr>
+<td><code>--smart-meter 0</code></td>
+<td>Default. No meter reads or meter paths.</td>
+</tr>
+<tr>
+<td><code>--smart-meter 1</code></td>
+<td>Read-only data under <code>/Diagnostics/SmartMeter</code>.</td>
+</tr>
+<tr>
+<td><code>--smart-meter indicators</code></td>
+<td>Diagnostics and a display service. Saved as 2.</td>
+</tr>
+</tbody></table></div>
+<pre><code class="language-sh">cd /data/dbus-huaweisun2000-pvinverter
+sh configure.sh --smart-meter indicators
+sh configure.sh --show
+</code></pre>
+<p>Confirm that <code>--show</code> reports mode <code>2</code>. Allow the service to restart. Shadow Mode and the power probe are optional.</p>
+<h2 id="Huawei-Smart-Meter--on-the-gx">On the GX</h2>
+<p>Open <strong>Switches</strong> using the stacked rectangles at the upper left of the GX overview. Find <strong>Huawei Smart Meter</strong>. Check <strong>Grid frequency</strong> for the meter state, then read <strong>Total power</strong>.</p>
+<figure><button aria-label="Enlarge · Huawei Smart Meter in GX Switches showing 50 Hz, 562 W of net export and a positive daily balance"><img src="assets/gx-switches.png" width="1860" height="1221" decoding="async" alt="Huawei Smart Meter in GX Switches showing 50 Hz, 562 W of net export and a positive daily balance"></button><figcaption>Cerbo GX · GUI-v2<span>Enlarge ⤢</span></figcaption></figure>
+<p><strong>How to read this capture</strong></p>
+<ul>
+<li><strong>Right now</strong> L1 imports 616 W. L2 and L3 export 623 W and 555 W. Adding the signed readings gives <code>616 − 623 − 555 = −562 W</code>. The site is exporting.</li>
+<li><strong>Since the start of the day</strong> the site imported 40.96 kWh and exported 5.66 kWh. The balance is <code>40.96 − 5.66 = +35.30 kWh</code>. The site has imported more than it has exported so far today.</li>
+</ul>
+<h3 id="Huawei-Smart-Meter--confirm-the-display-module">Confirm the display module</h3>
+<p>Go to <strong>Settings → Devices → Huawei Smart Meter</strong>. The <strong>Running</strong> label describes the module. Check the meter state separately if the values stop updating.</p>
+<figure><button aria-label="Enlarge · Huawei Smart Meter module with Running status and the Inputs and Device rows"><img src="assets/gx-module.png" width="1859" height="504" decoding="async" alt="Huawei Smart Meter module with Running status and the Inputs and Device rows"></button><figcaption>Cerbo GX · GUI-v2<span>Enlarge ⤢</span></figcaption></figure>
+<p>Choose <strong>Device</strong>. The connection reads <strong>SUN2000 Smart Meter diagnostics</strong>. In this example the module uses instance <strong>100</strong> and the inverter uses <strong>1</strong>. Keep them separate when matching devices.</p>
+<figure><button aria-label="Enlarge · Huawei Smart Meter diagnostics connection and VRM instance 100"><img src="assets/gx-diagnostics.png" width="1859" height="989" decoding="async" alt="Huawei Smart Meter diagnostics connection and VRM instance 100"></button><figcaption>Cerbo GX · GUI-v2<span>Enlarge ⤢</span></figcaption></figure>
+<h2 id="Huawei-Smart-Meter--in-vrm">In VRM</h2>
+<p>Open <strong>Dashboard → Switches</strong>. Use the stacked rectangles icon next to the screen icon. The panel groups daily counters, grid frequency, three phases and total power under <strong>Huawei Smart Meter</strong>. The indicators do not create a grid tile, period selector or historical chart.</p>
+<figure><button aria-label="Enlarge · VRM Switches showing a positive daily balance and negative total power with export on L2 and L3"><img src="assets/vrm-switches.png" width="752" height="1587" decoding="async" alt="VRM Switches showing a positive daily balance and negative total power with export on L2 and L3"></button><figcaption>VRM Portal<span>Enlarge ⤢</span></figcaption></figure>
+<p><em>This capture was taken at a different time. L1 is importing while the site exports 560 W overall. Follow the sign and the Import or Export label even when the icons differ.</em></p>
+<h2 id="Huawei-Smart-Meter--compare-the-signs-with-d-bus">Compare the signs with D-Bus</h2>
+<div class="table"><table>
+<thead>
+<tr>
+<th>Source</th>
+<th>Import</th>
+<th>Export</th>
+</tr>
+</thead>
+<tbody><tr>
+<td>GX, VRM indicators and Shadow grid power</td>
+<td>Positive</td>
+<td>Negative</td>
+</tr>
+<tr>
+<td>Raw <code>/Diagnostics/SmartMeter/Power</code> and phase power</td>
+<td>Negative</td>
+<td>Positive</td>
+</tr>
+</tbody></table></div>
+<p>For automated monitoring, read the diagnostic paths. Indicator channels may hide unavailable measurements using numeric placeholders. Use <code>State</code> and <code>LastUpdateTimestamp</code> to reject stale data.</p>
+<pre><code class="language-sh">service=com.victronenergy.pvinverter.sun2000
+dbus -y "$service" /Diagnostics/SmartMeter/State GetValue
+dbus -y "$service" /Diagnostics/SmartMeter/Power GetValue
+dbus -y "$service" /Diagnostics/SmartMeter/L3/Power GetValue
+</code></pre>
+<details>
+<summary>Display differences and Ukrainian labels</summary>
+
+<p>The export icon can appear as a star on Remote Console or a green symbol in VRM.</p>
+<p>Choose <strong>Settings → General → Language → Українська</strong> on GX. Open <strong>Перемикачі → Huawei Smart Meter</strong>. «Отримано» — імпорт, «Віддано» — експорт. Баланс за сьогодні дорівнює імпорту мінус експорт. Напрямок потоку зараз може відрізнятися від балансу за день.</p>
+</details>
+
+<h2 id="Huawei-Smart-Meter--today-partial-and-no-data">Today, Partial and No data</h2>
+<p>The driver subtracts the first valid counter pair of the local GX day. Energy is measured in kWh. Power in W describes the current flow. Counters on the physical meter keep accumulating.</p>
+<p>Immediately after the first valid pair, daily import, export and balance all start at zero.</p>
+<p>A first sample more than two minutes after midnight gives partial coverage. <strong>Since 2 Jan 09:20</strong> means the earlier part of that day is missing. <strong>Today · No data</strong> hides energy rows when the online meter has no usable counter pair.</p>
+<p><strong>Історія обліку · Частково</strong> означає, що відлік почався пізніше. <strong>Немає даних</strong> не означає нульове споживання.</p>
+<h2 id="Huawei-Smart-Meter--if-the-group-is-missing">If the group is missing</h2>
+<ol>
+<li>Check <code>--show</code> for mode 2, confirm fresh PV readings and inspect the meter state. An unsupported block can report <code>read-error</code> and retry after 60 seconds.</li>
+<li>Check <code>dbus -y | grep huawei_smart_meter</code>. The switch service has its own instance.</li>
+<li>If VRM still shows old controls, close Switches and follow <strong>Device list → Dashboard → Switches</strong> for the same site.</li>
+<li>To remove indicators but keep diagnostics, select <code>--smart-meter 1</code>. Use <code>0</code> to stop meter polling.</li>
+</ol>
+<p><a target="_blank" rel="noopener noreferrer" href="https://github.com/taras-kolodchyn/dbus-huaweisun2000-pvinverter/blob/da0b8c84c5b2ba72556c29b2bd67c65f91bfccc7/docs/smart-meter.md#smart-meter-diagnostics">Meter path reference</a> · <a href="#Shadow-Mode">Compare simulated limits</a></p>
+<div class="next"><a href="#Inverter-status">← Inverter status</a><a href="#PV-strings-and-health">PV strings and health →</a></div></article><article id="PV-strings-and-health"><header><b class="dev">v2.0 · In development</b><a href="https://github.com/taras-kolodchyn/dbus-huaweisun2000-pvinverter/wiki/PV-strings-and-health" rel="noopener noreferrer" target="_blank">View on Wiki</a></header><h1>PV strings and health</h1><blockquote>
+<p><strong>v2.0 · In development</strong> · <a href="#Driver-versions">Compare versions</a></p>
+<p><strong>Cerbo GX only · Venus OS v3.90 or later.</strong> Earlier Venus OS versions and other GX devices will be unsupported.</p>
+<p>This guide covers <a target="_blank" rel="noopener noreferrer" href="https://github.com/taras-kolodchyn/dbus-huaweisun2000-pvinverter/commit/0426f523e788d879a2fca8898c1dcd9c36f0a2da">development commit 0426f52</a>. The <a href="#Install-on-Venus-OS">stable v1.2.1 ZIP</a> does not include this feature.</p>
+</blockquote>
+<h2 id="PV-strings-and-health--enable-raw-readings">Enable raw readings</h2>
+<p>This optional monitor adds paths to the existing PV service. Use <code>dbus-spy</code> or the shell on GX. There is no additional GX or VRM screen.</p>
+<p>The monitor reads <code>/data/dbus-huaweisun2000-diagnostics.json</code> at startup. If the file already exists, preserve it and review the <a target="_blank" rel="noopener noreferrer" href="https://github.com/taras-kolodchyn/dbus-huaweisun2000-pvinverter/blob/da0b8c84c5b2ba72556c29b2bd67c65f91bfccc7/docs/pv-diagnostics.md">configuration reference</a>. For a new raw-only configuration, create the file without overwriting an existing one.</p>
+<pre><code class="language-sh">file=/data/dbus-huaweisun2000-diagnostics.json
+( set -C; printf '%s\n' '{}' &gt; "$file" ) &amp;&amp;
+sh /data/dbus-huaweisun2000-pvinverter/restart.sh
+</code></pre>
+<p>An empty object reuses existing measurements. Comparisons and additional alarm reads remain off.</p>
+<h2 id="PV-strings-and-health--interpret-a-string">Interpret a string</h2>
+<pre><code class="language-sh">service=com.victronenergy.pvinverter.sun2000
+dbus -y "$service" /Diagnostics/Strings/1/Voltage GetValue
+dbus -y "$service" /Diagnostics/Strings/1/Current GetValue
+dbus -y "$service" /Diagnostics/Strings/1/Power GetValue
+dbus -y "$service" /Diagnostics/Strings/1/State GetValue
+</code></pre>
+<p>In a simulated example, 410 V × 7.6 A gives <strong>3,116 W DC</strong>. <code>unassigned</code> means the input has no comparison group. A register slot alone cannot establish whether a string is connected.</p>
+<p>For comparisons, group only inputs with comparable direction, tilt and exposure. Use the actual rated DC watts and a time window free of predictable shading. Check the group definitions before interpreting any estimated loss.</p>
+<h2 id="PV-strings-and-health--check-inverter-health">Check inverter health</h2>
+<pre><code class="language-sh">service=com.victronenergy.pvinverter.sun2000
+dbus -y "$service" /Diagnostics/Health/Efficiency GetValue
+dbus -y "$service" /Diagnostics/Health/Temperature GetValue
+dbus -y "$service" /Diagnostics/Health/InsulationMOhm GetValue
+</code></pre>
+<p>Example values from the simulator are 95.5% efficiency, 37.8 °C and 4.75 MΩ insulation resistance.</p>
+<p>Older register blocks can leave all three unavailable. Only <code>"alarms": true</code> enables extra alarm reads. The monitor never resets faults.</p>
+<p>To disable it, move the JSON file to a private backup outside the configured path and restart the driver. Preserve the separate history file if you need it.</p>
+<p><a target="_blank" rel="noopener noreferrer" href="https://github.com/taras-kolodchyn/dbus-huaweisun2000-pvinverter/blob/da0b8c84c5b2ba72556c29b2bd67c65f91bfccc7/docs/pv-diagnostics.md">Group examples, thresholds, alarm history and limitations</a></p>
+<div class="next"><a href="#Huawei-Smart-Meter">← Huawei Smart Meter</a><a href="#Shadow-Mode">Shadow Mode →</a></div></article><article id="Shadow-Mode"><header><b class="dev">v2.0 · In development</b><a href="https://github.com/taras-kolodchyn/dbus-huaweisun2000-pvinverter/wiki/Shadow-Mode" rel="noopener noreferrer" target="_blank">View on Wiki</a></header><h1>Shadow Mode</h1><blockquote>
+<p><strong>v2.0 · In development</strong> · <a href="#Driver-versions">Compare versions</a></p>
+<p><strong>Cerbo GX only · Venus OS v3.90 or later.</strong> Earlier Venus OS versions and other GX devices will be unsupported.</p>
+<p>This guide covers <a target="_blank" rel="noopener noreferrer" href="https://github.com/taras-kolodchyn/dbus-huaweisun2000-pvinverter/commit/0426f523e788d879a2fca8898c1dcd9c36f0a2da">development commit 0426f52</a>. The <a href="#Install-on-Venus-OS">stable v1.2.1 ZIP</a> does not include this feature.</p>
+</blockquote>
+<h2 id="Shadow-Mode--compare-two-estimates-without-changing-output">Compare two estimates without changing output</h2>
+<p>Shadow Mode uses three-phase inverter and meter readings to estimate reductions. It sends no commands and leaves ESS unchanged. Results appear in D-Bus. There is no power slider on GX or VRM.</p>
+<p>The meter, Shadow Mode and power probe are off by default.</p>
+<p>First <a href="#Huawei-Smart-Meter">enable meter diagnostics</a> with mode 1 or indicators. Keep indicators if you already use them. Changing Shadow Mode restarts the driver and briefly interrupts monitoring. Run the command from the installation directory.</p>
+<pre><code class="language-sh">cd /data/dbus-huaweisun2000-pvinverter
+sh configure.sh --shadow-mode 1
+sh configure.sh --show
+</code></pre>
+<p>If the meter is off, the Shadow state is <code>meter-disabled</code>.</p>
+<h2 id="Shadow-Mode--work-through-one-sample">Work through one sample</h2>
+<pre><code class="language-sh">service=com.victronenergy.pvinverter.sun2000
+dbus -y "$service" /Diagnostics/Shadow/State GetValue
+dbus -y "$service" /Diagnostics/Shadow/LastUpdateTimestamp GetValue
+dbus -y "$service" /Diagnostics/Shadow/Generation GetValue
+dbus -y "$service" /Diagnostics/Shadow/GridPower GetValue
+dbus -y "$service" /Diagnostics/Shadow/LimitingPhase GetValue
+</code></pre>
+<p>Use estimates only when the state is <code>active</code> and the sample is at most 12 seconds old. Positive grid power means import here.</p>
+<p>In the following simulator example the site generates 5,800 W and imports 1,050 W overall. L3 exports 250 W and limits the per-phase estimate.</p>
+<div class="table"><table>
+<thead>
+<tr>
+<th>Strategy</th>
+<th>Calculation for this sample</th>
+<th>Instantaneous target</th>
+</tr>
+</thead>
+<tbody><tr>
+<td>Total</td>
+<td>5,800 W generation + 1,050 W net import</td>
+<td><strong>6,850 W</strong></td>
+</tr>
+<tr>
+<td>PerPhase</td>
+<td>L3 exports 250 W. Reduce equally across three phases by 3 × 250 W.</td>
+<td><strong>5,050 W</strong></td>
+</tr>
+</tbody></table></div>
+<p>The site imports overall while L3 exports. Total therefore allows headroom and PerPhase estimates a reduction. <code>Target</code> is instantaneous. <code>Limit</code> includes the simulated hold before an increase. Neither value is applied to the inverter.</p>
+<pre><code class="language-sh">service=com.victronenergy.pvinverter.sun2000
+dbus -y "$service" /Diagnostics/Shadow/Total/Target GetValue
+dbus -y "$service" /Diagnostics/Shadow/PerPhase/Target GetValue
+dbus -y "$service" /Diagnostics/Shadow/PerPhase/RequiredReduction GetValue
+</code></pre>
+<h2 id="Shadow-Mode--save-a-short-sample">Save a short sample</h2>
+<p>Use the GX shell to display twelve samples while Shadow Mode is active.</p>
+<pre><code class="language-sh">python3 /data/dbus-huaweisun2000-pvinverter/tools/capture_shadow.py --samples 12
+</code></pre>
+<p>Keep recordings private. For offline analysis use <a target="_blank" rel="noopener noreferrer" href="https://github.com/taras-kolodchyn/dbus-huaweisun2000-pvinverter/blob/da0b8c84c5b2ba72556c29b2bd67c65f91bfccc7/docs/shadow-replay.md">capture and replay</a> and <a target="_blank" rel="noopener noreferrer" href="https://github.com/taras-kolodchyn/dbus-huaweisun2000-pvinverter/blob/da0b8c84c5b2ba72556c29b2bd67c65f91bfccc7/docs/offline-checks.md">saved-data checks</a>. To stop the comparison use <code>sh configure.sh --shadow-mode 0</code>. This leaves the meter mode unchanged.</p>
+<div class="next"><a href="#PV-strings-and-health">← PV strings and health</a><a href="#Power-diagnostics">Power diagnostics →</a></div></article><article id="Power-diagnostics"><header><b class="dev">v2.0 · In development</b><a href="https://github.com/taras-kolodchyn/dbus-huaweisun2000-pvinverter/wiki/Power-diagnostics" rel="noopener noreferrer" target="_blank">View on Wiki</a></header><h1>Power diagnostics</h1><blockquote>
+<p><strong>v2.0 · In development</strong> · <a href="#Driver-versions">Compare versions</a></p>
+<p><strong>Cerbo GX only · Venus OS v3.90 or later.</strong> Earlier Venus OS versions and other GX devices will be unsupported.</p>
+<p>This guide covers <a target="_blank" rel="noopener noreferrer" href="https://github.com/taras-kolodchyn/dbus-huaweisun2000-pvinverter/commit/0426f523e788d879a2fca8898c1dcd9c36f0a2da">development commit 0426f52</a>. The <a href="#Install-on-Venus-OS">stable v1.2.1 ZIP</a> does not include this feature.</p>
+</blockquote>
+<h2 id="Power-diagnostics--what-the-probe-can-tell-you">What the probe can tell you</h2>
+<p>Changing the probe setting restarts the driver. The probe reads register ranges using FC03. It can show which data the inverter exposes. A successful read cannot demonstrate write acceptance, device timeout behavior or emergency recovery. The driver does not publish a writable <code>/Ac/PowerLimit</code>.</p>
+<pre><code class="language-sh">cd /data/dbus-huaweisun2000-pvinverter
+sh configure.sh --power-probe 1
+</code></pre>
+<p>Allow several polling cycles. The probe reads at most one range per eligible cycle, at least five seconds apart. A slow reply can delay PV polling.</p>
+<pre><code class="language-sh">service=com.victronenergy.pvinverter.sun2000
+dbus -y "$service" /Diagnostics/PowerReadiness/State GetValue
+dbus -y "$service" /Diagnostics/PowerReadiness/R40125/Status GetValue
+dbus -y "$service" /Diagnostics/PowerReadiness/ControlEnabled GetValue
+</code></pre>
+<p>In the simulator, register 40125 reported <code>unsupported</code> while <code>ControlEnabled</code> stayed at <code>0</code>.</p>
+<p>An unsupported range describes this endpoint. Check <code>Reasons</code> and <code>LastUpdateTimestamp</code> before interpreting the scan. A completed scan can still report <code>unverified</code>. Use <code>sh configure.sh --power-probe 0</code> to disable the extra reads.</p>
+<h2 id="Power-diagnostics--read-the-capability-summary">Read the capability summary</h2>
+<p>With either Shadow Mode or the probe enabled, inspect <code>/Diagnostics/PowerControl</code>. Power control and ESS control of Huawei stay disabled.</p>
+<pre><code class="language-sh">service=com.victronenergy.pvinverter.sun2000
+dbus -y "$service" /Diagnostics/PowerControl/PowerControl GetValue
+dbus -y "$service" /Diagnostics/PowerControl/EssControl GetValue
+dbus -y "$service" /Diagnostics/PowerControl/HardwareTimeout GetValue
+</code></pre>
+<p>The simulator returned <code>0</code> for both control flags and <code>unverified</code> for the hardware timeout.</p>
+<h2 id="Power-diagnostics--open-the-local-preview">Open the local preview</h2>
+<p>On your computer, from the <a target="_blank" rel="noopener noreferrer" href="https://github.com/taras-kolodchyn/dbus-huaweisun2000-pvinverter/tree/0426f523e788d879a2fca8898c1dcd9c36f0a2da">v2.0 development source</a> directory, create new filenames and open them in a browser. These are local demonstrations for the Venus OS 3.90 design. They do not add pages to Remote Console or VRM.</p>
+<pre><code class="language-sh">python3 -IS tools/venus_control_panel.py --demo en --output preview-en.html
+python3 -IS tools/venus_control_panel.py --demo uk --output preview-uk.html
+</code></pre>
+<figure><button aria-label="Enlarge · English local HTML example showing read-only capabilities and expanded diagnostic codes"><img src="assets/demo-en.png" width="1500" height="969" decoding="async" alt="English local HTML example showing read-only capabilities and expanded diagnostic codes"></button><figcaption>Local HTML demo<span>Enlarge ⤢</span></figcaption></figure>
+<details>
+<summary>Українська версія демонстрації</summary>
+
+<figure><button aria-label="Enlarge · Український приклад із розгорнутими кодами діагностики"><img src="assets/demo-uk.png" width="1500" height="969" decoding="async" alt="Український приклад із розгорнутими кодами діагностики"></button><figcaption>Local HTML demo<span>Enlarge ⤢</span></figcaption></figure>
+<p>Панель показує демонстраційні дані. Вона не підключається до інвертора й не змінює потужність.</p>
+</details>
+
+<p><a target="_blank" rel="noopener noreferrer" href="https://github.com/taras-kolodchyn/dbus-huaweisun2000-pvinverter/blob/da0b8c84c5b2ba72556c29b2bd67c65f91bfccc7/docs/power-diagnostics.md">Register table and snapshot instructions</a></p>
+<div class="next"><a href="#Shadow-Mode">← Shadow Mode</a><span></span></div></article></main></div><dialog aria-label="Screenshot"><div><span></span><button>Close ×</button></div><img alt=""></dialog><script>const pages = [...document.querySelectorAll("article")],
+  menu = document.querySelector("aside"),
+  toggle = document.querySelector("#phone button"),
+  nav = [...menu.querySelectorAll("nav a")],
+  q = menu.querySelector("input"),
+  d = document.querySelector("dialog");
+function side(active) {
+  toggle.setAttribute("aria-expanded", String(active));
+  menu.classList.toggle("open", active);
+  if (active) q.focus();
+}
+toggle.onclick = () => side(!menu.classList.contains("open"));
+document.addEventListener("keydown", (e) => {
+  if (e.key === "Escape") side(false);
+});
+function draw() {
+  let el = document.getElementById(location.hash.slice(1)),
+    page = el?.closest("article") || pages[0];
+  pages.forEach((x) => x.classList.toggle("current", x === page));
+  document.body.classList.add("js");
+  nav.forEach((a) => {
+    if (a.hash === "#" + page.id) {
+      a.setAttribute("aria-current", "page");
+      if (menu.offsetWidth)
+        menu.scrollTop = Math.max(0, a.offsetTop - menu.clientHeight * 0.65);
+    } else a.removeAttribute("aria-current");
+  });
+  side(false);
+  document.title = page.querySelector("h1").textContent + " · SUN2000";
+  if (el && el !== page) {
+    el.closest("details")?.setAttribute("open", "");
+    el.scrollIntoView();
+  } else window.scrollTo(0, 0);
+}
+onhashchange = draw;
+const search = pages.map((page) =>
+  page.textContent.replace(/\s+/g, " ").toLowerCase(),
+);
+q.oninput = () => {
+  let val = q.value.trim().toLowerCase(),
+    words = val.split(/\s+/);
+  nav.forEach(
+    (a, i) => (a.hidden = !words.every((word) => search[i].includes(word))),
+  );
+  menu.querySelector("output").textContent = val
+    ? nav.filter((a) => !a.hidden).length + " of " + nav.length + " chapters"
+    : "";
+};
+q.onkeydown = (e) => {
+  if (e.key === "Enter") nav.find((a) => !a.hidden)?.click();
+};
+document.addEventListener("click", (e) => {
+  let a = e.target.closest("a");
+  if (a && a.hash && a.getAttribute("href").startsWith("#")) {
+    q.value = "";
+    q.oninput();
+    if (location.hash === a.hash) draw();
+    side(false);
+  }
+  if (!e.target.closest("#phone,aside")) side(false);
+});
+for (let fig of document.querySelectorAll("figure")) {
+  let img = fig.querySelector("img");
+  fig.onclick = () => {
+    let target = d.querySelector("img");
+    target.src = img.src;
+    target.alt = img.alt;
+    d.querySelector("span").textContent = img.alt;
+    d.showModal();
+  };
+}
+d.onclick = (e) => {
+  if (e.target !== d.querySelector("img")) d.close();
+};
+d.onclose = () => d.querySelector("img").removeAttribute("src");
+for (let pre of document.querySelectorAll("pre")) {
+  let bar = document.createElement("div"),
+    b = document.createElement("button");
+  bar.className = "codebar";
+  bar.textContent = pre.querySelector(".language-sh") ? "GX SHELL" : "TEXT";
+  if (
+    pre.closest("#Power-diagnostics") &&
+    pre.textContent.includes("tools/venus_control_panel.py")
+  )
+    bar.textContent = "LOCAL SHELL";
+  b.textContent = "Copy";
+  bar.append(b);
+  pre.before(bar);
+  b.onclick = async () => {
+    let text = pre.textContent.trimEnd();
+    try {
+      await navigator.clipboard.writeText(text);
+      b.textContent = "Copied";
+    } catch {
+      let sel = window.getSelection();
+      sel.removeAllRanges();
+      let r = document.createRange();
+      r.selectNodeContents(pre);
+      sel.addRange(r);
+      b.textContent = document.execCommand("copy") ? "Copied" : "Selected";
+    }
+    setTimeout(() => (b.textContent = "Copy"), 2000);
+  };
+}
+draw();
+</script></body></html>
