@@ -8,10 +8,12 @@ if [[ ${1:-} == --pull ]]; then
 fi
 
 check_venus() {
+    printf 'Running %s\n' "$1" >&2
     docker run --rm --pull=never --platform linux/amd64 --network none \
         --user 65534:65534 --cap-drop ALL --security-opt no-new-privileges \
         --read-only --tmpfs /tmp --tmpfs /run -v "$PWD:/workspace:ro" \
-        -w /workspace --entrypoint python3 "$image" -IB "tests/integration/$1.py"
+        -w /workspace --entrypoint python3 "$image" -IB -u -X faulthandler \
+        "tests/integration/$1.py"
 }
 
 check_venus check_monitoring_stack
@@ -24,6 +26,7 @@ fi
 check_venus check_history_lifecycle
 check_venus check_service_cycles
 
+printf 'Running check_supervisor\n' >&2
 docker run --rm --pull=never --platform linux/amd64 --network none \
     --user 65534:65534 --cap-drop ALL --security-opt no-new-privileges \
     --read-only --tmpfs /tmp:exec --tmpfs /data:exec,mode=1777 --tmpfs /service:exec,mode=1777 \

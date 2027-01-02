@@ -27,6 +27,7 @@ from simulate_dbus_power_limit import (  # noqa: E402
     SERVICE,
     power_limit_lab,
     private_bus,
+    stop_private_loop,
 )
 
 
@@ -428,13 +429,7 @@ def check_shadow(address):
         assert unwrap_dbus_value(limit.GetValue()) is None
         assert reads == [(37100, 39)] * 12
     finally:
-        loop.quit()
-        worker.join(timeout=2)
-        client.close()
-        server.close()
-        reader.close()
-        for connection in connections:
-            connection.close()
+        stop_private_loop(loop, worker, client, server, reader, *connections)
 
 
 def check_meter_language(address):
@@ -507,10 +502,7 @@ def check_meter_language(address):
             connected=1, instance=101, readonly=True, gx=True, vrm=True, matched=True
         ), report
     finally:
-        loop.quit()
-        worker.join(timeout=2)
-        for bus in (client, panel, gx):
-            bus.close()
+        stop_private_loop(loop, worker, client, panel, gx)
 
 
 def check_slow_reads(address):
@@ -674,10 +666,41 @@ def check_slow_reads(address):
             meter_release.set()
             for source in watchdogs:
                 GLib.source_remove(source)
-            loop.quit()
-            worker.join(timeout=3)
-            for bus in (client, panel, server):
-                bus.close()
+            stop_private_loop(loop, worker, client, panel, server)
+
+
+def check_session_shutdown():
+    """No Disconnected callback may escape into the next private GLib loop."""
+
+    class InterruptedLab(Exception):
+        pass
+
+    events = []
+
+    def register(address, client, server):
+        client.call_on_disconnection(lambda _: events.append("client"))
+        server.call_on_disconnection(lambda _: events.append("server"))
+
+    site = SimpleNamespace(
+        register=register,
+        sample=lambda *args: None,
+        publish=lambda model: None,
+        close=lambda: None,
+    )
+    for fail in (False, True):
+        events.clear()
+        try:
+            with power_limit_lab(site=site) as (item, step):
+                step()
+                limit = item(LIMIT)
+                assert limit.GetValue() == 30000
+                if fail:
+                    raise InterruptedLab
+        except InterruptedLab:
+            assert fail
+        else:
+            assert not fail
+        assert sorted(events) == ["client", "server"], events
 
 
 def check_ownership():
@@ -770,14 +793,19 @@ def check_ownership():
 
 
 def main():
-    check_ownership()
-    check_power_limit()
-    check_dongle()
+    def run(check, *args):
+        print(f"  ESS {check.__name__}", file=sys.stderr)
+        check(*args)
+
+    run(check_session_shutdown)
+    run(check_ownership)
+    run(check_power_limit)
+    run(check_dongle)
     with private_bus() as address:
-        check_shadow(address)
+        run(check_shadow, address)
     with private_bus() as address:
-        check_meter_language(address)
-        check_slow_reads(address)
+        run(check_meter_language, address)
+        run(check_slow_reads, address)
 
 
 if __name__ == "__main__":

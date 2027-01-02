@@ -25,6 +25,7 @@ from simulate_dbus_power_limit import (  # noqa: E402
     BUS_ITEM,
     LIMIT,
     SERVICE,
+    drain_private_bus,
     private_bus,
 )
 from ve_utils import unwrap_dbus_value  # noqa: E402
@@ -179,6 +180,7 @@ def monitoring(settings, bus, dev, worker, run, writer, energy):
 def lab(server, path):
     with ExitStack() as stack:
         address = stack.enter_context(private_bus())
+        stack.callback(drain_private_bus)
 
         def connection():
             bus = dbus.bus.BusConnection(address)
