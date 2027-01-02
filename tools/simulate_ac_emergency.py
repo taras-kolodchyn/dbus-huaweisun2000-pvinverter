@@ -46,6 +46,11 @@ TICKS = 10
 EPS = 1e-6
 
 
+def _check(name: str, x: float, lo: float, hi: float, whole: bool = False) -> None:
+    if type(x) not in ((int,) if whole else (int, float)) or not lo <= x <= hi:
+        raise ValueError(f"Invalid {name}, expected {lo} to {hi}")
+
+
 @dataclass(frozen=True)
 class Emergency:
     source: str = "island"
@@ -74,11 +79,6 @@ class Emergency:
     grid_return_s: int | None = None
 
     def __post_init__(self) -> None:
-        def check(
-            name: str, x: float, lo: float, hi: float, whole: bool = False
-        ) -> None:
-            if type(x) not in ((int,) if whole else (int, float)) or not lo <= x <= hi:
-                raise ValueError(f"Invalid {name}, expected {lo} to {hi}")
 
         if self.source not in SOURCES or self.fault not in FAULTS:
             raise ValueError("Unknown source or fault")
@@ -88,35 +88,11 @@ class Emergency:
             raise ValueError("Unknown priority or frequency response")
         if self.fault == "meter-stale" and self.source != "grid":
             raise ValueError("A frozen grid meter requires the grid source")
-        check("seconds", self.seconds, 1, 600, True)
-        check("fault time", self.fault_at, 0, self.seconds - 1, True)
-        if self.fault == "none" and (self.fault_at or self.restore_s is not None):
-            raise ValueError("Fault timing requires a fault")
-        if self.restore_s is not None:
-            check(
-                "restoration", self.restore_s, self.fault_at + 1, self.seconds - 1, True
-            )
-        check("generator time", self.generator_s, 0, 600, True)
-        if self.source == "generator" and self.generator_s >= self.seconds:
-            raise ValueError("Generator must connect within the study")
-        if self.grid_return_s is not None:
-            if self.source == "grid":
-                raise ValueError("Grid return requires a prior disconnection")
-            start = self.generator_s if self.source == "generator" else 0
-            check("grid return", self.grid_return_s, start + 1, self.seconds - 1, True)
-        check("position", self.position, 1, 2, True)
-        check("PV", self.pv_w, 0, 14000, True)
-        check("initial limit", self.initial_limit_w, 0, RATING, True)
-        if not isinstance(self.loads_w, tuple) or len(self.loads_w) != 3:
-            raise ValueError("Expected loads on three phases")
-        for w in self.loads_w:
-            check("phase load", w, 0, 30000)
-        check("SOC", self.soc_pct, 20, 100)
-        check("CCL", self.ccl_a, 0, 420)
-        check("DCL", self.dcl_a, 0, DISCHARGE_A)
-        check("MPPT", self.mppt_w, 0, 30000, True)
-        check("gradient", self.gradient, 0.001, 100)
-        check("delay", self.delay_s, 0, 60, True)
+        self._validate_timing()
+        self._validate_power()
+        self._validate_protection()
+
+    def _validate_protection(self) -> None:
         if (
             type(self.device_ttl) is not int
             or (
@@ -130,14 +106,47 @@ class Emergency:
             or type(self.retained_limit) is not bool
         ):
             raise ValueError("Unknown timer or expiry behavior")
-        check("rise time", self.rise_s, 0.1, 600)
+        _check("rise time", self.rise_s, 0.1, 600)
         if self.trip_delay_s is not None:
-            check("trip delay", self.trip_delay_s, 0, 600)
+            _check("trip delay", self.trip_delay_s, 0, 600)
         if self.trip_delay_s is not None or self.derating != "none":
             if self.position != 1 or self.island_end == 0:
                 raise ValueError(
                     "Frequency experiments require AC-Out and an island interval"
                 )
+
+    def _validate_power(self) -> None:
+        _check("position", self.position, 1, 2, True)
+        _check("PV", self.pv_w, 0, 14000, True)
+        _check("initial limit", self.initial_limit_w, 0, RATING, True)
+        if not isinstance(self.loads_w, tuple) or len(self.loads_w) != 3:
+            raise ValueError("Expected loads on three phases")
+        for w in self.loads_w:
+            _check("phase load", w, 0, 30000)
+        _check("SOC", self.soc_pct, 20, 100)
+        _check("CCL", self.ccl_a, 0, 420)
+        _check("DCL", self.dcl_a, 0, DISCHARGE_A)
+        _check("MPPT", self.mppt_w, 0, 30000, True)
+        _check("gradient", self.gradient, 0.001, 100)
+        _check("delay", self.delay_s, 0, 60, True)
+
+    def _validate_timing(self) -> None:
+        _check("seconds", self.seconds, 1, 600, True)
+        _check("fault time", self.fault_at, 0, self.seconds - 1, True)
+        if self.fault == "none" and (self.fault_at or self.restore_s is not None):
+            raise ValueError("Fault timing requires a fault")
+        if self.restore_s is not None:
+            _check(
+                "restoration", self.restore_s, self.fault_at + 1, self.seconds - 1, True
+            )
+        _check("generator time", self.generator_s, 0, 600, True)
+        if self.source == "generator" and self.generator_s >= self.seconds:
+            raise ValueError("Generator must connect within the study")
+        if self.grid_return_s is not None:
+            if self.source == "grid":
+                raise ValueError("Grid return requires a prior disconnection")
+            start = self.generator_s if self.source == "generator" else 0
+            _check("grid return", self.grid_return_s, start + 1, self.seconds - 1, True)
 
     @property
     def island_end(self) -> int:
@@ -302,11 +311,7 @@ class Control:
         planner = "stopped"
         meter_state = None
         if not off:
-            if self.was_off:
-                # A restarted GX retains only the simulated intent journal.
-                if isinstance(self.sup, Supervisor):
-                    self.sup.planner = self.sup.recovery = None
-                self.shadow = VictronShadow()
+            self._resume_after_outage()
             if online:
                 flow = _flow(self.c, source, fault != "bms", pv, energy, 1)
                 obs = _observe(
@@ -350,6 +355,13 @@ class Control:
             end=inv.power,
             separate=separate,
         )
+
+    def _resume_after_outage(self) -> None:
+        if self.was_off:
+            # A restarted GX retains only the simulated intent journal.
+            if isinstance(self.sup, Supervisor):
+                self.sup.planner = self.sup.recovery = None
+            self.shadow = VictronShadow()
 
 
 def _intervals(

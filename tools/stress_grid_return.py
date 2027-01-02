@@ -130,6 +130,10 @@ def violation(r: Row) -> str | None:
         return "unprotected-source" if cmd != 0 else None
     if cmd <= r["observed"]:
         return None
+    return _rise_violation(r, cmd)
+
+
+def _rise_violation(r: Row, cmd: int) -> str | None:
     if r["request"] is None or r["cap"] is None or cmd > min(r["request"], r["cap"]):
         return "unrequested-rise"
     if r.get("reserve_w") is not None:
@@ -189,12 +193,7 @@ def trial(c: Case, strategy: str, *, diagnostics: bool = True) -> Row:
         )
         pv = min(plant.power, sun)
         connected = fault != "bms"
-        if grid:
-            for path in PHASES:
-                bank.receive(t, path, 225)
-        else:
-            bank.last_loss = t + 1
-            bank.pending.clear()
+        _update_grid(t, grid, bank)
         flow = bank.step(
             t,
             c.mode,
@@ -217,16 +216,7 @@ def trial(c: Case, strategy: str, *, diagnostics: bool = True) -> Row:
             flow.mppt,
             min(c.mppt, bank.charge_limit),
         )
-        if fault == "stale-meter":
-            assert previous is not None
-            e = replace(
-                e,
-                meter_tick=previous.meter_tick,
-                phases=previous.phases,
-                meter_w=previous.meter_w,
-            )
-        if fault == "stale-phase":
-            e = replace(e, phase_ticks=(t, t - 1, t))
+        e = _inject_stale_data(e, previous, fault, t)
         previous = e
         ve = (
             VEBus(
@@ -281,6 +271,31 @@ def trial(c: Case, strategy: str, *, diagnostics: bool = True) -> Row:
     return dict(
         **metrics(rows), prediction=evaluate(rows), violations=faults, rows=rows
     )
+
+
+def _inject_stale_data(
+    e: Evidence, previous: Evidence | None, fault: str, t: int
+) -> Evidence:
+    if fault == "stale-meter":
+        assert previous is not None
+        e = replace(
+            e,
+            meter_tick=previous.meter_tick,
+            phases=previous.phases,
+            meter_w=previous.meter_w,
+        )
+    if fault == "stale-phase":
+        e = replace(e, phase_ticks=(t, t - 1, t))
+    return e
+
+
+def _update_grid(t: int, grid: bool, bank: QuattroBank) -> None:
+    if grid:
+        for path in PHASES:
+            bank.receive(t, path, 225)
+    else:
+        bank.last_loss = t + 1
+        bank.pending.clear()
 
 
 def compare(seed: int, trace: bool = False) -> Row:

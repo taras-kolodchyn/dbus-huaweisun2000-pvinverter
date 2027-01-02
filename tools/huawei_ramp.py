@@ -115,6 +115,17 @@ def transition(
     result["interior_samples"] = len(interior)
     if reached < 2:
         return result
+    return _fit_transition(result, lower, upper, interior, tolerance, nominal)
+
+
+def _fit_transition(
+    result: Row,
+    lower: Sequence[Sequence[float]],
+    upper: Sequence[Sequence[float]],
+    interior: Sequence[Sequence[float]],
+    tolerance: float,
+    nominal: float | None,
+) -> Row:
     bounds = _range(lower, upper)
     if bounds is None:
         return {**result, "status": "inconsistent-ramp"}

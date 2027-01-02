@@ -48,6 +48,20 @@ def test_register_confirmation_and_ac_settling_are_separate(session):
     assert lab.summary()["confirmed"] == 1
 
 
+@pytest.mark.parametrize("policy", ["adaptive", "adaptive-blocks"])
+def test_foreign_limit_between_ack_and_verify_blocks_further_commands(session, policy):
+    lab = started(session, policy=policy)
+    lab.advance(2400)
+    assert lab.device.writes == [9000] and lab.verify_at is not None
+    lab.device.registers.inject("external-limit", 7500)
+    lab.advance(5000)
+    assert lab.state == "foreign-limit"
+    assert lab.confirmed == 0 and lab.observed is None
+    assert not lab.request(0) and not lab.request(30000)
+    lab.advance(12000)
+    assert lab.device.writes == [9000]
+
+
 @pytest.mark.parametrize("fault", ["lost-ack", "slow-confirm", "late-write"])
 def test_reconnect_requires_independent_evidence_and_a_fresh_tighter_cut(
     session, fault

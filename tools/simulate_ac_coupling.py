@@ -87,21 +87,7 @@ def profile(c: Case) -> Iterator[tuple[float, float]]:
     p = c.pv_w
     knots = [(0.0, p)]
     if c.mode == "remote":
-        slope = PV_RATING_W * c.gradient / 100
-        target = min(p, sum(c.loads_w))
-        stop = c.delay_s + (p - target) / slope
-        knots.append((c.delay_s, p))
-        if c.release_s is None:
-            knots.append((stop, target))
-        else:
-            low = max(target, p - slope * (c.release_s - c.delay_s))
-            knots.extend(
-                [
-                    (min(stop, c.release_s), low),
-                    (c.release_s, low),
-                    (c.release_s + (p - low) / slope, p),
-                ]
-            )
+        _remote_knots(c, p, knots)
     elif c.mode == "frequency":
         # A prescribed 50 to 51.50 Hz sweep, not a Quattro control law.
         # Test two possible bases for the 48% endpoint independently.
@@ -127,6 +113,24 @@ def profile(c: Case) -> Iterator[tuple[float, float]]:
             break
         if (t0, p0) != (t1, p1):
             yield t1, p1
+
+
+def _remote_knots(c: Case, p: float, knots: list[tuple[float, float]]) -> None:
+    slope = PV_RATING_W * c.gradient / 100
+    target = min(p, sum(c.loads_w))
+    stop = c.delay_s + (p - target) / slope
+    knots.append((c.delay_s, p))
+    if c.release_s is None:
+        knots.append((stop, target))
+    else:
+        low = max(target, p - slope * (c.release_s - c.delay_s))
+        knots.extend(
+            [
+                (min(stop, c.release_s), low),
+                (c.release_s, low),
+                (c.release_s + (p - low) / slope, p),
+            ]
+        )
 
 
 def balance(c: Case, pv: float) -> tuple[Phases, float, float, float]:

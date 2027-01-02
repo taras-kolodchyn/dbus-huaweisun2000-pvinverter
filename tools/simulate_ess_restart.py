@@ -162,28 +162,18 @@ def inspect_restart(
     entry: Row = intent["entry"]
     if device != entry["device"]:
         return result("device-mismatch")
-    if not (
-        clock_synced is True
-        and type(utc) is int
-        and type(uptime) is int
-        and uptime >= 1
-        and isinstance(boot, str)
-        and boot.strip()
-    ):
-        return result("clock-untrusted")
-    age = utc - intent["utc"]
-    elapsed = last.get("second", entry["sent"]) - entry["sent"]
-    if boot == intent["boot"]:
-        if age != uptime - entry["sent"] or age < elapsed:
-            return result("clock-untrusted")
-    elif age < uptime + elapsed:
-        return result("clock-untrusted")
-    if age >= min(entry["ttl"], ESS_TIMEOUT):
-        return result("expired")
-    if boot == intent["boot"] and age - 1 <= elapsed:
-        return result("unstable")
+    issue = _clock_issue(intent, last, boot, uptime, utc, clock_synced)
+    if issue:
+        return result(issue)
     if source != "grid":
         return result("source-unverified")
+    watts = _stable_limit(samples, uptime)
+    if watts is None:
+        return result("unstable")
+    return result(_restart_state(watts, entry, last))
+
+
+def _stable_limit(samples: object, uptime: int) -> int | None:
     if not (
         isinstance(samples, (tuple, list))
         and len(samples) == 2
@@ -198,17 +188,48 @@ def inspect_restart(
         )
         and samples[0][1] == samples[1][1]
     ):
-        return result("unstable")
-    watts = samples[1][1]
+        return None
+    watts: int = samples[1][1]
+    return watts
+
+
+def _clock_issue(
+    intent: Row, last: Row, boot: str, uptime: int, utc: int, clock_synced: bool
+) -> str | None:
+    entry = intent["entry"]
+    if not (
+        clock_synced is True
+        and type(utc) is int
+        and type(uptime) is int
+        and uptime >= 1
+        and isinstance(boot, str)
+        and boot.strip()
+    ):
+        return "clock-untrusted"
+    age = utc - intent["utc"]
+    elapsed = last.get("second", entry["sent"]) - entry["sent"]
+    if boot == intent["boot"]:
+        if age != uptime - entry["sent"] or age < elapsed:
+            return "clock-untrusted"
+    elif age < uptime + elapsed:
+        return "clock-untrusted"
+    if age >= min(entry["ttl"], ESS_TIMEOUT):
+        return "expired"
+    if boot == intent["boot"] and age - 1 <= elapsed:
+        return "unstable"
+    return None
+
+
+def _restart_state(watts: int, entry: Row, last: Row) -> str:
     if watts not in (RATING, entry["limit"]):
-        return result("foreign-limit")
+        return "foreign-limit"
     if last["stage"] == "intent":
-        return result("dispatch-unknown")
+        return "dispatch-unknown"
     if watts == RATING:
-        return result("ceiling-observed")
+        return "ceiling-observed"
     if last["stage"] == "ack":
-        return result("unconfirmed")
-    return result("requalify")
+        return "unconfirmed"
+    return "requalify"
 
 
 def crash_writer(path: Path, case: str, pipe: Any) -> None:

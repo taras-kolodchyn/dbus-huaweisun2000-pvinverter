@@ -1542,7 +1542,7 @@ This procedure is specific to the site above. The [offline report](tools/venus_u
 
 ### Driver coverage and mutation tests
 
-See the [validation history](docs/validation-history.md) for earlier results through `c509772`.
+See the [validation history](docs/validation-history.md) for earlier results through `ccb30b9`.
 
 Run these checks from the checkout with the development dependencies installed. The full suite uses loopback sockets for the Smart Dongle emulator. No GX login, inverter address, trial log or Shadow Mode recording is needed.
 
@@ -1563,10 +1563,11 @@ The [mutation plan](tools/mutate_driver.py) targets selected comparisons, bounda
 
 ### Strict type checks
 
-Run the type checker from the repository root with the development dependencies installed.
+Run the type and complexity checks from the repository root with the development dependencies installed. CI flags functions with McCabe complexity above 10 in the driver and offline tools.
 
 ```bash
 python3.12 -m mypy
+python3.12 -m flake8 --select=C901 --max-complexity=10 src tools
 ```
 
 The [mypy configuration](pyproject.toml) checks the driver in `src/` and offline utilities in `tools/` in strict mode for Python 3.12. The [local stubs](typings/) describe the subset of PyModbus, D-Bus, GLib and Victron APIs used here. They are for static analysis only and stay outside the driver package. Keep runtime validation for dynamic D-Bus values and recorded JSON. Run the private Venus integration checks when changing the platform bindings.

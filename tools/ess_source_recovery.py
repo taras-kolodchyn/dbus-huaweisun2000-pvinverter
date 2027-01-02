@@ -220,28 +220,10 @@ class SourceRecovery:
         identity_ok: bool = True,
         feedback: Feedback | None = None,
     ) -> Plan:
-        if identity_ok is not True:
-            return self._block("identity-mismatch")
-        if (
-            type(now) is not int
-            or now < 0
-            or (self.last is not None and now <= self.last)
-        ):
-            return self._block()
-        if self.last is not None and now != self.last + 1:
-            self._disconnect()
-        self.last = now
-        if readback is None:
-            self._disconnect()
-            return Plan(None, None, "offline")
-        if type(readback) is not int or not 0 <= readback <= self.ceiling:
-            return self._block()
-        if self.planner is None:
-            checking = self._recover(now, readback)
-            if checking is not None:
-                return checking
-        elif self.planner.last_command is None and readback != self.ceiling:
-            return self._block()
+        blocked = self._prepare(now, readback, identity_ok)
+        if blocked is not None:
+            return blocked
+        assert readback is not None
 
         if self.monitor is not None:
             if (
@@ -265,6 +247,20 @@ class SourceRecovery:
             if rollback is not None:
                 request = min(rollback, request if request is not None else rollback)
                 source = "rise-stalled"
+        return self._plan_request(
+            now, source, request, readback, recovering, power, feedback
+        )
+
+    def _plan_request(
+        self,
+        now: int,
+        source: str | None,
+        request: int | None,
+        readback: int,
+        recovering: bool,
+        power: float | None,
+        feedback: Feedback | None,
+    ) -> Plan:
         request, reason = self._demand(now, source, request, readback, recovering)
         assert self.planner is not None
         if request is not None and not self.planner.request(request):
@@ -291,6 +287,33 @@ class SourceRecovery:
             self.monitor.track_rise(readback, plan.command_watts)
         self._remember(now, readback, plan)
         return plan._replace(state=reason) if reason else plan
+
+    def _prepare(
+        self, now: int, readback: int | None, identity_ok: bool
+    ) -> Plan | None:
+        if identity_ok is not True:
+            return self._block("identity-mismatch")
+        if (
+            type(now) is not int
+            or now < 0
+            or (self.last is not None and now <= self.last)
+        ):
+            return self._block()
+        if self.last is not None and now != self.last + 1:
+            self._disconnect()
+        self.last = now
+        if readback is None:
+            self._disconnect()
+            return Plan(None, None, "offline")
+        if type(readback) is not int or not 0 <= readback <= self.ceiling:
+            return self._block()
+        if self.planner is None:
+            checking = self._recover(now, readback)
+            if checking is not None:
+                return checking
+        elif self.planner.last_command is None and readback != self.ceiling:
+            return self._block()
+        return None
 
     def _demand(
         self,
@@ -326,25 +349,31 @@ class SourceRecovery:
                 reason = "grid-handoff"
 
         if not self.grid:
-            target: int | None
-            if source == "generator":
-                target, reason = 0, "generator-zero"
-            elif source in ("charge-cut", "rise-stalled"):
-                target, reason = request, source
-            elif source == "island":
-                if request is None and not recovering:
-                    target, reason = 0, "island-zero"
-                else:
-                    target, reason = request, "island-hold"
-            elif source == "grid":
-                target, reason = request, "grid-check"
+            return self._protected_demand(source, request, readback, recovering)
+        return request, reason
+
+    def _protected_demand(
+        self, source: str | None, request: int | None, readback: int, recovering: bool
+    ) -> tuple[int | None, str | None]:
+        target: int | None
+        if source == "generator":
+            target, reason = 0, "generator-zero"
+        elif source in ("charge-cut", "rise-stalled"):
+            target, reason = request, source
+        elif source == "island":
+            if request is None and not recovering:
+                target, reason = 0, "island-zero"
             else:
-                target, reason = 0, "unknown-zero"
-            # Explicit protective demand, independent of the grid ESS timeout.
-            # Never promote a looser readback after modeled timer expiry.
-            request = min(
-                self.bound, readback, target if target is not None else self.bound
-            )
+                target, reason = request, "island-hold"
+        elif source == "grid":
+            target, reason = request, "grid-check"
+        else:
+            target, reason = 0, "unknown-zero"
+        # Explicit protective demand, independent of the grid ESS timeout.
+        # Never promote a looser readback after modeled timer expiry.
+        request = min(
+            self.bound, readback, target if target is not None else self.bound
+        )
         return request, reason
 
     def _remember(self, now: int, readback: int, plan: Plan) -> None:

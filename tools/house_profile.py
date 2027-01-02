@@ -225,6 +225,28 @@ def reconstruct(
     return replace(p, loads=tuple(max(0, w) for w in p.loads), reference=reference)
 
 
+@dataclass(frozen=True)
+class _Reading:
+    time: float
+    point: Point | None
+    status: str
+    gap: bool
+    trial_started: bool
+
+    def exclusion_since(self, previous: _Reading) -> str | None:
+        if self.gap:
+            return "gap"
+        if self.trial_started or "trial" in (self.status, previous.status):
+            return "trial"
+        if previous.point is None:
+            return previous.status
+        if self.point is None:
+            return self.status
+        if previous.point.position != self.point.position:
+            return "topology"
+        return None
+
+
 class Capture:
     """Stream eligible, adjacent intervals without filling missing time."""
 
@@ -291,51 +313,18 @@ class Capture:
         return (p, "grid") if p else (None, "invalid-site")
 
     def __iter__(self) -> Iterator[Point]:
-        previous: Point | None = None
+        previous: _Reading | None = None
         held: Point | None = None
-        reason = None
         cursor: float | None = None
         for n, line in enumerate(self.lines, 1):
-            try:
-                data = json.loads(line)
-                now = data["timestamp"]
-                gap = self.last is not None and number(now) and now - self.last > 5
-                if gap:
-                    self.native.reset()
-                trial_started = (
-                    self.last is not None
-                    and number(now)
-                    and any(self.last < lo <= now for lo, _ in self.windows)
-                )
-                if gap or trial_started:
-                    self.history.reset()
-                point, status = self.decode(data)
-            except (
-                ValueError,
-                KeyError,
-                TypeError,
-                AttributeError,
-                OverflowError,
-            ) as e:
-                raise ValueError(f"Invalid capture at line {n} ({e})") from e
-            self.samples = n
-            self.states[status] += 1
-            if point is None and status != "recovering":
-                self.native.reset()
-                self.history.reset()
+            reading = self._decode_line(n, line)
+            now = reading.time
             if self.first is None:
                 self.first = now
             else:
                 assert self.last is not None
-                excluded = None
-                if gap:
-                    excluded = "gap"
-                elif "trial" in (status, reason) or trial_started:
-                    excluded = "trial"
-                elif previous is None or point is None:
-                    excluded = reason if previous is None else status
-                elif previous.position != point.position:
-                    excluded = "topology"
+                assert previous is not None
+                excluded = reading.exclusion_since(previous)
                 if excluded is not None:
                     if cursor is not None:
                         self.excluded["fractional"] += self.last - cursor
@@ -348,40 +337,72 @@ class Capture:
                     # Sample at the beginning of each whole second. A new GX
                     # reading within that second is only used on the next tick.
                     while cursor + 1 <= now:
-                        current = held or previous
+                        current = held or previous.point
                         assert current is not None
-                        assert (
-                            current.measured_grid is not None
-                            and current.measured_battery is not None
-                        )
-                        self.seconds += 1
-                        self.segments += int(first_tick)
-                        self.positions[current.position] += 1
-                        self.observed.add(
-                            dict(
-                                pv=current.pv,
-                                mppt=current.mppt,
-                                loads=sum(current.loads),
-                                outside=sum(current.outside),
-                                grid_import=max(0, current.measured_grid),
-                                export=max(0, -current.measured_grid),
-                                charge=max(0, current.measured_battery),
-                                discharge=max(0, -current.measured_battery),
-                            )
-                        )
-                        yield replace(current, time=cursor, start=first_tick)
+                        yield self._observe_second(current, cursor, first_tick)
                         first_tick = False
                         cursor += 1
                         held = None
                     if cursor < now and held is None:
-                        held = previous
+                        held = previous.point
             self.last = now
-            previous, reason = point, status
+            previous = reading
         if not self.samples:
             raise ValueError("Empty capture")
         if cursor is not None:
             assert self.last is not None
             self.excluded["fractional"] += self.last - cursor
+
+    def _observe_second(self, current: Point, cursor: float, first_tick: bool) -> Point:
+        assert (
+            current.measured_grid is not None and current.measured_battery is not None
+        )
+        self.seconds += 1
+        self.segments += int(first_tick)
+        self.positions[current.position] += 1
+        self.observed.add(
+            dict(
+                pv=current.pv,
+                mppt=current.mppt,
+                loads=sum(current.loads),
+                outside=sum(current.outside),
+                grid_import=max(0, current.measured_grid),
+                export=max(0, -current.measured_grid),
+                charge=max(0, current.measured_battery),
+                discharge=max(0, -current.measured_battery),
+            )
+        )
+        return replace(current, time=cursor, start=first_tick)
+
+    def _decode_line(self, n: int, line: str) -> _Reading:
+        try:
+            data = json.loads(line)
+            now = data["timestamp"]
+            gap = self.last is not None and number(now) and now - self.last > 5
+            if gap:
+                self.native.reset()
+            trial_started = (
+                self.last is not None
+                and number(now)
+                and any(self.last < lo <= now for lo, _ in self.windows)
+            )
+            if gap or trial_started:
+                self.history.reset()
+            point, status = self.decode(data)
+        except (
+            ValueError,
+            KeyError,
+            TypeError,
+            AttributeError,
+            OverflowError,
+        ) as e:
+            raise ValueError(f"Invalid capture at line {n} ({e})") from e
+        self.samples = n
+        self.states[status] += 1
+        if point is None and status != "recovering":
+            self.native.reset()
+            self.history.reset()
+        return _Reading(now, point, status, gap, trial_started)
 
     def report(self) -> Row:
         assert self.last is not None and self.first is not None

@@ -353,6 +353,9 @@ class TimedDongle:
             else:
                 self._dispatch()
             return
+        self._poll_if_due()
+
+    def _poll_if_due(self) -> None:
         if not self.reads and self.now >= self.next_poll:
             self.reads.extend(self.pair)
             self.next_poll = self.now + self.interval
@@ -426,28 +429,31 @@ class TimedDongle:
             self._at(op.sent + op.rtt, self._reply, op, b"")
             return
         if interrupt:
-            self._disconnect()
-            if self.case == "foreign":
-                self.device.registers.inject("external-limit", 4321)
-            elif self.case == "replacement":
-                self.device.registers.inject("replace-device", 42)
-            elif self.case == "percent":
-                self.device.registers.values[40125] = 800
-            elif self.case == "rating-changed":
-                self.device.registers.values[30075] = 20000
-            elif self.case == "gradient-changed":
-                self.device.registers.values[42017] = (
-                    500 if self.config["gradient"] == 5000 else 5000
-                )
-            elif self.case in ("stalled", "cloud-at-limit"):
-                self.device.registers.plant.ramp_start = (
-                    self.now + RECONCILE_MS
-                ) / 1000 + 10
-                if self.case == "cloud-at-limit":
-                    assert op.watts is not None
-                    self.device.registers.inject("sun", max(0, op.watts - 5))
+            self._interrupt_command(op)
             return
         self._at(op.sent + op.rtt, self._reply, op, reply)
+
+    def _interrupt_command(self, op: Exchange) -> None:
+        self._disconnect()
+        if self.case == "foreign":
+            self.device.registers.inject("external-limit", 4321)
+        elif self.case == "replacement":
+            self.device.registers.inject("replace-device", 42)
+        elif self.case == "percent":
+            self.device.registers.values[40125] = 800
+        elif self.case == "rating-changed":
+            self.device.registers.values[30075] = 20000
+        elif self.case == "gradient-changed":
+            self.device.registers.values[42017] = (
+                500 if self.config["gradient"] == 5000 else 5000
+            )
+        elif self.case in ("stalled", "cloud-at-limit"):
+            self.device.registers.plant.ramp_start = (
+                self.now + RECONCILE_MS
+            ) / 1000 + 10
+            if self.case == "cloud-at-limit":
+                assert op.watts is not None
+                self.device.registers.inject("sun", max(0, op.watts - 5))
 
     def _timeout(self, op: Exchange) -> None:
         if op == self.active and not self.stop_reason:
@@ -514,34 +520,43 @@ class TimedDongle:
                 # register verification, a new command or reconciliation.
                 self.next_poll = max(self.next_poll, self.now + 1000)
         self._log("reply", kind=op.kind, value=value)
+        self._accept_reply(op, value)
+
+    def _confirm(self, value: int | tuple[int, ...] | None) -> None:
+        if self.pending is None or value != self.pending.target:
+            self.stop("foreign-limit")
+            return
+        self.confirmed += 1
+        self.expected = self.pending.target
+        self.pending = self.evidence = None
+        self.reads.clear()
+        self.next_poll = self.now
+
+    def _limit_reply(self, op: Exchange, value: int | tuple[int, ...] | None) -> None:
+        if self.blocks and not self._configuration(op, value):
+            return
+        if self.blocks:
+            assert isinstance(value, tuple)
+            value = value[1]
+        assert isinstance(value, int)
+        if not self.check and value != self.expected:
+            self.stop("foreign-limit")
+            return
+        if op.kind == self.recheck:
+            self._dispatch()
+        else:
+            self.pair_limit = value
+
+    def _accept_reply(self, op: Exchange, value: int | tuple[int, ...] | None) -> None:
         if op.kind in self.config or op.kind == "control":
             self._configuration(op, value)
             return
         if op.kind in WRITE:
             self.verify_at = self.now + 1000
         elif op.kind == "verify":
-            if self.pending is None or value != self.pending.target:
-                self.stop("foreign-limit")
-                return
-            self.confirmed += 1
-            self.expected = self.pending.target
-            self.pending = self.evidence = None
-            self.reads.clear()
-            self.next_poll = self.now
+            self._confirm(value)
         elif op.kind in (self.recheck, self.pair[0]):
-            if self.blocks and not self._configuration(op, value):
-                return
-            if self.blocks:
-                assert isinstance(value, tuple)
-                value = value[1]
-            assert isinstance(value, int)
-            if not self.check and value != self.expected:
-                self.stop("foreign-limit")
-                return
-            if op.kind == self.recheck:
-                self._dispatch()
-            else:
-                self.pair_limit = value
+            self._limit_reply(op, value)
         elif op.kind == "pv":
             assert isinstance(value, int)
             self._sample(op.sent, value)
@@ -623,23 +638,26 @@ class TimedDongle:
                     self._next()
             if self.now == until:
                 break
-            due = [until]
-            if self.events:
-                due.append(self.events[0][0])
-            if not self.stop_reason and expiry is not None:
-                due.append(expiry)
-            if self.online and not self.active and not self.stop_reason:
-                if self.pending and self.verify_at is not None:
-                    due.append(self.verify_at)
-                else:
-                    due.extend((self.next_poll, self.next_audit))
-                    if self._grouping(self.expected):
-                        due.append(self.group_until)
-            end = min(due)
+            end = self._next_time(until, expiry)
             if self.active:
                 self.busy += end - self.now
             self.device.move(end)
             self.now = end
+
+    def _next_time(self, until: int, expiry: int | None) -> int:
+        due = [until]
+        if self.events:
+            due.append(self.events[0][0])
+        if not self.stop_reason and expiry is not None:
+            due.append(expiry)
+        if self.online and not self.active and not self.stop_reason:
+            if self.pending and self.verify_at is not None:
+                due.append(self.verify_at)
+            else:
+                due.extend((self.next_poll, self.next_audit))
+                if self._grouping(self.expected):
+                    due.append(self.group_until)
+        return min(due)
 
     def summary(self) -> Row:
         limits = [RATING] + [w for _, w in self.commands]

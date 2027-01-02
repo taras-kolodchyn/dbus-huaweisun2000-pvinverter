@@ -53,56 +53,79 @@ def inputs(record: Row) -> ShadowSample | None:
     if pv_model.pv_problem(live, stamp, now):
         return None
     if gx["Source"] == 1:
-        if shadow["State"] != "active":
+        matched = _meter_pair(shadow, live, now, gx_time)
+        if matched is None:
             return None
-        stamp = shadow["LastUpdateTimestamp"]
-        if shadow["MaxPower"] != live["/Ac/MaxPower"]:
-            return None
-        live["/Ac/Power"] = shadow["Generation"]
-        live["/Diagnostics/DeviceStatus"] = shadow["DeviceStatus"]
-        if pv_model.pv_problem(live, stamp, now):
-            return None
-        meter = {"Type": 1, "State": "online", "LastUpdateTimestamp": stamp}
-        for prefix in ("", "L1/", "L2/", "L3/"):
-            flow = shadow[prefix + "GridPower"]
-            if not number(flow):
-                return None
-            meter[prefix + "Power"] = -flow
-        pair = pv_model.meter_only(meter)
-        if pair["State"] != "meter-only":
-            return None
-        pair.update(State="active", Generation=live["/Ac/Power"])
-        if any(
-            k in shadow
-            for k in (
-                "PvStartTimestamp",
-                "MeterTimestamp",
-                "PairIssue",
-                "Victron/GxTimestamp",
-                "Victron/PairTimestamp",
-            )
-        ):
-            # Reject torn snapshots rather than falling back to legacy times.
-            start = shadow.get("PvStartTimestamp")
-            if (
-                not number(start)
-                or shadow.get("PairIssue") is not None
-                or not 0 < start <= now
-                or not number(shadow.get("Victron/GxTimestamp"))
-                or not 0 < gx_time <= now
-                or type(shadow["Victron/LastUpdateTimestamp"]) is not int
-                or int(gx_time) != shadow["Victron/LastUpdateTimestamp"]
-                or not number(shadow.get("MeterTimestamp"))
-                or not number(shadow.get("Victron/PairTimestamp"))
-                or shadow.get("MeterTimestamp") != stamp
-                or shadow.get("Victron/PairTimestamp") != stamp
-                or abs(start - stamp) > pv_model.MAX_SKEW
-                or pv_model.pv_problem(live, start, now)
-            ):
-                return None
-            pair.update(PvStartTimestamp=start, MeterTimestamp=stamp)
-            stamp = start
+        stamp, pair = matched
     return stamp, live, pair, gx_time, gx, position
+
+
+def _shed_load(pair: Row, gx: Row, shed: int) -> Row:
+    pair = pair.copy()
+    if pair["State"] == "active":
+        pair["GridPower"] -= shed
+        for i in (1, 2, 3):
+            pair[f"L{i}/GridPower"] -= shed / 3
+    for i in (1, 2, 3):
+        k = f"L{i}/OutputPower"
+        if gx[k] is not None:
+            gx[k] -= shed / 3
+    return pair
+
+
+def _meter_pair(
+    shadow: Row, live: Row, now: float, gx_time: float
+) -> tuple[float, Row] | None:
+    if shadow["State"] != "active":
+        return None
+    stamp = shadow["LastUpdateTimestamp"]
+    if shadow["MaxPower"] != live["/Ac/MaxPower"]:
+        return None
+    live["/Ac/Power"] = shadow["Generation"]
+    live["/Diagnostics/DeviceStatus"] = shadow["DeviceStatus"]
+    if pv_model.pv_problem(live, stamp, now):
+        return None
+    meter = {"Type": 1, "State": "online", "LastUpdateTimestamp": stamp}
+    for prefix in ("", "L1/", "L2/", "L3/"):
+        flow = shadow[prefix + "GridPower"]
+        if not number(flow):
+            return None
+        meter[prefix + "Power"] = -flow
+    pair = pv_model.meter_only(meter)
+    if pair["State"] != "meter-only":
+        return None
+    pair.update(State="active", Generation=live["/Ac/Power"])
+    if any(
+        k in shadow
+        for k in (
+            "PvStartTimestamp",
+            "MeterTimestamp",
+            "PairIssue",
+            "Victron/GxTimestamp",
+            "Victron/PairTimestamp",
+        )
+    ):
+        # Reject torn snapshots rather than falling back to legacy times.
+        start = shadow.get("PvStartTimestamp")
+        if (
+            not number(start)
+            or shadow.get("PairIssue") is not None
+            or not 0 < start <= now
+            or not number(shadow.get("Victron/GxTimestamp"))
+            or not 0 < gx_time <= now
+            or type(shadow["Victron/LastUpdateTimestamp"]) is not int
+            or int(gx_time) != shadow["Victron/LastUpdateTimestamp"]
+            or not number(shadow.get("MeterTimestamp"))
+            or not number(shadow.get("Victron/PairTimestamp"))
+            or shadow.get("MeterTimestamp") != stamp
+            or shadow.get("Victron/PairTimestamp") != stamp
+            or abs(start - stamp) > pv_model.MAX_SKEW
+            or pv_model.pv_problem(live, start, now)
+        ):
+            return None
+        pair.update(PvStartTimestamp=start, MeterTimestamp=stamp)
+        stamp = start
+    return stamp, pair
 
 
 class Strategy:
@@ -182,36 +205,17 @@ class Strategy:
             self.states["unavailable"] += 1
             return {"State": "unavailable"}
         stamp, pv, pair, gx_time, gx, position = sample
-        if (self.last_stamp is not None and stamp < self.last_stamp) or (
-            self.last_gx is not None and gx_time < self.last_gx
-        ):
+        issue = self._pair_issue(stamp, gx_time, pair)
+        if issue:
             self.reset()
-            self.states["out-of-order"] += 1
-            return {"State": "out-of-order"}
-        if self.precise_pair is not None and pair.get("MeterTimestamp") is not None:
-            if (stamp == self.last_stamp and pair != self.precise_pair) or (
-                self.last_stamp is not None
-                and stamp > self.last_stamp
-                and pair["MeterTimestamp"] <= self.precise_pair["MeterTimestamp"]
-            ):
-                self.reset()
-                self.states["pair-conflict"] += 1
-                return {"State": "pair-conflict"}
-        self.precise_pair = pair if pair.get("MeterTimestamp") is not None else None
+            self.states[issue] += 1
+            return {"State": issue}
         gx = gx.copy()
         if self.mode is not None and gx["Hub4Mode"] in (1, 2):
             gx["Hub4Mode"] = self.mode
         if shed:
             # Counterfactual removal of a known, balanced load, other flows fixed.
-            pair = pair.copy()
-            if pair["State"] == "active":
-                pair["GridPower"] -= shed
-                for i in (1, 2, 3):
-                    pair[f"L{i}/GridPower"] -= shed / 3
-            for i in (1, 2, 3):
-                k = f"L{i}/OutputPower"
-                if gx[k] is not None:
-                    gx[k] -= shed / 3
+            pair = _shed_load(pair, gx, shed)
         fresh = stamp != self.last_stamp
         if fresh:
             self.model.observe(stamp, pv, None, pair)
@@ -224,6 +228,10 @@ class Strategy:
             self.context = self.previous = None
             return row
         row["Commands"] = self.command(now, row, int(pv["/Ac/MaxPower"]), fresh)
+        self._record_interval(now, row)
+        return row
+
+    def _record_interval(self, now: float, row: Row) -> None:
         row["IntervalSeconds"] = 0
         if self.previous is not None:
             earlier, prev = self.previous
@@ -242,7 +250,21 @@ class Strategy:
             if prev["MpptPower"] is not None:
                 self.mppt_ws += prev["MpptPower"] * dt
         self.previous = (now, row)
-        return row
+
+    def _pair_issue(self, stamp: float, gx_time: float, pair: Row) -> str | None:
+        if (self.last_stamp is not None and stamp < self.last_stamp) or (
+            self.last_gx is not None and gx_time < self.last_gx
+        ):
+            return "out-of-order"
+        if self.precise_pair is not None and pair.get("MeterTimestamp") is not None:
+            if (stamp == self.last_stamp and pair != self.precise_pair) or (
+                self.last_stamp is not None
+                and stamp > self.last_stamp
+                and pair["MeterTimestamp"] <= self.precise_pair["MeterTimestamp"]
+            ):
+                return "pair-conflict"
+        self.precise_pair = pair if pair.get("MeterTimestamp") is not None else None
+        return None
 
     def report(self) -> Row:
         return dict(
@@ -272,65 +294,19 @@ def replay(
     daily: Dynamics | None = None,
     windows: Windows = (),
 ) -> Row:
-    if type(pump_w) is not int or pump_w < 0 or pump_w > 100000:
-        raise ValueError("Expected a balanced load of 0..100000 W")
-    if ttl not in DEVICE_TIMERS:
-        raise ValueError("Invalid device timer")
-    strategies = {("total", 0): Strategy(1, ttl), ("per_phase", 0): Strategy(2, ttl)}
-    if pump_w:
-        strategies.update(
-            {
-                ("total_without_pump", pump_w): Strategy(1, ttl),
-                ("per_phase_without_pump", pump_w): Strategy(2, ttl),
-            }
-        )
-    quality = Quality()
-    day = DayReport(daily, ttl, windows) if daily is not None else None
-    native = Strategy(None, ttl)
-    runs = {}
-    if dynamics is not None:
-        runs = {
-            key: [
-                GridRun(dynamics, gradient, guarded, ttl)
-                for gradient in dynamics.gradients
-                for guarded in (False, True)
-            ]
-            for key in strategies
-        }
+    _validate_settings(pump_w, ttl)
+    models = _ReplayModels(ttl, pump_w, dynamics, daily, windows)
     first = last = None
     gaps = 0
     common_s = delta_ws = previous_delta = 0
     for index, line in enumerate(lines, 1):
         try:
-            data = json.loads(line)
-            now = data["timestamp"]
-            if type(data["version"]) is not int or data["version"] != 1:
-                raise ValueError("unknown capture version")
-            if not number(now) or now <= 0 or (last is not None and now <= last):
-                raise ValueError("expected increasing capture timestamps")
+            data, now = _parse_record(line, last)
             if first is None:
                 first = now
             gap = last is not None and now - last > 5
-            if gap:
-                gaps += 1
-                native.reset()
-                for model in strategies.values():
-                    model.reset()
-            sample = inputs(data)
-            native_row = native.step(now, sample, 0)
-            trial = day is not None and day.excluded(now, last, sample)
-            if trial:
-                sample = None
-            output = {
-                name: model.step(now, sample, shed)
-                for (name, shed), model in strategies.items()
-            }
-            quality.add(data, native_row, gap)
-            if day:
-                day.add(data, sample, output, trial, gap)
-            for (name, shed), cases in runs.items():
-                for case in cases:
-                    case.step(now, sample, output[name], shed)
+            gaps += int(gap)
+            output = models.step(data, now, last, gap)
             total, phase = output["total"], output["per_phase"]
             common = min(
                 total.get("IntervalSeconds", 0), phase.get("IntervalSeconds", 0)
@@ -350,9 +326,9 @@ def replay(
             raise ValueError(f"Invalid capture at line {index} ({e})") from e
     if last is None or first is None:
         raise ValueError("Empty capture")
-    results = {name: model.report() for (name, _), model in strategies.items()}
+    results = {name: model.report() for (name, _), model in models.strategies.items()}
     report = dict(
-        quality=quality.report(),
+        quality=models.quality.report(),
         samples=index,
         duration_s=round(last - first, 3),
         gaps=gaps,
@@ -362,17 +338,97 @@ def replay(
         compared_s=round(common_s, 3),
         extra_per_phase_wh=round(delta_ws / 3600, 4) if common_s else None,
     )
-    if runs and dynamics is not None:
+    if models.runs and dynamics is not None:
         report["dynamics"] = dict(
             settings=asdict(dynamics),
             grid={
                 name: [case.report() for case in cases]
-                for (name, _), cases in runs.items()
+                for (name, _), cases in models.runs.items()
             },
         )
-    if day:
-        report["daily"] = day.report()
+    if models.day:
+        report["daily"] = models.day.report()
     return report
+
+
+def _validate_settings(pump_w: int, ttl: int) -> None:
+    if type(pump_w) is not int or pump_w < 0 or pump_w > 100000:
+        raise ValueError("Expected a balanced load of 0..100000 W")
+    if ttl not in DEVICE_TIMERS:
+        raise ValueError("Invalid device timer")
+
+
+class _ReplayModels:
+    """Advance every policy on the same sample, isolating trial windows."""
+
+    def __init__(
+        self,
+        ttl: int,
+        pump_w: int,
+        dynamics: Dynamics | None,
+        daily: Dynamics | None,
+        windows: Windows,
+    ) -> None:
+        self.strategies = _strategies(ttl, pump_w)
+        self.quality = Quality()
+        self.day = DayReport(daily, ttl, windows) if daily is not None else None
+        self.native = Strategy(None, ttl)
+        self.runs: dict[tuple[str, int], list[GridRun]] = {}
+        if dynamics is not None:
+            self.runs = {
+                key: [
+                    GridRun(dynamics, gradient, guarded, ttl)
+                    for gradient in dynamics.gradients
+                    for guarded in (False, True)
+                ]
+                for key in self.strategies
+            }
+
+    def step(
+        self, data: Row, now: float, last: float | None, gap: bool
+    ) -> dict[str, Row]:
+        if gap:
+            self.native.reset()
+            for model in self.strategies.values():
+                model.reset()
+        sample = inputs(data)
+        native_row = self.native.step(now, sample, 0)
+        trial = self.day is not None and self.day.excluded(now, last, sample)
+        if trial:
+            sample = None
+        output = {
+            name: model.step(now, sample, shed)
+            for (name, shed), model in self.strategies.items()
+        }
+        self.quality.add(data, native_row, gap)
+        if self.day:
+            self.day.add(data, sample, output, trial, gap)
+        for (name, shed), cases in self.runs.items():
+            for case in cases:
+                case.step(now, sample, output[name], shed)
+        return output
+
+
+def _strategies(ttl: int, pump_w: int) -> dict[tuple[str, int], Strategy]:
+    strategies = {("total", 0): Strategy(1, ttl), ("per_phase", 0): Strategy(2, ttl)}
+    if pump_w:
+        strategies.update(
+            {
+                ("total_without_pump", pump_w): Strategy(1, ttl),
+                ("per_phase_without_pump", pump_w): Strategy(2, ttl),
+            }
+        )
+    return strategies
+
+
+def _parse_record(line: str, last: float | None) -> tuple[Row, float]:
+    data = json.loads(line)
+    now = data["timestamp"]
+    if type(data["version"]) is not int or data["version"] != 1:
+        raise ValueError("unknown capture version")
+    if not number(now) or now <= 0 or (last is not None and now <= last):
+        raise ValueError("expected increasing capture timestamps")
+    return data, now
 
 
 def add_dynamics_options(parser: argparse.ArgumentParser) -> None:

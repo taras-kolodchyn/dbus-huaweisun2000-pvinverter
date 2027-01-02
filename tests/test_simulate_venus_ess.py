@@ -18,6 +18,20 @@ from simulate_venus_ess import (  # noqa: E402
 )
 
 
+@pytest.mark.parametrize(
+    "options, reason",
+    [
+        ({"readback_delay": 0}, "readback or response delay"),
+        ({"response_delay": 61}, "readback or response delay"),
+        ({"ack_delay": -0.1}, "acknowledgement delay"),
+        ({"scenario": "conflict", "ceiling_watts": 9000}, "distinct lower ESS limit"),
+    ],
+)
+def test_invalid_scenario_rejected_before_first_sample(options, reason):
+    with pytest.raises(ValueError, match=reason):
+        next(simulate(**options))
+
+
 def test_least_loaded_phase_vs_total_at_full_battery():
     total = list(simulate(regulation="total"))[20]
     per_phase = list(simulate())[20]

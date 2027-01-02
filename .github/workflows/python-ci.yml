@@ -46,7 +46,9 @@ jobs:
         run: black --check .
 
       - name: Lint with flake8
-        run: flake8 .
+        run: |
+          flake8 .
+          flake8 --select=C901 --max-complexity=10 src tools
 
       - name: Test driver with real pymodbus over TCP
         run: python tests/integration/check_pymodbus.py

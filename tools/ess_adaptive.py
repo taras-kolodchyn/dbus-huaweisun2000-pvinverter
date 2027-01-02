@@ -278,25 +278,7 @@ class DropRisk:
         # Common demand is an upper estimate of a switchable balanced load.
         self.drop = int(3 * min(loads)) if min(loads) >= 900 else 0
         if previous is not None:
-            change = [a - b for a, b in zip(loads, previous)]
-            step = sum(change)
-            if min(map(abs, change)) >= 800 and max(change) - min(change) <= 200:
-                if step > 0:
-                    if self.on is not None or (
-                        self.size and abs(step - self.size) > 0.1 * self.size
-                    ):
-                        self.cycles.clear()
-                    self.on, self.size = now, step
-                elif self.on is not None and self.size is not None:
-                    duration = now - self.on
-                    if (
-                        abs(step + self.size) <= 0.1 * self.size
-                        and 30 <= duration <= 7200
-                    ):
-                        self.cycles.append(duration)
-                    else:
-                        self.cycles.clear()
-                    self.on = None
+            self._record_step(now, loads, previous)
         if self.on is not None and self.size is not None:
             age = now - self.on
             if age > 7200 or min(loads) < self.size / 3 - 200:
@@ -315,3 +297,21 @@ class DropRisk:
             if lost >= 2400:
                 self.hold_until = now + ceil(lost / rate + delay)
         return self.margin
+
+    def _record_step(self, now: int, loads: Phases, previous: Phases) -> None:
+        change = [a - b for a, b in zip(loads, previous)]
+        step = sum(change)
+        if min(map(abs, change)) >= 800 and max(change) - min(change) <= 200:
+            if step > 0:
+                if self.on is not None or (
+                    self.size and abs(step - self.size) > 0.1 * self.size
+                ):
+                    self.cycles.clear()
+                self.on, self.size = now, step
+            elif self.on is not None and self.size is not None:
+                duration = now - self.on
+                if abs(step + self.size) <= 0.1 * self.size and 30 <= duration <= 7200:
+                    self.cycles.append(duration)
+                else:
+                    self.cycles.clear()
+                self.on = None

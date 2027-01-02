@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
     from typing import Any
     from simulation_types import Row
 
@@ -79,31 +80,7 @@ def collect(
 
     names = set(bus.list_names())
 
-    def get(name: str | None, path: str) -> Any:
-        if (
-            not isinstance(name, str)
-            or name not in names
-            or not name.startswith(PREFIX)
-        ):
-            return None
-        try:
-            value = bus.call_blocking(
-                name, path, "com.victronenergy.BusItem", "GetValue", "", (), timeout=2
-            )
-            if path == "/":
-                return {
-                    str(k).lstrip("/"): v
-                    for k, v in value.items()
-                    if str(k).lstrip("/")
-                    in ("Ac/PowerLimit", "Diagnostics/PowerReadiness/ControlEnabled")
-                    or str(k).lstrip("/").startswith("SwitchableOutput/")
-                    or isinstance(v, (str, float, int))
-                }
-            if isinstance(value, (str, int, float)):
-                return value
-        except read_error:
-            pass
-        return None
+    get = _reader(bus, names, read_error)
 
     system = PREFIX + "system"
     vebus = get(system, "/VebusService")
@@ -199,6 +176,38 @@ def collect(
             system_root / "data/dbus-huaweisun2000-meter.json",
         )
     return result
+
+
+def _reader(
+    bus: Any, names: set[str], read_error: type[Exception]
+) -> Callable[[str | None, str], Any]:
+    def get(name: str | None, path: str) -> Any:
+        if (
+            not isinstance(name, str)
+            or name not in names
+            or not name.startswith(PREFIX)
+        ):
+            return None
+        try:
+            value = bus.call_blocking(
+                name, path, "com.victronenergy.BusItem", "GetValue", "", (), timeout=2
+            )
+            if path == "/":
+                return {
+                    str(k).lstrip("/"): v
+                    for k, v in value.items()
+                    if str(k).lstrip("/")
+                    in ("Ac/PowerLimit", "Diagnostics/PowerReadiness/ControlEnabled")
+                    or str(k).lstrip("/").startswith("SwitchableOutput/")
+                    or isinstance(v, (str, float, int))
+                }
+            if isinstance(value, (str, int, float)):
+                return value
+        except read_error:
+            pass
+        return None
+
+    return get
 
 
 if __name__ == "__main__":

@@ -167,21 +167,7 @@ class Quality:
         good = live and state == row["State"] and all(number(row.get(k)) for k in keys)
         self.comparison.update(now, context if good else None, gap)
         if good:
-            self.comparable += 1
-            same = True
-            for k in keys:
-                delta = abs(shadow["Victron/" + k] - row[k])
-                if delta:
-                    self.differences[k] += 1
-                    if k == "Limit":
-                        captured = shadow.get("Victron/LimiterReason") or "unknown"
-                        modeled = row.get("LimiterReason") or "unknown"
-                        self.limit_mismatch_reasons[f"{captured}/{modeled}"] += 1
-                    self.max_delta[k] = max(self.max_delta[k], delta)
-                    same = False
-            self.matches += same
-            if not same and self.first_mismatch is None:
-                self.first_mismatch = now
+            self._compare(now, shadow, row, keys)
         if self.first is None:
             self.first = now
         else:
@@ -190,6 +176,25 @@ class Quality:
             if gap:
                 self.gap_time += dt
         self.last = now
+
+    def _compare(
+        self, now: float, shadow: Row, row: Row, keys: tuple[str, ...]
+    ) -> None:
+        self.comparable += 1
+        same = True
+        for k in keys:
+            delta = abs(shadow["Victron/" + k] - row[k])
+            if delta:
+                self.differences[k] += 1
+                if k == "Limit":
+                    captured = shadow.get("Victron/LimiterReason") or "unknown"
+                    modeled = row.get("LimiterReason") or "unknown"
+                    self.limit_mismatch_reasons[f"{captured}/{modeled}"] += 1
+                self.max_delta[k] = max(self.max_delta[k], delta)
+                same = False
+        self.matches += same
+        if not same and self.first_mismatch is None:
+            self.first_mismatch = now
 
     def report(self) -> Row:
         assert self.last is not None and self.first is not None

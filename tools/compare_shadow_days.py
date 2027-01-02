@@ -142,16 +142,7 @@ def summarize(lines: Iterable[str], windows: Windows = ()) -> Row:
     excluded = cached = outages = 0
     for n, line in enumerate(lines, 1):
         try:
-            record = json.loads(line)
-            now = record["timestamp"]
-            if (
-                type(record["version"]) is not int
-                or record["version"] != 1
-                or not number(now)
-                or not 0 < now < 253402300800
-                or (last is not None and now <= last)
-            ):
-                raise ValueError("invalid version or timestamp")
+            record, now = _parse_record(line, last)
             sample = inputs(record)
             if first is None:
                 first = now
@@ -172,24 +163,7 @@ def summarize(lines: Iterable[str], windows: Windows = ()) -> Row:
                 native.reset()
                 pairs.reset()
             s = record.get("shadow", {})
-            pv = record.get("pv", {})
-            power = pv.get("Ac/Power")
-            mode = "unknown"
-            if pv.get("Connected") == 1 and number(power):
-                mode = "generating" if power > 0 else "idle"
-            counts[mode] += 1
-            if mode in activity:
-                for key, stamp in (
-                    ("pv", pv.get("Diagnostics/LastUpdateTimestamp")),
-                    ("meter", s.get("MeterTimestamp", s.get("LastUpdateTimestamp"))),
-                    (
-                        "gx",
-                        s.get(
-                            "Victron/GxTimestamp", s.get("Victron/LastUpdateTimestamp")
-                        ),
-                    ),
-                ):
-                    activity[mode][key].add(now, stamp, gap or previous != mode)
+            mode = _record_activity(activity, counts, record, now, gap, previous)
             pairs.add(s, sample)
             before = quality.comparison.valid
             quality.add(record, native.step(now, sample, 0), gap or previous is None)
@@ -229,6 +203,48 @@ def summarize(lines: Iterable[str], windows: Windows = ()) -> Row:
         match_pct=pct(quality.matches, quality.comparable),
         quality=quality.report() if quality.first is not None else None,
     )
+
+
+def _record_activity(
+    activity: dict[str, dict[str, Timing]],
+    counts: Counter[str],
+    record: Row,
+    now: float,
+    gap: bool,
+    previous: str | None,
+) -> str:
+    s = record.get("shadow", {})
+    pv = record.get("pv", {})
+    power = pv.get("Ac/Power")
+    mode = "unknown"
+    if pv.get("Connected") == 1 and number(power):
+        mode = "generating" if power > 0 else "idle"
+    counts[mode] += 1
+    if mode in activity:
+        for key, stamp in (
+            ("pv", pv.get("Diagnostics/LastUpdateTimestamp")),
+            ("meter", s.get("MeterTimestamp", s.get("LastUpdateTimestamp"))),
+            (
+                "gx",
+                s.get("Victron/GxTimestamp", s.get("Victron/LastUpdateTimestamp")),
+            ),
+        ):
+            activity[mode][key].add(now, stamp, gap or previous != mode)
+    return mode
+
+
+def _parse_record(line: str, last: float | None) -> tuple[Row, float]:
+    record = json.loads(line)
+    now = record["timestamp"]
+    if (
+        type(record["version"]) is not int
+        or record["version"] != 1
+        or not number(now)
+        or not 0 < now < 253402300800
+        or (last is not None and now <= last)
+    ):
+        raise ValueError("invalid version or timestamp")
+    return record, now
 
 
 def compare(a: Row, b: Row) -> Row:

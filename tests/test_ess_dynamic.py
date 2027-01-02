@@ -278,6 +278,23 @@ def test_ambiguous_steps_cannot_train_the_estimate(fault, reason):
     assert all(d["fitted"] == 0 for d in report["directions"].values())
 
 
+@pytest.mark.parametrize(
+    "power",
+    [
+        (9000, 7500, 6000, 4500, 3000),  # First step exceeds the fitted rate.
+        (10500, 9000, 6500, 4500, 3000),  # Interior slopes disagree.
+    ],
+)
+def test_settling_without_consistent_motion_cannot_train_the_rate(power):
+    rows = steps(targets=(3000,), delay=0)
+    for row, watts in zip(rows[2:], power):
+        row["pv_w"] = watts
+    result = identify(rows)
+    assert result["counts"] == {"settled": 1}
+    assert "w_per_s" not in result["steps"][0]
+    assert result["directions"]["down"]["fitted"] == 0
+
+
 def test_tiny_fast_move_does_not_fabricate_a_rate():
     result = identify(steps(targets=(11900,), readback=6))
     assert result["steps"][0]["settled_s"] == 3

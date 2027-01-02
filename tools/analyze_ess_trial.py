@@ -158,17 +158,7 @@ def measure(leg: str, plan: Row, result: Row, limits: Sequence[Sequence[float]])
     first_drop = next(
         (p[1] for p in samples if p[2] <= initial - baseline * 0.03), None
     )
-    first_limit = None
-    released_at = None
-    previous = ack
-    for at, value in limits:
-        if not number(at) or not previous <= at <= 60 or value not in (target, 30000):
-            raise ValueError("invalid limit readback")
-        if value == target and first_limit is None:
-            first_limit = at
-        if value == 30000 and first_limit is not None and released_at is None:
-            released_at = at
-        previous = at
+    first_limit, released_at = _limit_times(limits, ack, target)
     post = result["after_W"]
     recovered = (
         result["recovered"] is True
@@ -196,6 +186,23 @@ def measure(leg: str, plan: Row, result: Row, limits: Sequence[Sequence[float]])
         fitted_delay_s=delay,
         fit_rmse_W=residual,
     )
+
+
+def _limit_times(
+    limits: Sequence[Sequence[float]], ack: float, target: int
+) -> tuple[float | None, float | None]:
+    first_limit = None
+    released_at = None
+    previous = ack
+    for at, value in limits:
+        if not number(at) or not previous <= at <= 60 or value not in (target, 30000):
+            raise ValueError("invalid limit readback")
+        if value == target and first_limit is None:
+            first_limit = at
+        if value == 30000 and first_limit is not None and released_at is None:
+            released_at = at
+        previous = at
+    return first_limit, released_at
 
 
 def timer_restoration(
@@ -589,25 +596,7 @@ def read_trial(directory: Path) -> Trial:
         plan = plans[leg] = read_object(directory / f"{leg}.plan", issues)
         result = results[leg] = read_object(directory / f"{leg}.result", issues)
         marker = markers[leg] = read_object(directory / f"{leg}.restored", issues)
-        stats = legs[leg] = restoration(plan, marker, result)
-        if not stats["registers_restored"]:
-            issues.append(f"{leg} register restoration unverified")
-        try:
-            stats.update(measure(leg, plan, result, limits[leg]))
-        except (ValueError, KeyError, TypeError, OverflowError):
-            issues.append(f"{leg} incomplete or inconsistent measurement")
-            continue
-        if not stats["baseline_returned"]:
-            issues.append(f"{leg} baseline did not recover")
-        if stats["first_limit_read_s"] is None:
-            issues.append(f"{leg} limit readback unavailable")
-        if not stats["observed_interval_s"] or stats["first_drop_s"] is None:
-            issues.append(f"{leg} insufficient power response")
-        elif (
-            stats["limit_released_s"] is not None
-            and stats["limit_released_s"] < stats["stable_at_s"]
-        ):
-            issues.append(f"{leg} limit released before the second in-band sample")
+        legs[leg] = _leg_stats(leg, plan, marker, result, limits[leg], issues)
 
     if not (
         summary.get("state") == "compared"
@@ -615,8 +604,38 @@ def read_trial(directory: Path) -> Trial:
         and summary.get("restored") == ["A", "B"]
     ):
         issues.append("Trial incomplete or recovery pending")
+    observation = _compare_legs(summary, plans, results, legs, issues)
+    profiles = _profiles(legs) if not issues else {}
+    report = dict(observation=observation, issues=issues, legs=legs, profiles=profiles)
+    return Trial(report, events, plans, results, markers, summary)
+
+
+def _profiles(legs: dict[str, Row]) -> Row:
+    profiles: Row = {}
+    for leg, stats in legs.items():
+        if stats["fit_rmse_W"] is None:
+            stats["profile_status"] = "unresolved ramp"
+        elif stats["fit_rmse_W"] <= stats["tolerance_W"]:
+            stats["profile_status"] = "available"
+            profiles[leg] = dict(
+                gradient=stats["gradient_pct_s"],
+                ack_delay=stats["ack_s"],
+                response_delay=stats["fitted_delay_s"],
+                readback_delay=max(1, math.ceil(stats["first_limit_read_s"])),
+            )
+        else:
+            stats["profile_status"] = "poor fit"
+    return profiles
+
+
+def _compare_legs(
+    summary: Row,
+    plans: dict[str, Row],
+    results: dict[str, Row],
+    legs: dict[str, Row],
+    issues: list[str],
+) -> str:
     observation = "inconclusive"
-    profiles = {}
     a, b = legs.values()
     if not issues and not (
         plans["A"].get("serial")
@@ -638,22 +657,37 @@ def read_trial(directory: Path) -> Trial:
         ):
             issues.append("Controller and local comparisons disagree")
             observation = "inconclusive"
-    if not issues:
-        for leg, stats in legs.items():
-            if stats["fit_rmse_W"] is None:
-                stats["profile_status"] = "unresolved ramp"
-            elif stats["fit_rmse_W"] <= stats["tolerance_W"]:
-                stats["profile_status"] = "available"
-                profiles[leg] = dict(
-                    gradient=stats["gradient_pct_s"],
-                    ack_delay=stats["ack_s"],
-                    response_delay=stats["fitted_delay_s"],
-                    readback_delay=max(1, math.ceil(stats["first_limit_read_s"])),
-                )
-            else:
-                stats["profile_status"] = "poor fit"
-    report = dict(observation=observation, issues=issues, legs=legs, profiles=profiles)
-    return Trial(report, events, plans, results, markers, summary)
+    return observation
+
+
+def _leg_stats(
+    leg: str,
+    plan: Row,
+    marker: Row,
+    result: Row,
+    limits: Sequence[Sequence[float]],
+    issues: list[str],
+) -> Row:
+    stats = restoration(plan, marker, result)
+    if not stats["registers_restored"]:
+        issues.append(f"{leg} register restoration unverified")
+    try:
+        stats.update(measure(leg, plan, result, limits))
+    except (ValueError, KeyError, TypeError, OverflowError):
+        issues.append(f"{leg} incomplete or inconsistent measurement")
+        return stats
+    if not stats["baseline_returned"]:
+        issues.append(f"{leg} baseline did not recover")
+    if stats["first_limit_read_s"] is None:
+        issues.append(f"{leg} limit readback unavailable")
+    if not stats["observed_interval_s"] or stats["first_drop_s"] is None:
+        issues.append(f"{leg} insufficient power response")
+    elif (
+        stats["limit_released_s"] is not None
+        and stats["limit_released_s"] < stats["stable_at_s"]
+    ):
+        issues.append(f"{leg} limit released before the second in-band sample")
+    return stats
 
 
 def analyze(directory: Path) -> Row:

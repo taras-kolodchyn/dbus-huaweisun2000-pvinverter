@@ -320,10 +320,69 @@ def clock(second: int) -> str:
     return f"{hour:02d}:{minute:02d}:{sec:02d}"
 
 
+class _CsvBucket:
+    """Aggregate one output interval independently of daily energy totals."""
+
+    def __init__(self, writer: Any, mode: str, interval: int) -> None:
+        self.writer = writer
+        self.mode = mode
+        self.interval = interval
+        self.bucket: dict[str, float] = {}
+        self.requests = self.commands = 0
+        self.last_command: int | None = None
+        self.last_request: int | None = None
+
+    def add(self, row: Sample, flow: Row) -> None:
+        for i, (load, grid) in enumerate(zip(row.loads, row.phases), 1):
+            flow[f"load_l{i}"] = load
+            flow[f"grid_l{i}"] = grid
+        for k, w in flow.items():
+            self.bucket[k] = self.bucket.get(k, 0) + w
+        self.commands += row.command_w is not None
+        self.requests += row.request_w is not None
+        if row.request_w is not None:
+            self.last_request = row.request_w
+        if row.command_w is not None:
+            self.last_command = row.command_w
+        if (row.second + 1) % self.interval == 0:
+            if self.mode == MODES[0] and row.second + 1 == self.interval:
+                self.writer.writerow(
+                    [
+                        "mode",
+                        "start",
+                        "grid_online",
+                        *(k + "_w" for k in self.bucket),
+                        "soc_end_pct",
+                        "requests",
+                        "commands",
+                        "last_request_w",
+                        "last_command_w",
+                        "last_readback_w",
+                    ]
+                )
+            self.writer.writerow(
+                [
+                    self.mode,
+                    clock(row.second + 1 - self.interval),
+                    int(row.grid),
+                    *(round(w / self.interval, 4) for w in self.bucket.values()),
+                    round(row.soc, 6),
+                    self.requests,
+                    self.commands,
+                    self.last_request,
+                    self.last_command,
+                    row.limit_w,
+                ]
+            )
+            self.bucket.clear()
+            self.commands = self.requests = 0
+            self.last_request = self.last_command = None
+
+
 def summarize(config: Config, mode: str, writer: Any = None, interval: int = 60) -> Row:
     """Integrate one-second samples. CSV interval affects presentation only."""
     total: dict[str, float] = {}
-    bucket: dict[str, float] = {}
+    csv_bucket = _CsvBucket(writer, mode, interval) if writer is not None else None
     peak_phase: float
     peak_excess: float
     phase_exports = [0.0] * 3
@@ -331,8 +390,6 @@ def summarize(config: Config, mode: str, writer: Any = None, interval: int = 60)
     export_s = phase_export_s = island_s = offline_pv = phase_export_dark = 0
     peak_time = None
     minimum = maximum = config.start_soc
-    bin_commands = bin_requests = 0
-    last_request = last_command = None
     for row in samples(config, mode):
         flow = powers(row)
         for k, w in flow.items():
@@ -358,65 +415,9 @@ def summarize(config: Config, mode: str, writer: Any = None, interval: int = 60)
             island_s += 1
             if not config.island_pv:
                 offline_pv += row.available_w
-        if writer is None:
-            continue
-        for i, (load, grid) in enumerate(zip(row.loads, row.phases), 1):
-            flow[f"load_l{i}"] = load
-            flow[f"grid_l{i}"] = grid
-        for k, w in flow.items():
-            bucket[k] = bucket.get(k, 0) + w
-        bin_commands += row.command_w is not None
-        bin_requests += row.request_w is not None
-        if row.request_w is not None:
-            last_request = row.request_w
-        if row.command_w is not None:
-            last_command = row.command_w
-        if (row.second + 1) % interval == 0:
-            if mode == MODES[0] and row.second + 1 == interval:
-                writer.writerow(
-                    [
-                        "mode",
-                        "start",
-                        "grid_online",
-                        *(k + "_w" for k in bucket),
-                        "soc_end_pct",
-                        "requests",
-                        "commands",
-                        "last_request_w",
-                        "last_command_w",
-                        "last_readback_w",
-                    ]
-                )
-            writer.writerow(
-                [
-                    mode,
-                    clock(row.second + 1 - interval),
-                    int(row.grid),
-                    *(round(w / interval, 4) for w in bucket.values()),
-                    round(row.soc, 6),
-                    bin_requests,
-                    bin_commands,
-                    last_request,
-                    last_command,
-                    row.limit_w,
-                ]
-            )
-            bucket.clear()
-            bin_commands = bin_requests = 0
-            last_request = last_command = None
-    balance = (
-        total["pv"]
-        + total["mppt"]
-        + total["grid_import"]
-        + total["unmet"]
-        - total["load"]
-        - total["loss"]
-        - total["excess"]
-        - total["grid_export"]
-        - (row.soc - config.start_soc) * CAPACITY_WS / 100
-    )
-    if abs(balance) > 0.01:
-        raise ArithmeticError("Daily AC/DC energy balance failed")
+        if csv_bucket is not None:
+            csv_bucket.add(row, flow)
+    _verify_balance(total, row, config)
     return {
         **{k + "_kwh": round(w / 3600000, 6) for k, w in total.items()},
         "pv_offline_kwh": round(offline_pv / 3600000, 6),
@@ -442,6 +443,22 @@ def summarize(config: Config, mode: str, writer: Any = None, interval: int = 60)
         "requests": requests,
         "commands": commands,
     }
+
+
+def _verify_balance(total: dict[str, float], row: Sample, config: Config) -> None:
+    balance = (
+        total["pv"]
+        + total["mppt"]
+        + total["grid_import"]
+        + total["unmet"]
+        - total["load"]
+        - total["loss"]
+        - total["excess"]
+        - total["grid_export"]
+        - (row.soc - config.start_soc) * CAPACITY_WS / 100
+    )
+    if abs(balance) > 0.01:
+        raise ArithmeticError("Daily AC/DC energy balance failed")
 
 
 def compare(config: Config, writer: Any = None, interval: int = 60) -> Row:

@@ -316,18 +316,24 @@ def validate_day(
         not issues and summary["pending"] == [] and summary["restored"] == restored,
         "Recovery chain incomplete",
     )
+    _verify_outcome(summary, measured, report, len(legs))
+    report["registers_restored"] = True if restored else None
+    return measured
+
+
+def _verify_outcome(
+    summary: Row, measured: Trial | None, report: Row, attempts: int
+) -> None:
     if measured is None:
         require(
             summary["state"]
             in ("no qualifying generation", "attempts exhausted without cap")
-            and (summary["state"] != "attempts exhausted without cap" or len(legs) == 3)
+            and (summary["state"] != "attempts exhausted without cap" or attempts == 3)
             and report["cap_intents"] == report["cap_writes"] == 0,
             "No verified measurement",
         )
     else:
         require(report["cap_intents"] == report["cap_writes"] == 1, "Expected one cap")
-    report["registers_restored"] = True if restored else None
-    return measured
 
 
 def measurement(trial: Trial, report: Row, blocks: bool) -> None:

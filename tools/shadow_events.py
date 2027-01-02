@@ -124,11 +124,7 @@ def select(
     events: Sequence[str] = EVENTS,
 ) -> tuple[Row, list[Window]]:
     """Scan through EOF. Memory is bounded by the horizons, not the day length."""
-    if any(type(x) is not int or not 10 <= x <= 300 for x in (before, after)):
-        raise ValueError("Expected 10 to 300 seconds on each side")
-    if not events or set(events) - set(EVENTS):
-        raise ValueError("Unknown or empty event selection")
-    events = tuple(dict.fromkeys(events))
+    events = _validate_selection(events, before, after)
     history: deque[tuple[Point, Row]] = deque(maxlen=before + after)
     observed: dict[str, Row] = {}
     selected: dict[str, Row] = {}
@@ -164,39 +160,17 @@ def select(
                     longest_start = p.time - duration + 1
             else:
                 duration = 0
-            for name in events:
-                if values.get(name, 0) > observed.get(name, {}).get("score", 0):
-                    observed[name] = observation(name, values[name], p, previous)
+            _observe_peaks(events, observed, values, p, previous)
             history.append((p, values))
             if len(history) == history.maxlen and 20 <= history[0][0].soc <= 100:
                 eligible += 1
-                event, ranks = history[before]
-                for name in events:
-                    if ranks.get(name, 0) > selected.get(name, {}).get("score", 0):
-                        selected[name] = observation(
-                            name, ranks[name], event, history[before - 1][0]
-                        )
-                        winners[name] = Window(
-                            segment,
-                            offset + 1 - len(history),
-                            [x for x, _ in history],
-                            {name: before},
-                        )
+                _select_peaks(
+                    events, history, before, segment, offset, selected, winners
+                )
         previous = p
         offset += 1
     windows = merge(winners.values())
-    categories = {}
-    for name in events:
-        entry: Row = dict(observed=observed.get(name), selected=selected.get(name))
-        if name not in observed:
-            entry["status"] = "not-observed"
-        elif name not in selected:
-            entry["status"] = "insufficient-context"
-        elif observed[name]["score"] > selected[name]["score"]:
-            entry["status"] = "lower-replayable-peak"
-        else:
-            entry["status"] = "peak"
-        categories[name] = entry
+    categories = _categories(events, observed, selected)
     return (
         dict(
             before_s=before,
@@ -214,6 +188,69 @@ def select(
         ),
         windows,
     )
+
+
+def _validate_selection(
+    events: Sequence[str], before: int, after: int
+) -> tuple[str, ...]:
+    if any(type(x) is not int or not 10 <= x <= 300 for x in (before, after)):
+        raise ValueError("Expected 10 to 300 seconds on each side")
+    if not events or set(events) - set(EVENTS):
+        raise ValueError("Unknown or empty event selection")
+    return tuple(dict.fromkeys(events))
+
+
+def _observe_peaks(
+    events: Sequence[str],
+    observed: dict[str, Row],
+    values: Row,
+    p: Point,
+    previous: Point | None,
+) -> None:
+    for name in events:
+        if values.get(name, 0) > observed.get(name, {}).get("score", 0):
+            observed[name] = observation(name, values[name], p, previous)
+
+
+def _select_peaks(
+    events: Sequence[str],
+    history: deque[tuple[Point, Row]],
+    before: int,
+    segment: int,
+    offset: int,
+    selected: dict[str, Row],
+    winners: dict[str, Window],
+) -> None:
+    event, ranks = history[before]
+    for name in events:
+        if ranks.get(name, 0) > selected.get(name, {}).get("score", 0):
+            selected[name] = observation(
+                name, ranks[name], event, history[before - 1][0]
+            )
+            winners[name] = Window(
+                segment,
+                offset + 1 - len(history),
+                [x for x, _ in history],
+                {name: before},
+            )
+
+
+def _categories(
+    events: Sequence[str], observed: dict[str, Row], selected: dict[str, Row]
+) -> dict[str, Row]:
+    categories = {}
+    for name in events:
+        entry: Row = dict(observed=observed.get(name), selected=selected.get(name))
+        if name not in observed:
+            entry["status"] = "not-observed"
+        elif name not in selected:
+            entry["status"] = "insufficient-context"
+        elif observed[name]["score"] > selected[name]["score"]:
+            entry["status"] = "lower-replayable-peak"
+        else:
+            entry["status"] = "peak"
+        categories[name] = entry
+    return categories
 
 
 def arguments(parser: argparse.ArgumentParser) -> None:

@@ -358,14 +358,7 @@ class Bench:
         if self.blocked:
             return
         if op.kind in WRITE:
-            self.pending = op
-            if op.kind == "urgent":
-                self.ack_ms = self.now - TRIP
-            if self.now >= op.sent + CONFIRM:
-                self.block("confirmation-timeout")
-            else:
-                self.at(self.now + 1000, self.enqueue, "verify")
-                self.at(op.sent + CONFIRM, self.deadline, op)
+            self._acknowledge(op)
         elif op.kind == "identity":
             if value != LAB_SERIAL:
                 self.block("identity-mismatch")
@@ -373,22 +366,38 @@ class Bench:
                 self.checks = 0
                 self.enqueue("recheck")
         elif op.kind == "recheck":
-            if value != self.expected:
-                self.block("foreign-limit")
-            else:
-                self.checks += 1
-                if self.checks < 2:
-                    self.enqueue("recheck")
+            self._recheck(value)
         elif op.kind == "verify":
-            if self.pending is None or value != WRITE[self.pending.kind]:
-                self.block("foreign-limit")
-            else:
-                self.expected = value
-                if self.pending.kind == "urgent":
-                    self.confirmed_ms = self.now - TRIP
-                self.pending = None
+            self._verify_limit(value)
         elif op.kind == "limit" and value != self.expected and not self.pending:
             self.block("foreign-limit")
+
+    def _verify_limit(self, value: int | tuple[int, ...] | None) -> None:
+        if self.pending is None or value != WRITE[self.pending.kind]:
+            self.block("foreign-limit")
+        else:
+            self.expected = value
+            if self.pending.kind == "urgent":
+                self.confirmed_ms = self.now - TRIP
+            self.pending = None
+
+    def _acknowledge(self, op: Exchange) -> None:
+        self.pending = op
+        if op.kind == "urgent":
+            self.ack_ms = self.now - TRIP
+        if self.now >= op.sent + CONFIRM:
+            self.block("confirmation-timeout")
+        else:
+            self.at(self.now + 1000, self.enqueue, "verify")
+            self.at(op.sent + CONFIRM, self.deadline, op)
+
+    def _recheck(self, value: int | tuple[int, ...] | None) -> None:
+        if value != self.expected:
+            self.block("foreign-limit")
+        else:
+            self.checks += 1
+            if self.checks < 2:
+                self.enqueue("recheck")
 
     def deadline(self, op: Exchange) -> None:
         if self.pending == op and self.confirmed_ms is None:
@@ -396,24 +405,7 @@ class Bench:
 
     def run(self) -> Row:
         self.device.connect()
-        if self.case in ("inflight", "drop-write"):
-            self.at(0, self.enqueue, "normal")
-        else:
-            self.at(200, self.enqueue, "normal")
-        for t, kind in enumerate(("pv", "rating", "gradient", "limit")):
-            self.at(t * 50, self.enqueue, kind)
-        self.at(TRIP, self.enqueue, "urgent")
-        self.at(500, self.enqueue, "normal")
-        for t in range(3000, 15001, 3000):
-            self.at(t, self.enqueue, "pv")
-        if self.case in ("link-loss", "foreign", "replacement", "drop-write"):
-            self.at(125, self.disconnect)
-        if self.case == "foreign":
-            self.at(500, self.device.registers.inject, "external-limit", 5000)
-        if self.case == "replacement":
-            self.at(500, self.device.registers.inject, "replace-device", 42)
-        self.at(TRIP + WINDOW, self.log, "window-end")
-        self.at(END, self.log, "end")
+        self._schedule_scenario()
         while self.events:
             now = self.events[0][0]
             if now > END:
@@ -448,6 +440,26 @@ class Bench:
         if self.trace is not None:
             result["trace"] = self.trace
         return result
+
+    def _schedule_scenario(self) -> None:
+        if self.case in ("inflight", "drop-write"):
+            self.at(0, self.enqueue, "normal")
+        else:
+            self.at(200, self.enqueue, "normal")
+        for t, kind in enumerate(("pv", "rating", "gradient", "limit")):
+            self.at(t * 50, self.enqueue, kind)
+        self.at(TRIP, self.enqueue, "urgent")
+        self.at(500, self.enqueue, "normal")
+        for t in range(3000, 15001, 3000):
+            self.at(t, self.enqueue, "pv")
+        if self.case in ("link-loss", "foreign", "replacement", "drop-write"):
+            self.at(125, self.disconnect)
+        if self.case == "foreign":
+            self.at(500, self.device.registers.inject, "external-limit", 5000)
+        if self.case == "replacement":
+            self.at(500, self.device.registers.inject, "replace-device", 42)
+        self.at(TRIP + WINDOW, self.log, "window-end")
+        self.at(END, self.log, "end")
 
 
 def simulate(

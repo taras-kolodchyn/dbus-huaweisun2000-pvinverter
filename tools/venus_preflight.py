@@ -47,18 +47,7 @@ for i in (1, 2):
 
 
 def inspect(data: Row) -> Row:
-    if (
-        not isinstance(data, dict)
-        or type(data.get("version")) is not int
-        or data["version"] != 1
-    ):
-        raise ValueError("Expected Venus snapshot version 1")
-    record = data.get("shadow", {})
-    if not isinstance(record, dict):
-        raise ValueError("Expected an extended Shadow record")
-    s = record.get("shadow", {})
-    if not isinstance(s, dict):
-        raise ValueError("Invalid Shadow fields")
+    record, s = _shadow_fields(data)
     v = {k: s.get("Victron/" + k) for k in (*PATHS, "Position")}
     missing = [
         f"{group}{path}" for k, (group, path) in PATHS.items() if not number(v[k])
@@ -137,6 +126,11 @@ def inspect(data: Row) -> Row:
     ):
         value = s.get("Victron/" + k)
         check(k, None if value is None else value == expected_state)
+    _check_alignment(record, s, check)
+    return dict(fields=fields, checks=checks, missing_paths=missing)
+
+
+def _check_alignment(record: Row, s: Row, check: Callable[[str, object], None]) -> None:
     sample = None
     now = record.get("timestamp")
     if (
@@ -179,7 +173,22 @@ def inspect(data: Row) -> Row:
         row = model.evaluate(now, (gt, values), pos)
         valid = row["State"] == "recovering" and row["Mode"] == "grid"
     check("aligned", valid if record else None)
-    return dict(fields=fields, checks=checks, missing_paths=missing)
+
+
+def _shadow_fields(data: Row) -> tuple[Row, Row]:
+    if (
+        not isinstance(data, dict)
+        or type(data.get("version")) is not int
+        or data["version"] != 1
+    ):
+        raise ValueError("Expected Venus snapshot version 1")
+    record = data.get("shadow", {})
+    if not isinstance(record, dict):
+        raise ValueError("Expected an extended Shadow record")
+    s = record.get("shadow", {})
+    if not isinstance(s, dict):
+        raise ValueError("Invalid Shadow fields")
+    return record, s
 
 
 def assess(data: Row, before: Row | None = None) -> Row:

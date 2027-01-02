@@ -49,24 +49,26 @@ class Evidence:
             return "invalid-pv"
         if abs(self.pv_estimate_w - power) > AGREEMENT_W:
             return "pv-disagreement"
-        if grid:
-            if type(self.meter_tick) is not int or self.meter_tick != now:
-                return "stale-meter"
-            if (
-                type(self.phase_ticks) is not tuple
-                or len(self.phase_ticks) != 3
-                or any(type(t) is not int or t != now for t in self.phase_ticks)
-            ):
-                return "stale-phase"
-            if (
-                type(self.phases) is not tuple
-                or len(self.phases) != 3
-                or not all(valid(w) for w in self.phases)
-                or not valid(self.meter_w)
-            ):
-                return "invalid-meter"
-            if abs(sum(self.phases) - self.meter_w) > AGREEMENT_W:
-                return "meter-disagreement"
+        return self._meter_issue(now) if grid else None
+
+    def _meter_issue(self, now: int) -> str | None:
+        if type(self.meter_tick) is not int or self.meter_tick != now:
+            return "stale-meter"
+        if (
+            type(self.phase_ticks) is not tuple
+            or len(self.phase_ticks) != 3
+            or any(type(t) is not int or t != now for t in self.phase_ticks)
+        ):
+            return "stale-phase"
+        if (
+            type(self.phases) is not tuple
+            or len(self.phases) != 3
+            or not all(valid(w) for w in self.phases)
+            or not valid(self.meter_w)
+        ):
+            return "invalid-meter"
+        if abs(sum(self.phases) - self.meter_w) > AGREEMENT_W:
+            return "meter-disagreement"
         return None
 
 

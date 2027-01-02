@@ -222,6 +222,21 @@ def test_history_retains_openings_until_expiry_and_rejects_reset():
     assert history_valid(None, s, 1011) is None
 
 
+@pytest.mark.parametrize(
+    "days",
+    [
+        [[0, 200, 100], [86401, 201, 101]],  # Future reading on the same day.
+        [[0, 200, 100], [86400, 199, 101]],  # Import counter reset.
+        [[0, 200, 100], [86400, 201, True]],
+        [[0, 200, 100], [86400, 201]],
+        [[0, 200, 100]],
+    ],
+)
+def test_invalid_openings_cannot_pass_upgrade_review(days):
+    _, settings, history = bundle()
+    assert history_valid(dict(history, days=days), settings, 86400) is False
+
+
 def test_panel_routes_and_directions():
     panel = dict(Connected=1, DeviceInstance=301)
     for i, v in enumerate((0, -250, -300, 20, 30, 1, 2, 50, -1, 1)):

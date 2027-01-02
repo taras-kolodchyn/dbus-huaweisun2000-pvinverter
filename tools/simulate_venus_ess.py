@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import NamedTuple, TYPE_CHECKING
 
 if TYPE_CHECKING:
+    from dbus_huaweisun2000_pvinverter.power_limiter import Decision
     from collections.abc import Iterator, Sequence
     from ess_feedback import Feedback
     from simulation_types import Row
@@ -196,21 +197,7 @@ class VenusPlanner:
             self.limit = self.ceiling
             return Plan(None, None, "offline")
         assert readback_watts is not None
-        waiting = False
-        if self.last_command and readback_watts != self.last_command[1]:
-            age = now - self.last_command[0]
-            if readback_watts == self.previous and age < self.confirmation_seconds:
-                waiting = True
-            elif (
-                self.device_ttl
-                and age >= self.device_ttl
-                and readback_watts == self.ceiling
-            ):
-                self.last_command = None
-            else:
-                self.blocked = True
-        else:
-            self.previous = None
+        waiting = self._check_readback(now, readback_watts)
         if self.blocked:
             return Plan(None, None, "unconfirmed")
 
@@ -228,36 +215,24 @@ class VenusPlanner:
                 hold_seconds=self.hold,
             )
 
-        filtered = self._filter(now, request_watts)
-        coalesced = filtered != request_watts
-        if self.adaptive or feedback is not None:
-            guarded = self.guard.filter(
-                now,
-                None if filtered is None else min(int(filtered), self.ceiling),
-                self.limit,
-                readback_watts,
-                power,
-                feedback,
-                waiting,
-            )
-            if self.adaptive:
-                filtered = guarded
-        decision = self.limiter.update(now, filtered)
-        self.limit = decision.limit_watts
-        if decision.reason == "fallback":
-            self.guard.reset()
-        if decision.reason in ("raise", "fallback"):
-            self.group_floor = None
-        if request_watts is not None:
-            # Short timers can be aligned to the ESS deadline. Longer timers
-            # require explicit release and may only renew on a fresh request.
-            self.renew_until = now + ESS_TIMEOUT - self.device_ttl
-            self.change_until = (
-                now + ESS_TIMEOUT - self.release_margin - self.confirmation_seconds
-            )
-        target = decision.limit_watts
+        decision, coalesced = self._update_limit(
+            now, request_watts, readback_watts, feedback, power, waiting
+        )
         if waiting:
-            return Plan(target, None, "confirming")
+            return Plan(decision.limit_watts, None, "confirming")
+        return self._plan_command(
+            now, readback_watts, request_watts, decision, coalesced
+        )
+
+    def _plan_command(
+        self,
+        now: int,
+        readback_watts: int,
+        request_watts: float | None,
+        decision: Decision,
+        coalesced: bool,
+    ) -> Plan:
+        target = decision.limit_watts
         assert self.change_until is not None and self.renew_until is not None
         state = "coalesced" if coalesced else decision.reason
         command = None
@@ -299,6 +274,64 @@ class VenusPlanner:
         if decision.reason == "fallback":
             self.limiter = None
         return Plan(target, command, state)
+
+    def _update_limit(
+        self,
+        now: int,
+        request_watts: float | None,
+        readback_watts: int,
+        feedback: Feedback | None,
+        power: float | None,
+        waiting: bool,
+    ) -> tuple[Decision, bool]:
+        assert self.limiter is not None
+        filtered = self._filter(now, request_watts)
+        coalesced = filtered != request_watts
+        if self.adaptive or feedback is not None:
+            guarded = self.guard.filter(
+                now,
+                None if filtered is None else min(int(filtered), self.ceiling),
+                self.limit,
+                readback_watts,
+                power,
+                feedback,
+                waiting,
+            )
+            if self.adaptive:
+                filtered = guarded
+        decision = self.limiter.update(now, filtered)
+        self.limit = decision.limit_watts
+        if decision.reason == "fallback":
+            self.guard.reset()
+        if decision.reason in ("raise", "fallback"):
+            self.group_floor = None
+        if request_watts is not None:
+            # Short timers can be aligned to the ESS deadline. Longer timers
+            # require explicit release and may only renew on a fresh request.
+            self.renew_until = now + ESS_TIMEOUT - self.device_ttl
+            self.change_until = (
+                now + ESS_TIMEOUT - self.release_margin - self.confirmation_seconds
+            )
+        return decision, coalesced
+
+    def _check_readback(self, now: int, readback_watts: int) -> bool:
+        """Reconcile expiry and confirmation, returning whether to defer dispatch."""
+        waiting = False
+        if self.last_command and readback_watts != self.last_command[1]:
+            age = now - self.last_command[0]
+            if readback_watts == self.previous and age < self.confirmation_seconds:
+                waiting = True
+            elif (
+                self.device_ttl
+                and age >= self.device_ttl
+                and readback_watts == self.ceiling
+            ):
+                self.last_command = None
+            else:
+                self.blocked = True
+        else:
+            self.previous = None
+        return waiting
 
 
 class Supervisor:
@@ -413,6 +446,10 @@ class Supervisor:
             self.planner.request(incoming)
         self.accepted = self.planner.pending
         plan = self.planner.tick(now, readback, feedback=feedback, power=power)
+        self._save_checkpoint(plan, now, readback)
+        return plan
+
+    def _save_checkpoint(self, plan: Plan, now: int, readback: int) -> None:
         if plan.state == "unconfirmed":
             # Preserve the refusal across driver replacement.
             self.record = json.dumps({"blocked": True})
@@ -430,7 +467,6 @@ class Supervisor:
             or (plan.state == "steady" and plan.target_watts == self.ceiling)
         ):
             self.record = None
-        return plan
 
 
 class SimulatedInverter:
@@ -562,11 +598,7 @@ def simulate(
         release_margin=release_margin,
         min_interval=min_interval,
     )
-    if not 1 <= readback_delay <= 60 or not 0 <= response_delay <= 60:
-        raise ValueError("Invalid readback or response delay")
-    if not 0 <= ack_delay <= 60:
-        raise ValueError("Invalid acknowledgement delay")
-    readback_delay = max(readback_delay, math.ceil(ack_delay))
+    readback_delay = _readback_delay(readback_delay, response_delay, ack_delay)
     inverter = SimulatedInverter(
         max_watts,
         ceiling,
@@ -579,20 +611,9 @@ def simulate(
         recovery_gradient=recovery_gradient,
         ramp_mode=ramp_mode,
     )
-    if scenario not in SCENARIOS:
-        raise ValueError("Unknown scenario")
-    request = ess_request(loads, regulation, max_watts)
-    if scenario == "conflict" and (request >= ceiling or ceiling < 2):
-        raise ValueError("Conflict scenario requires a distinct lower ESS limit")
-    heartbeats = {0, 5, 10, 15, 20}
-    offline: Sequence[int] = ()
-    if scenario in ("disconnect", "reboot", "conflict", "hang"):
-        heartbeats.update((25, 40))
-        if scenario != "hang":
-            offline = range(21, 36)
-    elif scenario == "late-disconnect":
-        deadline = max(heartbeats) + ESS_TIMEOUT
-        offline = range(deadline - 1, deadline + 1)
+    request, heartbeats, offline = _scenario_schedule(
+        scenario, loads, regulation, max_watts, ceiling
+    )
     ack_at = hung_planner = None
     for second in range(max(heartbeats) + ESS_TIMEOUT + 10):
         visible = inverter.observe(second)
@@ -628,6 +649,36 @@ def simulate(
         if plan.command_watts is not None and scenario != "lost-ack":
             ack_at = second + max(1, math.ceil(ack_delay))
         inverter.advance(second, None if scenario == "refusal" else plan.command_watts)
+
+
+def _readback_delay(
+    readback_delay: int, response_delay: float, ack_delay: float
+) -> int:
+    if not 1 <= readback_delay <= 60 or not 0 <= response_delay <= 60:
+        raise ValueError("Invalid readback or response delay")
+    if not 0 <= ack_delay <= 60:
+        raise ValueError("Invalid acknowledgement delay")
+    return max(readback_delay, math.ceil(ack_delay))
+
+
+def _scenario_schedule(
+    scenario: str, loads: Sequence[int], regulation: str, max_watts: int, ceiling: int
+) -> tuple[int, set[int], Sequence[int]]:
+    if scenario not in SCENARIOS:
+        raise ValueError("Unknown scenario")
+    request = ess_request(loads, regulation, max_watts)
+    if scenario == "conflict" and (request >= ceiling or ceiling < 2):
+        raise ValueError("Conflict scenario requires a distinct lower ESS limit")
+    heartbeats = {0, 5, 10, 15, 20}
+    offline: Sequence[int] = ()
+    if scenario in ("disconnect", "reboot", "conflict", "hang"):
+        heartbeats.update((25, 40))
+        if scenario != "hang":
+            offline = range(21, 36)
+    elif scenario == "late-disconnect":
+        deadline = max(heartbeats) + ESS_TIMEOUT
+        offline = range(deadline - 1, deadline + 1)
+    return request, heartbeats, offline
 
 
 def add_control_options(parser: argparse.ArgumentParser) -> None:
@@ -696,6 +747,19 @@ def main() -> None:
         type=float,
         help="Assumed recovery in rated %%/s when no rise was captured",
     )
+    options = _parse_options(parser)
+    writer = csv.writer(sys.stdout, lineterminator="\n")
+    try:
+        samples = simulate(**options)
+        first = next(samples)
+        writer.writerow(Sample._fields)
+        writer.writerow(first)
+        writer.writerows(samples)
+    except ValueError as exc:
+        parser.error(str(exc))
+
+
+def _parse_options(parser: argparse.ArgumentParser) -> Row:
     args = vars(parser.parse_args())
     trial, leg = args.pop("trial"), args.pop("leg")
     calibration = args.pop("calibrate")
@@ -705,19 +769,12 @@ def main() -> None:
     if calibration is None and (bound is not None or recovery is not None):
         parser.error("Use --calibrate for nominal bounds or recovery rates")
     options = {k: v for k, v in args.items() if v is not None}
-    profile = None
-    note = None
+    profile = note = None
     if calibration is not None:
-        from calibrate_huawei import simulation_options
-
-        try:
-            profile, note, timer = simulation_options(calibration, leg, bound, recovery)
-        except ValueError as exc:
-            parser.error(str(exc))
-        if "device_ttl" not in options:
-            options.update(device_ttl=timer, retained_limit=True)
-        clock = "retained" if options["retained_limit"] else "assumed expiry"
-        note += f" Timer scenario {options['device_ttl']}s, {clock}."
+        assert leg is not None
+        profile, note = _calibrated_profile(
+            parser, options, calibration, leg, bound, recovery
+        )
     if trial is not None:
         from analyze_ess_trial import analyze
 
@@ -732,15 +789,28 @@ def main() -> None:
         options.update(profile)
         if note:
             print(note, file=sys.stderr)
-    writer = csv.writer(sys.stdout, lineterminator="\n")
+    return options
+
+
+def _calibrated_profile(
+    parser: argparse.ArgumentParser,
+    options: Row,
+    calibration: Path,
+    leg: str,
+    bound: str | None,
+    recovery: float | None,
+) -> tuple[Row, str]:
+    from calibrate_huawei import simulation_options
+
     try:
-        samples = simulate(**options)
-        first = next(samples)
-        writer.writerow(Sample._fields)
-        writer.writerow(first)
-        writer.writerows(samples)
+        profile, note, timer = simulation_options(calibration, leg, bound, recovery)
     except ValueError as exc:
         parser.error(str(exc))
+    if "device_ttl" not in options:
+        options.update(device_ttl=timer, retained_limit=True)
+    clock = "retained" if options["retained_limit"] else "assumed expiry"
+    note += f" Timer scenario {options['device_ttl']}s, {clock}."
+    return profile, note
 
 
 if __name__ == "__main__":

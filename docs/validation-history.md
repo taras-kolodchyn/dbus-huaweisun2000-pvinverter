@@ -1,6 +1,26 @@
-# Driver validation history through c509772
+# Driver validation history through ccb30b9
 
 This archive preserves the results previously reported in [PR #12](https://github.com/taras-kolodchyn/dbus-huaweisun2000-pvinverter/pull/12). Counts and scenarios refer to the named revisions. Older tests include controls that have since been removed. Simulations describe offline behavior only. See the [local checks](../README.md#driver-coverage-and-mutation-tests) for the current procedure.
+
+## Driver and simulator refactor · [ccb30b9](https://github.com/taras-kolodchyn/dbus-huaweisun2000-pvinverter/commit/ccb30b9afc5e25b9d2d950db1a060b06d1647c6d)
+
+**2,430 local tests passed** on Python 3.15.3 (+18). New tests cover invalid meter totals, text in numeric registers, scaled status codes, isolated caches, failed refreshes, fallback settings and loss or replacement of the D-Bus writer. Black, Flake8, strict mypy and `git diff --check` passed locally.
+
+| Local measurement | Driver | Offline tools |
+|---|---:|---:|
+| Statement coverage | 3,049/3,070 (99.32%) | 8,122/10,094 (80.46%) |
+| Branch coverage | 920/938 (98.08%) | 3,028/3,874 (78.16%) |
+| McCabe complexity above 10, before → after | 8 → 0 | 53 → 46 |
+
+Coverage uses `--branch --source=src,tools`, grouped by directory. The C901 counts compare against c509772. `VictronShadow.evaluate` fell from 36 to 5, `PowerLimitModel.step` from 38 to 10, `ResponseGuard.filter` from 29 to 7 and budget `replay` from 27 to 4.
+
+**Mutation tests.** Tests detected 99 of 100 selected mutations. The only survivor was the reviewed equivalent in `pv_summary`. Including zero current adds zero to both sums for finite string voltages.
+
+**Simulation parity with c509772.** All 18,000 synthetic Shadow snapshots matched field for field across 60 seeds, including grid, island, generator, stale readings and missing inputs. Results also matched byte for byte in 36 budget runs (six scenarios × two ramps × three restart conditions) and six CLI reports covering three PV positions, the fault sweep, stability and the eight-hour budget comparison.
+
+**Isolated Venus lab.** Python 3.12.3, private D-Bus, PyModbus 2.5.3 loopback, the Smart Dongle emulator and fault checks passed. The pinned Venus OS 3.90 beta22 controller `hub4control` 1.4.6 ran against synthetic sites. Monitoring on AC-In 2 received zero limit requests. The first requests matched Shadow Mode at 8,950 W for Total on AC-In 2 and AC-Out, and 5,950 W for Per Phase on AC-Out. In all three controllable simulations, readback returned to 30,000 W 58 simulated seconds after the last request took effect. These results do not establish physical inverter response or timer expiry.
+
+**GitHub checks.** [Python CI](https://github.com/taras-kolodchyn/dbus-huaweisun2000-pvinverter/actions/runs/53265224548) passed all 2,430 tests on Python 3.12.16, the dependency audit, lint, PyModbus TCP, installation and removal, and Docker Compose. [CodeQL](https://github.com/taras-kolodchyn/dbus-huaweisun2000-pvinverter/actions/runs/53265221896) passed for Python and GitHub Actions.
 
 ## Load drops · c509772
 

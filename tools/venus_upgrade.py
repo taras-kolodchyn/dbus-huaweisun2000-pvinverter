@@ -12,6 +12,7 @@ from typing import TYPE_CHECKING
 from zoneinfo import ZoneInfo
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
     from datetime import date
     from typing import Any
     from simulation_types import Bundle, Row
@@ -83,23 +84,7 @@ def history_valid(
         def day(row: Any) -> date:
             return datetime.fromtimestamp(row[0], zone).date()
 
-        last = None
-        for row in days:
-            if (
-                not isinstance(row, list)
-                or len(row) != 3
-                or not all(type(n) is int and n >= 0 for n in row)
-            ):
-                return False
-            if last and (day(row) <= day(last) or row[1] < last[1] or row[2] < last[2]):
-                return False
-            last = row
-        if (
-            last is None
-            or day(last) != today
-            or last[0] > stamp
-            or (today - day(days[0])).days >= MAX_DAYS
-        ):
+        if not _valid_openings(days, today, stamp, day):
             return False
         if previous is not None:
             if previous["source"] != history["source"]:
@@ -121,6 +106,30 @@ def history_valid(
         return False
 
 
+def _valid_openings(
+    days: list[list[int]], today: date, stamp: float, day: Callable[[Any], date]
+) -> bool:
+    last = None
+    for row in days:
+        if (
+            not isinstance(row, list)
+            or len(row) != 3
+            or not all(type(n) is int and n >= 0 for n in row)
+        ):
+            return False
+        if last and (day(row) <= day(last) or row[1] < last[1] or row[2] < last[2]):
+            return False
+        last = row
+    if (
+        last is None
+        or day(last) != today
+        or last[0] > stamp
+        or (today - day(days[0])).days >= MAX_DAYS
+    ):
+        return False
+    return True
+
+
 def phase(
     bundle: Bundle,
     release: str,
@@ -136,16 +145,7 @@ def phase(
         checks[key] = "unknown" if value is None else "pass" if value else "fail"
 
     check("release", snap.get("venus") == release)
-    for key in ("driver", "device", "boot_id"):
-        value = snap.get(key)
-        if value is None or (old and old.get(key) is None):
-            check(key, None)
-            continue
-        valid = isinstance(value, str) and bool(re.fullmatch("[0-9a-f]{64}", value))
-        if old:
-            same = value == old[key]
-            valid = valid and (not same if key == "boot_id" else same)
-        check(key, valid)
+    _check_identity(snap, old, check)
     stamp = snap.get("captured_at")
     record = snap.get("shadow", {})
     for key, observed in (
@@ -193,24 +193,7 @@ def phase(
         "history",
         history_valid(history, settings, stamp, baseline[2] if baseline else None),
     )
-    direct = snap.get("direct")
-    if direct is not None and not isinstance(direct, dict):
-        raise ValueError("Invalid D-Bus path inventory")
-    missing = [
-        group + path
-        for k, (group, path) in PATHS.items()
-        if not numeric((direct or {}).get(k))
-    ]
-    check("direct_paths", None if direct is None else not missing)
-    mismatches = [
-        k
-        for k in STATIC
-        if k in PATHS
-        and direct is not None
-        and k in direct
-        and direct[k] != result["fields"][k]
-    ]
-    check("direct_alignment", None if direct is None else not mismatches)
+    missing, mismatches = _check_paths(snap, result, check)
     changed = []
     if baseline:
         assert old is not None
@@ -243,6 +226,45 @@ def phase(
         missing_settings=missing_settings,
         changed_settings=changed,
     )
+
+
+def _check_paths(
+    snap: Row, result: Row, check: Callable[[str, object], None]
+) -> tuple[list[str], list[str]]:
+    direct = snap.get("direct")
+    if direct is not None and not isinstance(direct, dict):
+        raise ValueError("Invalid D-Bus path inventory")
+    missing = [
+        group + path
+        for k, (group, path) in PATHS.items()
+        if not numeric((direct or {}).get(k))
+    ]
+    check("direct_paths", None if direct is None else not missing)
+    mismatches = [
+        k
+        for k in STATIC
+        if k in PATHS
+        and direct is not None
+        and k in direct
+        and direct[k] != result["fields"][k]
+    ]
+    check("direct_alignment", None if direct is None else not mismatches)
+    return missing, mismatches
+
+
+def _check_identity(
+    snap: Row, old: Row | None, check: Callable[[str, object], None]
+) -> None:
+    for key in ("driver", "device", "boot_id"):
+        value = snap.get(key)
+        if value is None or (old and old.get(key) is None):
+            check(key, None)
+            continue
+        valid = isinstance(value, str) and bool(re.fullmatch("[0-9a-f]{64}", value))
+        if old:
+            same = value == old[key]
+            valid = valid and (not same if key == "boot_id" else same)
+        check(key, valid)
 
 
 def laboratory(data: Row) -> Row:

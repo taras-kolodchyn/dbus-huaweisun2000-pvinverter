@@ -33,10 +33,7 @@ CASES = (
 
 
 def measure(mode: str, case: str, ttl: int = 90, target: int = 9000) -> Row:
-    if type(target) is not int or not 0 <= target < RATING:
-        raise ValueError("Invalid synthetic watt limit")
-    if case not in CASES or type(ttl) is not int or ttl not in DEVICE_TIMERS:
-        raise ValueError("Unsupported scenario or timer")
+    _validate_case(target, case, ttl)
     end = CUT + ttl + 5
     down = {
         "cerbo-loss": end + 1,
@@ -83,6 +80,13 @@ def measure(mode: str, case: str, ttl: int = 90, target: int = 9000) -> Row:
         reconnect_s=first_reconnected,
         failed_reads=failures,
     )
+
+
+def _validate_case(target: int, case: str, ttl: int) -> None:
+    if type(target) is not int or not 0 <= target < RATING:
+        raise ValueError("Invalid synthetic watt limit")
+    if case not in CASES or type(ttl) is not int or ttl not in DEVICE_TIMERS:
+        raise ValueError("Unsupported scenario or timer")
 
 
 def compare(timers: Sequence[int] = DEVICE_TIMERS) -> list[Row]:

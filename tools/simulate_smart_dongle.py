@@ -138,6 +138,10 @@ class _Registers:
             plant.visible = value
             plant.visible_at = self.second
             return
+        self._inject_fault(event, value)
+
+    def _inject_fault(self, event: str, value: int) -> None:
+        plant = self.plant
         if value <= 0:
             raise ValueError("Expected a positive duration in seconds")
         until = self.second + value
@@ -236,26 +240,7 @@ class _Registers:
             return bytes([function | 128, 3])
         address, count = struct.unpack(">HH", pdu[1:5])
         if function == 3:
-            block = READ_BLOCKS.get((address, count))
-            if block is None:
-                if WORDS.get(address) != count:
-                    return bytes([131, 2])
-                fields: tuple[int, ...] = (address,)
-            else:
-                layout, fields = block
-            if len(pdu) != 5:
-                return bytes([131, 3])
-            if 40126 in fields and self.second < self.missing_limit_until:
-                return bytes([131, 4])
-            if self.timer_mode == "read" or self.link_down:
-                self.link_down = False
-                self.arm_timer()
-            payload = (
-                layout.pack(*(self.read(key) for key in fields))
-                if block
-                else self.read(address).to_bytes(count * 2, "big")
-            )
-            return bytes([3, count * 2]) + payload
+            return self._read_response(pdu, address, count)
         if WORDS.get(address) != count:
             return bytes([144, 2])
         size = count * 2
@@ -266,6 +251,28 @@ class _Registers:
             self.link_down = False
             self.arm_timer()
         return bytes([144, error]) if error else pdu[:5]
+
+    def _read_response(self, pdu: bytes, address: int, count: int) -> bytes:
+        block = READ_BLOCKS.get((address, count))
+        if block is None:
+            if WORDS.get(address) != count:
+                return bytes([131, 2])
+            fields: tuple[int, ...] = (address,)
+        else:
+            layout, fields = block
+        if len(pdu) != 5:
+            return bytes([131, 3])
+        if 40126 in fields and self.second < self.missing_limit_until:
+            return bytes([131, 4])
+        if self.timer_mode == "read" or self.link_down:
+            self.link_down = False
+            self.arm_timer()
+        payload = (
+            layout.pack(*(self.read(key) for key in fields))
+            if block
+            else self.read(address).to_bytes(count * 2, "big")
+        )
+        return bytes([3, count * 2]) + payload
 
 
 def _frame(transaction: int, pdu: bytes) -> bytes:

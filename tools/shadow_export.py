@@ -104,44 +104,62 @@ def matched(
             ):
                 segment += 1
             last = now
-            if not sample or s["Victron/State"] != "grid":
+            candidate = _candidate(sample, s, windows, now)
+            if candidate is None:
                 segment += 1
                 continue
-            stamp = sample[2].get("LastUpdateTimestamp")
-            if not number(stamp) or overlaps_trial(windows, now, sample):
-                segment += 1
-                continue
-            row = observation(sample)
-            if row is None or not 0 <= now - row["gx"] <= GX_MAX_AGE:
-                segment += 1
-                continue
+            stamp, row = candidate
             row["segment"] = segment
             if last_meter is not None and stamp < last_meter:
                 rejected["meter-regression"] += 1
                 segment += 1
                 continue
             last_meter = stamp
-            prev = groups.get(stamp)
-            if prev is None:
-                groups[stamp] = row
-            elif any(
-                prev[k] != row[k]
-                for k in (
-                    "segment",
-                    "position",
-                    "pv_start",
-                    "pv_w",
-                    "grid_w",
-                    "phase_grid_w",
-                )
-            ):
-                prev["conflict"] = True
-            elif not prev.get("conflict") and alignment(row) < alignment(prev):
-                groups[stamp] = row
+            _prefer_closest(groups, stamp, row)
         except (ValueError, TypeError, KeyError, OverflowError, AttributeError) as e:
             raise ValueError(f"Invalid capture at line {index}: {e}") from e
     if last is None:
         raise ValueError("Empty capture")
+    yield from _continuous_pairs(groups, rejected)
+
+
+def _candidate(
+    sample: ShadowSample | None, s: Row, windows: Windows, now: float
+) -> tuple[float, Row] | None:
+    if not sample or s["Victron/State"] != "grid":
+        return None
+    stamp = sample[2].get("LastUpdateTimestamp")
+    if not number(stamp) or overlaps_trial(windows, now, sample):
+        return None
+    row = observation(sample)
+    if row is None or not 0 <= now - row["gx"] <= GX_MAX_AGE:
+        return None
+    return stamp, row
+
+
+def _prefer_closest(groups: dict[float, Row], stamp: float, row: Row) -> None:
+    prev = groups.get(stamp)
+    if prev is None:
+        groups[stamp] = row
+    elif any(
+        prev[k] != row[k]
+        for k in (
+            "segment",
+            "position",
+            "pv_start",
+            "pv_w",
+            "grid_w",
+            "phase_grid_w",
+        )
+    ):
+        prev["conflict"] = True
+    elif not prev.get("conflict") and alignment(row) < alignment(prev):
+        groups[stamp] = row
+
+
+def _continuous_pairs(
+    groups: dict[float, Row], rejected: Counter[str]
+) -> Iterator[Row]:
     previous = None
     last_start = None
     for row in groups.values():

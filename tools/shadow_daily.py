@@ -152,20 +152,7 @@ class DayRun(GridRun):
         valid = row["State"] == "grid"
         end = round(now - self.origin)
         if self.tick >= 0:
-            dt = (now - self.last) / max(1, end - self.tick)
-
-            def interval() -> None:
-                if valid and self.grid_valid and row.get("IntervalSeconds"):
-                    self.integrate(dt)
-
-            if end == self.tick:
-                interval()
-            while self.tick < end:
-                interval()
-                self.advance(self.tick + 1)
-                if self.tick + 1 == end:
-                    break
-                self.plan(self.tick + 1, None)
+            self._advance_interval(now, end, valid, row)
         self.last = now
         self.source = mode
         self.grid_valid = valid
@@ -189,6 +176,22 @@ class DayRun(GridRun):
                 request = target
             self.plan(end, request)
             self.pair_stamp = stamp
+
+    def _advance_interval(self, now: float, end: int, valid: bool, row: Row) -> None:
+        dt = (now - self.last) / max(1, end - self.tick)
+
+        def interval() -> None:
+            if valid and self.grid_valid and row.get("IntervalSeconds"):
+                self.integrate(dt)
+
+        if end == self.tick:
+            interval()
+        while self.tick < end:
+            interval()
+            self.advance(self.tick + 1)
+            if self.tick + 1 == end:
+                break
+            self.plan(self.tick + 1, None)
 
     def report(self) -> Row:
         base = super().report()

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from collections import deque
 from math import ceil
-from typing import TYPE_CHECKING
+from typing import NamedTuple, TYPE_CHECKING
 
 from ess_feedback import grid_import, placement_room
 from ess_response import identify, TOLERANCE
@@ -12,12 +12,19 @@ from ess_response import identify, TOLERANCE
 if TYPE_CHECKING:
     from ess_adaptive import AdaptiveRecovery
     from ess_feedback import Feedback
-    from simulation_types import Row
+    from simulation_types import Phases, Row
 
 # Experimental horizons in one-second observations.
 MAX_AGE = 60
 LOOKBACK = 6
 HORIZON = 6
+
+
+class _ResponseBounds(NamedTuple):
+    rate: float
+    delay: float
+    lag: float
+    ceiling: float
 
 
 class PowerForecast:
@@ -148,30 +155,12 @@ class PowerForecast:
         self.reason = "load-falling"
         if max(fall) > 50:
             return 0
-        rate = self.fit["w_per_s"]
-        delay = self.fit["delay_s"]
-        lag = max(delay, self.fit["readback_s"])
-        ceiling = self.rating * 0.1
-        if self.adaptive:
-            history = self.adaptive.history
-            up, down = history.summary("up"), history.summary("down")
-            if "changed" in (up["confidence"], down["confidence"]):
-                self.reason = "response-changed"
-                return None
-            if not up["count"]:
-                self.reason = "no-confirmed-rate"
-                return None
-            lag = max(lag, history.lag)
-            rate = min(rate, up["w_per_s"])
-            delay = max(delay, up["delay_s"])
-            if up["confidence"] != "repeated" or not down["count"]:
-                ceiling = self.rating * 0.05
-            if down["count"]:
-                ceiling = min(ceiling, down["w_per_s"] * max(0, HORIZON - lag))
-        horizon = HORIZON
+        bounds = self._response_bounds(self.fit)
+        if bounds is None:
+            return None
         # Do not assume that increasing demand or future charging permission
         # will absorb PV. Reserve one full response horizon for falling loads.
-        future = tuple(max(0, w - horizon * v) for w, v in zip(loads[-1], fall))
+        future = tuple(max(0, w - HORIZON * v) for w, v in zip(loads[-1], fall))
         charge = max(0, f.ve.charge_limit - f.ve.mppt)
         discharge = min(max(0, -s.battery) for s in list(self.samples)[-3:])
         imported = grid_import(f.mode, f.grid) - f.setpoint
@@ -180,7 +169,7 @@ class PowerForecast:
         # to a sudden load rejection.
         self.reason = "slow-response"
         if (
-            lag + self.rating * 0.02 / rate > horizon - 1
+            bounds.lag + self.rating * 0.02 / bounds.rate > HORIZON - 1
             or imported < 0
             or discharge <= TOLERANCE
         ):
@@ -189,8 +178,8 @@ class PowerForecast:
         step = int(
             min(
                 request - limit,
-                ceiling,
-                rate * (horizon - lag),
+                bounds.ceiling,
+                bounds.rate * (HORIZON - bounds.lag),
                 f.available - limit,
                 discharge + imported,
                 sum(future) + charge - f.setpoint - limit,
@@ -202,19 +191,32 @@ class PowerForecast:
                 step = min(step, weakest - limit)
         if step <= 0:
             return 0
+        return self._project(f, limit, step, bounds, loads[-1], fall, charge)
+
+    def _project(
+        self,
+        f: Feedback,
+        limit: int,
+        proposed: int,
+        bounds: _ResponseBounds,
+        loads: Phases,
+        fall: Phases,
+        charge: float,
+    ) -> int:
         # Test the AC/DC bus at the present and projected loads. When the
         # weakest phase is already covered by PV, Quattro transfers matter.
         from quattro_balance import balance
 
-        step = placement_room(f, step, self.rating)
+        step = placement_room(f, proposed, self.rating)
         if not step:
             return 0
+        rate, delay = bounds.rate, bounds.delay
         ve = f.ve
         assert ve is not None
         trajectory = []
-        for t in range(1, horizon + 1):
+        for t in range(1, HORIZON + 1):
             watts = limit + min(step, max(0, t - delay) * rate)
-            projected = tuple(max(0, w - t * v) for w, v in zip(loads[-1], fall))
+            projected = tuple(max(0, w - t * v) for w, v in zip(loads, fall))
             flow = balance(
                 f.mode,
                 1,
@@ -232,6 +234,7 @@ class PowerForecast:
             ):
                 return 0
             trajectory.append(watts)
+        assert self.fit is not None
         self.reason = "eligible"
         self.decision = dict(
             step_w=step,
@@ -244,6 +247,29 @@ class PowerForecast:
             pv_w=trajectory,
         )
         return step
+
+    def _response_bounds(self, fit: Row) -> _ResponseBounds | None:
+        rate = fit["w_per_s"]
+        delay = fit["delay_s"]
+        lag = max(delay, fit["readback_s"])
+        ceiling = self.rating * 0.1
+        if self.adaptive:
+            history = self.adaptive.history
+            up, down = history.summary("up"), history.summary("down")
+            if "changed" in (up["confidence"], down["confidence"]):
+                self.reason = "response-changed"
+                return None
+            if not up["count"]:
+                self.reason = "no-confirmed-rate"
+                return None
+            lag = max(lag, history.lag)
+            rate = min(rate, up["w_per_s"])
+            delay = max(delay, up["delay_s"])
+            if up["confidence"] != "repeated" or not down["count"]:
+                ceiling = self.rating * 0.05
+            if down["count"]:
+                ceiling = min(ceiling, down["w_per_s"] * max(0, HORIZON - lag))
+        return _ResponseBounds(rate, delay, lag, ceiling)
 
 
 def evaluate(rows: list[Row]) -> Row:

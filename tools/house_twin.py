@@ -229,28 +229,7 @@ class Run:
         return cmd
 
     def step(self, x: Point, trace: TextIO | None) -> None:
-        if x.start or self.initial is None:
-            self.start(x)
-        if x.grid and not x.pv:
-            self.model = None
-        elif self.model is None:
-            self.model = PowerLimitModel(
-                continuous_feedback=True,
-                source_policy=True,
-                dongle_guard=True,
-                check_inputs=True,
-                forecast=self.policy
-                in ("forecast", "adaptive", "responsive", "anticipate"),
-                adaptive=self.policy
-                in ("reserve", "adaptive", "responsive", "anticipate"),
-                responsive=self.policy in ("responsive", "anticipate"),
-                anticipate=self.policy == "anticipate",
-                available=x.pv if x.grid else 0,
-                gradient=self.gradient,
-                response_delay=self.delay,
-                retained_limit=HOUSE["retained_limit"],
-                device_ttl=HOUSE["assumed_timer_s"],
-            )
+        self._prepare_model(x)
         # A simulated disconnection removes Huawei during the island interval.
         pv = min(x.pv, self.model.inverter.power) if x.grid and self.model else 0
         charge = min(CHARGE_W, x.charge, max(0, CAPACITY_WS - self.ws))
@@ -291,6 +270,69 @@ class Run:
         self.low = min(self.low, self.soc)
         self.high = max(self.high, self.soc)
         self.counts["grid_s" if x.grid else "island_s"] += 1
+        phases, net, error, watts = self._power_balance(x, flow, pv)
+        if self.bill:
+            self.bill.tick(x, slot, remaining, watts, self.soc, goal)
+        self._record_energy(x, watts, net, flow, error)
+        if trace is not None:
+            p = self.model.paths if self.model else {}
+            row = dict(
+                time=x.time,
+                mode=self.mode,
+                policy=self.policy,
+                segment=self.counts["segments"],
+                loads=x.loads,
+                outside=x.outside,
+                available_w=x.pv,
+                pv_w=pv,
+                mppt_w=flow.mppt,
+                battery_w=flow.battery,
+                soc=self.soc,
+                grid_w=phases if x.grid else None,
+                observed_grid_w=x.measured_grid,
+                observed_battery_w=x.measured_battery,
+                command=cmd,
+                reason=p.get(DIAG + "ForecastReason"),
+                reserve_w=p.get(DIAG + "ReserveWatts"),
+            )
+            if self.bill:
+                row.update(goal_dc_w=goal, target_soc=slot.target_soc)
+            if self.policy == "anticipate":
+                risk = (
+                    self.model.adaptive.risk
+                    if self.model and self.model.adaptive
+                    else None
+                )
+                row.update(
+                    drop_estimate_w=risk.drop if risk else 0,
+                    predicted_stop=risk.due if risk else False,
+                    risk_margin_w=risk.margin if risk else 0,
+                )
+            print(json.dumps(row, allow_nan=False), file=trace)
+
+    def _record_energy(
+        self, x: Point, watts: dict[str, float], net: float, flow: Flow, error: float
+    ) -> None:
+        self.energy.add(watts)
+        hour = int(x.time // 3600) * 3600
+        if hour not in self.hours:
+            self.hours[hour] = Totals()
+        bucket = self.hours[hour]
+        bucket.add(watts)
+        bucket["seconds"] += 1
+        bucket["soc_end"] = self.soc
+        for k, w in (
+            ("export_peak_w", -net),
+            ("import_peak_w", net),
+            ("charge_peak_w", flow.battery),
+            ("discharge_peak_w", -flow.battery),
+            ("max_balance_error_w", abs(error)),
+        ):
+            self.peaks[k] = max(self.peaks[k], w)
+
+    def _power_balance(
+        self, x: Point, flow: Flow, pv: float
+    ) -> tuple[Phases, float, float, dict[str, float]]:
         phases = (
             tuple(a + b for a, b in zip(flow.grid, x.outside)) if x.grid else (0,) * 3
         )
@@ -332,59 +374,31 @@ class Run:
         )
         for i, w in enumerate(phases, 1):
             watts[f"l{i}_export"] = max(0, -w)
-        if self.bill:
-            self.bill.tick(x, slot, remaining, watts, self.soc, goal)
-        self.energy.add(watts)
-        hour = int(x.time // 3600) * 3600
-        if hour not in self.hours:
-            self.hours[hour] = Totals()
-        bucket = self.hours[hour]
-        bucket.add(watts)
-        bucket["seconds"] += 1
-        bucket["soc_end"] = self.soc
-        for k, w in (
-            ("export_peak_w", -net),
-            ("import_peak_w", net),
-            ("charge_peak_w", flow.battery),
-            ("discharge_peak_w", -flow.battery),
-            ("max_balance_error_w", abs(error)),
-        ):
-            self.peaks[k] = max(self.peaks[k], w)
-        if trace is not None:
-            p = self.model.paths if self.model else {}
-            row = dict(
-                time=x.time,
-                mode=self.mode,
-                policy=self.policy,
-                segment=self.counts["segments"],
-                loads=x.loads,
-                outside=x.outside,
-                available_w=x.pv,
-                pv_w=pv,
-                mppt_w=flow.mppt,
-                battery_w=flow.battery,
-                soc=self.soc,
-                grid_w=phases if x.grid else None,
-                observed_grid_w=x.measured_grid,
-                observed_battery_w=x.measured_battery,
-                command=cmd,
-                reason=p.get(DIAG + "ForecastReason"),
-                reserve_w=p.get(DIAG + "ReserveWatts"),
+        return phases, net, error, watts
+
+    def _prepare_model(self, x: Point) -> None:
+        if x.start or self.initial is None:
+            self.start(x)
+        if x.grid and not x.pv:
+            self.model = None
+        elif self.model is None:
+            self.model = PowerLimitModel(
+                continuous_feedback=True,
+                source_policy=True,
+                dongle_guard=True,
+                check_inputs=True,
+                forecast=self.policy
+                in ("forecast", "adaptive", "responsive", "anticipate"),
+                adaptive=self.policy
+                in ("reserve", "adaptive", "responsive", "anticipate"),
+                responsive=self.policy in ("responsive", "anticipate"),
+                anticipate=self.policy == "anticipate",
+                available=x.pv if x.grid else 0,
+                gradient=self.gradient,
+                response_delay=self.delay,
+                retained_limit=HOUSE["retained_limit"],
+                device_ttl=HOUSE["assumed_timer_s"],
             )
-            if self.bill:
-                row.update(goal_dc_w=goal, target_soc=slot.target_soc)
-            if self.policy == "anticipate":
-                risk = (
-                    self.model.adaptive.risk
-                    if self.model and self.model.adaptive
-                    else None
-                )
-                row.update(
-                    drop_estimate_w=risk.drop if risk else 0,
-                    predicted_stop=risk.due if risk else False,
-                    risk_margin_w=risk.margin if risk else 0,
-                )
-            print(json.dumps(row, allow_nan=False), file=trace)
 
     def report(self) -> Row:
         if self.initial is None:
@@ -444,26 +458,29 @@ def study(
     }
     all_runs = [r for group in runs.values() for r in group.values()]
 
-    def match_ends(last: float | None) -> None:
-        if schedule and last is not None:
-            price = schedule.at(last)[0].buy
-            highest = max(r.ws for r in all_runs)
-            for run in all_runs:
-                assert run.bill is not None
-                run.bill.match(highest - run.ws, price)
-
     last = None
     for x in points:
         if x.start:
-            match_ends(last)
+            _match_ends(schedule, last, all_runs)
         for run in all_runs:
             run.step(x, trace)
         last = x.time
-    match_ends(last)
+    _match_ends(schedule, last, all_runs)
     return {
         mode: {name: r.report() for name, r in group.items()}
         for mode, group in runs.items()
     }
+
+
+def _match_ends(
+    schedule: Schedule | None, last: float | None, all_runs: list[Run]
+) -> None:
+    if schedule and last is not None:
+        price = schedule.at(last)[0].buy
+        highest = max(r.ws for r in all_runs)
+        for run in all_runs:
+            assert run.bill is not None
+            run.bill.match(highest - run.ws, price)
 
 
 def main() -> None:
