@@ -1,10 +1,11 @@
 import csv
 import io
 from pathlib import Path
-import subprocess
 import sys
 
 import pytest
+
+from offline_cli import compare_isolated, run_tool
 
 TOOLS = Path(__file__).resolve().parents[1] / "tools"
 sys.path.insert(0, str(TOOLS))
@@ -224,11 +225,7 @@ def test_old_readback_can_arrive_before_confirmation_without_a_second_command():
 
 
 def run_scenario(*args):
-    result = subprocess.run(
-        [sys.executable, "-I", "-S", str(TOOLS / "simulate_venus_ess.py"), *args],
-        capture_output=True,
-        text=True,
-    )
+    result = compare_isolated("simulate_venus_ess.py", *args)
     assert result.returncode == 0, result.stderr
     return list(csv.DictReader(io.StringIO(result.stdout)))
 
@@ -514,6 +511,11 @@ def test_late_unknown_and_unconfirmed_are_distinct_from_on_time():
 @pytest.mark.parametrize(
     "option",
     [
+        {"confirmation_seconds": True},
+        {"confirmation_seconds": 0},
+        {"confirmation_seconds": 6},
+        {"recovery_gradient": 0},
+        {"recovery_gradient": 101},
         {"min_interval": False},
         {"min_interval": 0},
         {"min_interval": 6},
@@ -525,3 +527,10 @@ def test_late_unknown_and_unconfirmed_are_distinct_from_on_time():
 def test_invalid_policy_options_are_rejected(option):
     with pytest.raises(ValueError):
         next(simulate(**option))
+
+
+@pytest.mark.parametrize(
+    "flags", [("--leg", "A"), ("--recovery-gradient", 5), ("--nominal-bound", "late")]
+)
+def test_unpaired_trial_overrides_cannot_produce_a_trajectory(flags):
+    assert not run_tool("simulate_venus_ess.py", *flags, expected=2)

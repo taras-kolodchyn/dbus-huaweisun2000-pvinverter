@@ -357,3 +357,21 @@ def test_no_recovery_inference_from_cloudy_timer_trace(tmp_path):
         path, "--leg", "T", "--nominal-bound", "late", "--recovery-gradient", "1"
     )
     assert run.returncode == 2 and not run.stdout
+
+
+def test_explicit_simulated_timer_overrides_retention_without_changing_ramp(tmp_path):
+    path = pair(tmp_path)
+    options = ("--leg", "A", "--recovery-gradient", "1.0")
+    default = replay(path, *options)
+    expiry = replay(path, *options, "--device-ttl", "30")
+    assert default.returncode == expiry.returncode == 0
+    assert "retained" in default.stderr
+    assert "Timer scenario 30s, assumed expiry" in expiry.stderr
+
+    def early_power(run):
+        return [
+            float(r["model_power_watts"])
+            for r in csv.DictReader(io.StringIO(run.stdout))
+        ][:5]
+
+    assert early_power(expiry) == early_power(default)

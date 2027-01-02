@@ -2,12 +2,11 @@
 
 import json
 from pathlib import Path
-import subprocess
-import sys
 
 import pytest
 
-from test_venus_preflight import snapshot, TOOLS
+from offline_cli import compare_isolated, run_tool
+from test_venus_preflight import snapshot
 from venus_backup import FILES, SETTINGS, indicators, load, save, driver_digest
 from venus_preflight import PATHS
 from venus_upgrade import BASE, TARGET, history_valid, laboratory, report
@@ -107,14 +106,16 @@ def store(path, inputs):
 
 
 def test_complete_cli_compares_both_boots_without_printing_secrets(tmp_path):
-    args = [sys.executable, "-IS", str(TOOLS / "venus_upgrade.py")]
+    args = []
     for i, key in enumerate(("before", "after", "rollback")):
         path = tmp_path / key
         store(path, bundle(i))
         args.extend(["--" + key, str(path)])
     data = tmp_path / "lab.json"
     data.write_text(json.dumps(lab()))
-    out = subprocess.check_output(args + ["--lab", str(data)], text=True)
+    result = compare_isolated("venus_upgrade.py", *args, "--lab", data)
+    assert result.returncode == 0, result.stderr
+    out = result.stdout
     r = json.loads(out)
     assert r["monitoring"] == "pass" and not r["automatic_upgrade"]
     assert not r["control_authorized"] and r["manual_checks"] and r["rollback_plan"]
@@ -437,3 +438,69 @@ def test_collector_to_report_with_simulated_gx(tmp_path, monkeypatch):
         bundles.append(load(path))
     result = report(*bundles, lab=lab())
     assert result["monitoring"] == "pass", result
+
+
+def test_backup_requires_complete_settings_before_creating_directory(tmp_path):
+    snap, settings, _ = bundle()
+    del settings["ModbusUnit"]
+    path = tmp_path / "incomplete"
+    with pytest.raises(ValueError, match="settings list"):
+        save(path, snap, settings, tmp_path / "history")
+    assert not path.exists()
+    assert driver_digest(tmp_path) is None
+
+
+def test_bundle_directory_alias_cannot_substitute_another_snapshot(tmp_path):
+    path = tmp_path / "original"
+    store(path, bundle())
+    alias = tmp_path / "alias"
+    alias.symlink_to(path, target_is_directory=True)
+    with pytest.raises(ValueError, match="directory link"):
+        load(alias)
+    assert load(path) == bundle()
+
+
+@pytest.mark.parametrize(
+    "field", ["ModbusHost", "PhaseTypeOverride", "language", "timezone"]
+)
+def test_whitespace_is_not_a_valid_baseline_setting(field):
+    before = bundle()
+    before[1][field] = "  "
+    stage = report(before)["stages"]["before"]
+    assert stage["checks"]["settings"] == "fail"
+    assert stage["monitoring"] == "review"
+
+
+@pytest.mark.parametrize("field", ["direct", "indicators"])
+def test_malformed_post_boot_evidence_never_emits_a_status(tmp_path, field):
+    before, after = tmp_path / "before", tmp_path / "after"
+    store(before, bundle())
+    bad = bundle(1)
+    bad[0][field] = ["invalid"]
+    store(after, bad)
+    assert not run_tool(
+        "venus_upgrade.py", "--before", before, "--after", after, expected=2
+    )
+
+
+def test_missing_meter_time_requires_fresh_evidence():
+    after = bundle(1)
+    del after[0]["meter_time"]
+    result = report(bundle(), after, lab=lab())
+    stage = result["stages"]["after"]
+    assert stage["checks"]["meter_fresh"] == "unknown"
+    assert result["monitoring"] == stage["monitoring"] == "incomplete"
+    assert not result["control_authorized"]
+
+
+@pytest.mark.parametrize("patch", [dict(version=2), dict(indicator_lab=1)])
+def test_unknown_lab_format_cannot_approve_an_upgrade(patch):
+    result = report(bundle(), bundle(1), lab={**lab(), **patch})
+    assert result["lab"]["status"] == result["monitoring"] == "review"
+    assert not result["automatic_upgrade"] and not result["control_authorized"]
+
+
+def test_post_boot_bundle_alone_is_not_an_upgrade_comparison(tmp_path):
+    path = tmp_path / "after"
+    store(path, bundle(1))
+    assert not run_tool("venus_upgrade.py", "--after", path, expected=2)

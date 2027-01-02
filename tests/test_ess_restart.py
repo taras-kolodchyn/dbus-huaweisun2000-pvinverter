@@ -4,6 +4,8 @@ import json
 from pathlib import Path
 import subprocess
 import sys
+from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 
@@ -204,3 +206,129 @@ def test_restart_matrix_never_inherits_command_authority(tmp_path):
     for row in results.values():
         assert row["control_authorized"] is False
         assert row["command_w"] is None
+
+
+@pytest.mark.parametrize(
+    "boot,utc", [("", 1000), ("  ", 1000), ("first", 0), ("first", True)]
+)
+def test_invalid_intent_is_rejected_before_creating_journal(tmp_path, boot, utc):
+    from simulate_ess_restart import Journal
+
+    path = tmp_path / "intent"
+    with pytest.raises(ValueError, match="Invalid ESS intent"):
+        Journal(path, Recovery.checkpoint("lab", 30000, 9000, 30, 90), boot, utc)
+    assert not path.exists()
+
+
+@pytest.fixture
+def writer(monkeypatch):
+    import simulate_ess_restart as restart
+
+    # Intercept only this module's exit. Real process death is tested separately.
+    def stop(code):
+        raise SystemExit(code)
+
+    local_os = SimpleNamespace(**vars(restart.os))
+    local_os._exit = stop
+    monkeypatch.setattr(restart, "os", local_os)
+    return restart
+
+
+@pytest.mark.parametrize(
+    "boundary,sent,stage",
+    [
+        ("before-send", False, "intent"),
+        ("lost-ack", True, "intent"),
+        ("ack", True, "ack"),
+        ("confirmed", True, "confirmed"),
+    ],
+)
+def test_writer_persists_only_evidence_received_before_interruption(
+    tmp_path, writer, boundary, sent, stage
+):
+    path = tmp_path / "journal"
+    pipe = Mock()
+
+    def check_intent(watts):
+        intent, last = writer.read(path)
+        assert intent["entry"]["limit"] == watts == 9000
+        assert last["stage"] == "intent"
+
+    def replies():
+        yield "ack"
+        assert writer.read(path)[1]["stage"] == "ack"
+        yield 9000
+
+    pipe.send.side_effect = check_intent
+    pipe.recv.side_effect = replies()
+    with pytest.raises(SystemExit) as exit_info:
+        writer.crash_writer(path, boundary, pipe)
+    assert exit_info.value.code == 42
+    assert pipe.send.call_count == int(sent)
+    assert writer.read(path)[1]["stage"] == stage
+
+
+@pytest.mark.parametrize(
+    "replies,error,state",
+    [
+        (["refused"], RuntimeError, "dispatch-unknown"),
+        (["ack", 8500], ValueError, "unconfirmed"),
+    ],
+)
+def test_invalid_writer_reply_does_not_promote_journal(
+    tmp_path, writer, replies, error, state
+):
+    pipe = Mock()
+    pipe.recv.side_effect = replies
+    path = tmp_path / "journal"
+    with pytest.raises(error):
+        writer.crash_writer(path, "confirmed", pipe)
+    assert inspect(path) == state
+    pipe.send.assert_called_once_with(9000)
+
+
+@pytest.mark.parametrize("timeout", [True, False])
+def test_failed_child_never_supplies_observations_and_closes_pipe(
+    tmp_path, monkeypatch, timeout
+):
+    import simulate_ess_restart as restart
+
+    ctx = Mock()
+    parent, child = Mock(), Mock()
+    ctx.Pipe.return_value = (parent, child)
+    parent.poll.return_value = not timeout
+    parent.recv.return_value = 9000
+    writer = ctx.Process.return_value
+    writer.is_alive.return_value = timeout
+    writer.exitcode = None if timeout else 1
+    monkeypatch.setattr(restart.multiprocessing, "get_context", lambda method: ctx)
+    message = "No synthetic dispatch" if timeout else "did not reach the crash point"
+    with pytest.raises(RuntimeError, match=message):
+        restart.interrupted(tmp_path / "journal", "confirmed")
+    child.close.assert_called_once()
+    parent.close.assert_called_once()
+    writer.join.assert_called_once()
+    if timeout:
+        parent.recv.assert_not_called()
+        writer.terminate.assert_called_once()
+    else:
+        writer.terminate.assert_not_called()
+
+
+@pytest.mark.parametrize("duplicate_or_older", [33, 34])
+def test_replayed_sample_cannot_qualify_a_release(duplicate_or_older):
+    watch = Recovery(Recovery.checkpoint("lab", 30000, 9000, 30), "lab", 30000)
+    assert watch.tick(34, 9000).state == "checking"
+    bad = watch.tick(duplicate_or_older, 9000)
+    assert bad.state == "conflict" and bad.command_watts is None
+    assert watch.tick(35, 9000).command_watts is None
+
+
+def test_completed_recovery_cannot_release_a_later_foreign_limit():
+    watch = Recovery(Recovery.checkpoint("lab", 30000, 9000, 30), "lab", 30000)
+    watch.tick(34, 30000)
+    assert watch.tick(35, 30000).state == "restored"
+    assert watch.record is None
+    for tick in (36, 37, 38):
+        result = watch.tick(tick, 5000)
+        assert result.state == "restored" and result.command_watts is None

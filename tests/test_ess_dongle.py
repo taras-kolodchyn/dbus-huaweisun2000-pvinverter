@@ -986,3 +986,44 @@ def test_ambiguous_night_signal_does_not_cancel_verification(session, signal):
         lab.night(signal)
     lab.advance(5000)
     assert lab.observed == 9000 and lab.confirmed == 1
+
+
+def test_timed_adapter_requires_a_synthetic_dongle():
+    from ess_timed_site import TimedModel
+
+    with pytest.raises(ValueError, match="synthetic Smart Dongle"):
+        TimedModel(object())
+
+
+@pytest.mark.parametrize("drop,fast", [(2999, False), (3000, True)])
+def test_load_drop_preserves_tightest_queued_request(session, drop, fast):
+    from types import SimpleNamespace
+    from ess_timed_site import TimedModel
+
+    lab = session(policy="adaptive-blocks")
+    model = TimedModel(lab)
+    model.ownership.update(":owner")
+
+    def meter(second, *args):
+        return SimpleNamespace(grid=(5000 - (drop if second else 0), 1000, 2000))
+
+    model.step(sample_site=meter)
+    for watts in (9000, 6000, 8000):
+        assert model.request(watts, sender=":owner")
+    model.step(sample_site=meter)
+    assert (lab.fast_until > lab.now) is fast
+    lab.advance(6000)
+    assert lab.device.writes == [6000]
+    assert lab.observed == 6000
+
+
+def test_pv_poll_does_not_renew_configuration_evidence():
+    from ess_dongle import BlockAudit, AUDIT_MS
+
+    audit = BlockAudit(1000)
+    for field in audit.slots:
+        audit.record(field, 0)
+    assert audit.fresh(AUDIT_MS - 1)
+    deadlines = audit.due.copy()
+    audit.record("pv", AUDIT_MS - 1)
+    assert audit.due == deadlines and not audit.fresh(AUDIT_MS)

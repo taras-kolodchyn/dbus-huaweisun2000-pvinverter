@@ -1559,15 +1559,28 @@ echo "$reports"
 
 The coverage report combines statements and branches. For separate rates, use `covered_lines / num_statements` and `covered_branches / num_branches` under `totals` in the JSON. The scope is the installed driver source tree, excluding the offline tools and test fixtures.
 
-To check the **95% combined coverage target for `tools/`** separately, run the full suite from the checkout. Keep the driver and tool reports in separate files.
+Check **95% combined coverage and 95% branch coverage** separately for `tools/`. The coverage report checks the combined percentage. The final step checks the branch counts before rounding so high statement coverage cannot hide gaps in decision paths.
 
 ```bash
 export PYTHONPATH="$PWD/src:$PWD/tools"
 reports="$(mktemp -d)"
 export COVERAGE_FILE="$reports/tools.coverage"
-python3.12 -m coverage run --branch --source=tools -m pytest -q
-python3.12 -m coverage json -o "$reports/tools.json"
-python3.12 -m coverage report --precision=2 --fail-under=95
+python3.12 -m coverage run --branch --source=tools -m pytest -q &&
+python3.12 -m coverage json -o "$reports/tools.json" &&
+python3.12 -m coverage report --precision=2 --fail-under=95 &&
+python3.12 - "$reports/tools.json" <<'PY'
+import json
+import sys
+from pathlib import Path
+
+totals = json.loads(Path(sys.argv[1]).read_text())["totals"]
+covered, total = totals["covered_branches"], totals["num_branches"]
+if not total:
+    sys.exit("No branches measured")
+print(f"Tool branches covered {covered}/{total} ({covered / total:.2%})")
+if 100 * covered < 95 * total:
+    sys.exit("Tool branch coverage is below 95%")
+PY
 ```
 
 The tool tests compare selected command outputs with isolated Python runs, replay synthetic captures and exercise the Smart Dongle emulator over loopback. The private D-Bus tests use in-memory adapters. These checks do not establish the response of a physical inverter.

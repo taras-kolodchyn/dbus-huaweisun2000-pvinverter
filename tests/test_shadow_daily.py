@@ -185,3 +185,76 @@ def test_unknown_data_between_two_good_readings_resets_the_model():
     result = report(rows)
     assert result["rows"]["unavailable"] == 1
     assert result["strategies"]["total"]["segments"] == 2
+
+
+@pytest.mark.parametrize("sampling", ["extra", "skipped"])
+def test_repeated_meter_pair_preserves_energy_and_commands_across_poll_rates(sampling):
+    def compare(rows):
+        settings = Dynamics((0.5,))
+        return replay(map(json.dumps, rows), 90, daily=settings, dynamics=settings)
+
+    rows = list(records("imbalance", 21))
+    expected = compare(rows)
+    # The meter holds a steady pair from t=5 to the next update at t=10.
+    if sampling == "extra":
+        rows.insert(8, {**rows[7], "timestamp": 1007.25})
+    else:
+        del rows[7:9]
+    actual = compare(rows)
+    assert actual["samples"] != expected["samples"]
+    assert actual["daily"]["grid_compared_s"] == 15
+    assert actual["daily"]["strategies"] == expected["daily"]["strategies"]
+    assert actual["dynamics"]["grid"] == expected["dynamics"]["grid"]
+    for mode in ("total", "per_phase"):
+        assert (
+            actual["strategies"][mode]["commands"]
+            == expected["strategies"][mode]["commands"]
+        )
+
+
+def test_tighter_grid_setpoint_can_cut_on_a_cached_pair_without_releasing():
+    rows = list(records("imbalance", 10))
+    before = report(rows, rate=0.5)
+    rows[7]["shadow"]["Victron/GridSetpoint"] = 500
+    after = report(rows, rate=0.5)
+    for mode in ("total", "per_phase"):
+        assert before["strategies"][mode]["commands"] == 1
+        # Raising the import setpoint tightens the cap. Reverting the setpoint
+        # without a new meter pair must not send a third command.
+        assert after["strategies"][mode]["commands"] == 2
+        assert after["strategies"][mode]["incomplete_cuts"] == 2
+
+
+def test_shade_during_a_slow_cut_is_not_a_measured_settling_time():
+    rows = list(records("imbalance", 21))
+    for row in rows[10:]:
+        # Available PV drops from 13.2 kW to 600 W at unchanged phase loads.
+        s = row["shadow"]
+        row["pv"]["Ac/Power"] = s["Generation"] = 600
+        s["GridPower"] += 12600
+        for i in (1, 2, 3):
+            s[f"L{i}/GridPower"] += 4200
+            s[f"Victron/L{i}/InputPower"] += 4200
+            s[f"Victron/L{i}/OutputPower"] += 4200
+    phase = report(rows, rate=0.5)["strategies"]["per_phase"]
+    assert phase["commands"] == phase["incomplete_cuts"] == 1
+    assert phase["settled_cuts"] == 0
+    assert phase["max_settling_s"] is None
+
+
+def test_full_battery_on_island_never_contributes_grid_energy():
+    from test_victron_trace import record
+
+    rows = [record(t, Source=240, ActiveInput=240, Soc=100) for t in range(100, 110)]
+    for row in rows:
+        row["shadow"]["State"] = "read-error"
+    day = report(rows)
+    assert day["grid_compared_s"] == 0
+    for result in day["strategies"].values():
+        assert result["emergency_entries"] == {"island-hold": 1}
+        assert result["commands"] == 1 and result["net_export_wh"] is None
+
+
+def test_paired_report_requires_a_single_common_gradient():
+    with pytest.raises(ValueError, match="one gradient"):
+        replay([], daily=Dynamics((0.5, 5)))

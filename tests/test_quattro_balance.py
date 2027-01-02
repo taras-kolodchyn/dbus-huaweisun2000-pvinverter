@@ -99,3 +99,27 @@ def test_summary_separates_phase_export_from_net_export():
 def test_invalid_setpoints_are_rejected(targets):
     with pytest.raises(ValueError, match="setpoints"):
         balance(2, 1, LOADS, 9000, targets)
+
+
+@pytest.mark.parametrize(
+    "changes",
+    [
+        dict(mode=0),
+        dict(position=3),
+        dict(loads=LOADS[:2]),
+        dict(loads=(2000, float("nan"), 4000)),
+        dict(pv=-1),
+        dict(mppt=float("inf")),
+        dict(discharge=-1),
+        dict(charge=True),
+    ],
+)
+def test_unusable_topology_or_nonphysical_limits_reject_the_tick(changes):
+    inputs = dict(mode=1, position=1, loads=LOADS, pv=9000)
+    with pytest.raises(ValueError):
+        balance(**{**inputs, **changes})
+
+
+def test_unknown_priority_cannot_change_ac_and_mppt_sharing():
+    with pytest.raises(ValueError, match="priority"):
+        QuattroBank(priority="both")

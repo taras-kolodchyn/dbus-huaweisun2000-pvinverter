@@ -294,3 +294,20 @@ def test_unverified_writer_cannot_borrow_current_owner():
     writer.changed("com.victronenergy.hub4", "", ":owner")
     assert not guard.authorize(writer.authorize_sender(":stranger", None))
     assert guard.reason == "foreign-sender"
+
+
+def test_absent_owner_at_start_does_not_hide_a_later_invalid_readback():
+    from ess_ownership import Ownership
+    from simulate_dbus_power_limit import _ControllerWriter
+
+    guard = Ownership(30000, 3)
+    writer = _ControllerWriter(guard)
+    guard.update(None)
+    guard.observe(0, None)
+    assert guard.state == "waiting-owner" and guard.blocked
+    guard.update(":owner")
+    writer.changed(":unrelated", ":unrelated", "")
+    assert guard.authorize(":owner")
+    guard.observe(1, True)
+    guard.observe(2, 30000)
+    assert guard.state == "invalid-limit" and not guard.authorize(":owner")
