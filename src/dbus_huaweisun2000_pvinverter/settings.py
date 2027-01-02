@@ -176,6 +176,10 @@ class HuaweiSUN2000Settings(object):
     def _handle_changed_setting(
         self, setting: str, oldvalue: Any, newvalue: Any
     ) -> None:
+        # LocalSettings can signal the value it just returned from AddSettings.
+        if oldvalue == newvalue:
+            return
+
         if setting in self.RUNTIME_MUTABLE_SETTINGS:
             logging.info(
                 "Runtime setting changed without restart: %s old=%s new=%s",

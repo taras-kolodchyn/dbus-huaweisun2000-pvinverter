@@ -4,6 +4,7 @@ import logging
 import pathlib
 import sys
 import types
+from threading import Event
 from unittest.mock import Mock
 import pytest
 
@@ -75,6 +76,21 @@ def test_indicator_instance_is_allocated_separately_and_on_demand():
     assert settings.get_indicator_instance() == 100
     assert settings.get("indicator_instance") == "switch:100"
     assert settings.get_vrm_instance() == 1
+
+
+def test_indicator_assignment_echo_does_not_stop_driver_but_reassignment_does():
+    settings = HuaweiSUN2000Settings()
+    # LocalSettings returns the free instance, then signals that same value.
+    settings.settings._values["indicator_instance"] = "switch:101"
+    restart = Event()
+    settings.request_restart = restart.set
+    assert settings.get_indicator_instance() == 101
+
+    settings.set("indicator_instance", "switch:101")
+    assert not restart.is_set()
+
+    settings.set("indicator_instance", "switch:102")
+    assert restart.is_set()
 
 
 def test_gui_language_follows_only_existing_gx_setting(monkeypatch):
