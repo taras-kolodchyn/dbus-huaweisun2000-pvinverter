@@ -2,6 +2,8 @@
 
 [Technical guides](README.md) · [Private lab setup and shell helpers](venus-controller.md)
 
+> **v2.0 will support only Cerbo GX running Venus OS v3.90 or later.** Earlier Venus OS versions and other GX devices will be unsupported. The v3.87 baseline and v3.90-beta22 lab results below document a migration experiment. They do not expand the supported versions.
+
 [venus_preflight.py](../tools/venus_preflight.py) processes saved files only. Compare a before/after pair from the same site or run a partial check on an extended recording.
 
 ```bash

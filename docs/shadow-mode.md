@@ -1,6 +1,6 @@
 # Shadow Mode diagnostics
 
-**v2.0 · In development** · [Technical guides](README.md) · [Version comparison](https://github.com/taras-kolodchyn/dbus-huaweisun2000-pvinverter/wiki/Driver-versions) · [Capture and replay](shadow-replay.md)
+**v2.0 · In development · Cerbo GX only · Venus OS v3.90+** · [Technical guides](README.md) · [Version comparison](https://github.com/taras-kolodchyn/dbus-huaweisun2000-pvinverter/wiki/Driver-versions) · [Capture and replay](shadow-replay.md)
 
 Shadow Mode compares two ways to avoid exporting power at the Huawei Smart Meter. It uses the driver's existing three-phase inverter and meter readings. It adds no Modbus requests, sends no inverter commands, leaves ESS settings unchanged and never exposes `/Ac/PowerLimit`. Results are read-only local D-Bus diagnostics. The GX and VRM panels stay unchanged.
 

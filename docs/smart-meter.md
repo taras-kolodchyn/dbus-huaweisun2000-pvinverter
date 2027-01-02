@@ -1,8 +1,8 @@
 # Huawei Smart Meter monitoring
 
-**v2.0 · In development** · [Technical guides](README.md) · [Version comparison](https://github.com/taras-kolodchyn/dbus-huaweisun2000-pvinverter/wiki/Driver-versions)
+**v2.0 · In development · Cerbo GX only · Venus OS v3.90+** · [Technical guides](README.md) · [Version comparison](https://github.com/taras-kolodchyn/dbus-huaweisun2000-pvinverter/wiki/Driver-versions)
 
-Monitoring is **off by default**. Enable it only if the SUN2000 exposes a meter through the same Modbus unit. To display live readings on a GX device with GUI-v2 and in VRM, use Venus OS 3.80 or later and run this command on the GX device.
+Monitoring is **off by default**. Enable it only if the SUN2000 exposes a meter through the same Modbus unit. To display live readings in GUI-v2 and VRM, run this command on a Cerbo GX with Venus OS v3.90 or later.
 
 ```bash
 sh /data/dbus-huaweisun2000-pvinverter/configure.sh --smart-meter indicators

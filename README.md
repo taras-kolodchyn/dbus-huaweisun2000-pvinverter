@@ -11,7 +11,9 @@ a native PV inverter service on Venus OS. The driver sends no power commands
 and reconnects automatically after a lost connection.
 
 Use **[v1.2.1](https://github.com/taras-kolodchyn/dbus-huaweisun2000-pvinverter/releases/tag/v1.2.1)** for stable GX installations.
-**[v2.0 is in development](https://github.com/taras-kolodchyn/dbus-huaweisun2000-pvinverter/wiki/Driver-versions)** on `main`, including Smart Meter indicators and Shadow Mode.
+
+> **[v2.0 is in development](https://github.com/taras-kolodchyn/dbus-huaweisun2000-pvinverter/wiki/Driver-versions)** on `main`. It will support **Cerbo GX only, with Venus OS v3.90 or later**.
+> Earlier Venus OS versions and other GX devices will be unsupported.
 
 **[Wiki · Illustrated setup guide](https://github.com/taras-kolodchyn/dbus-huaweisun2000-pvinverter/wiki)** · [Download latest stable ZIP](https://github.com/taras-kolodchyn/dbus-huaweisun2000-pvinverter/releases/latest/download/dbus-huaweisun2000-pvinverter.zip) · [Troubleshooting](https://github.com/taras-kolodchyn/dbus-huaweisun2000-pvinverter/wiki/Troubleshooting)
 
@@ -21,6 +23,8 @@ Use **[v1.2.1](https://github.com/taras-kolodchyn/dbus-huaweisun2000-pvinverter/
 each phase. [See the GX walkthrough in the Wiki](https://github.com/taras-kolodchyn/dbus-huaweisun2000-pvinverter/wiki/Verify-on-GX).
 
 ## Requirements
+
+The following requirements apply to **v1.2.1**.
 
 - Cerbo GX or another compatible device running Venus OS (**v3.71+**) with Python 3.12.
   Tested on Cerbo GX through v3.87. Venus OS below v3.71 is not supported.

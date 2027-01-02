@@ -1,6 +1,9 @@
 # Technical guides
 
 **v2.0 is in development.** These guides describe the code in this checkout.
+
+**v2.0 will support only Cerbo GX running Venus OS v3.90 or later.** Earlier Venus OS versions and other GX devices will be unsupported.
+
 For a working GX, use the [stable v1.2.1 ZIP](https://github.com/taras-kolodchyn/dbus-huaweisun2000-pvinverter/releases/tag/v1.2.1) and the [illustrated installation guide](https://github.com/taras-kolodchyn/dbus-huaweisun2000-pvinverter/wiki/Install-on-Venus-OS).
 
 ## Choose the right guide
