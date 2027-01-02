@@ -45,6 +45,19 @@ Each `--request SECOND WATTS` sends one `SetValue` call before that simulated se
 - The shared model assumes one-second readback, a 30-second hold on increases, a 10-second device timer and a default 0.5%/s power ramp. The second example falls back to the independent 11,000 W ceiling. The timer and ramp are assumptions. This check does not run the Venus 3.90 ESS controller or establish Huawei firmware behavior.
 - With `--retained-limit` the model ignores timer expiry. The third example confirms 11,000 W at second 64. Adding `--release-margin 0` delays confirmation to second 67, one second late.
 
+The [offline model configuration](../tools/ess_model_config.py) groups inverter settings in `PlantConfig`, command timing in `PlannerConfig` and recovery switches in `RecoveryPolicy`. Pass one immutable `ModelConfig` directly to `PowerLimitModel`. Existing callers may still pass individual keyword arguments. Mixing the two forms is rejected. Switches accept only Python booleans. The [policy matrix](../tests/test_ess_model_config.py) checks all 1,024 combinations of the ten recovery switches, including 70 valid combinations.
+
+```python
+from ess_model_config import ModelConfig, PlantConfig, RecoveryPolicy
+from ess_power_model import PowerLimitModel
+
+config = ModelConfig(
+    plant=PlantConfig(gradient=5, response_delay=2),
+    policy=RecoveryPolicy.checked(forecast=True),
+)
+model = PowerLimitModel(config)
+```
+
 The integration check covers D-Bus change signals, zero and repeated requests, invalid input, expiry, link loss, recovery and refusal. It also checks read-only Shadow Mode, capture and replay, GX language changes, the daily meter panel and slow polling. Expected warnings come from simulated polling failures.
 
 The [history and lifecycle check](../tests/integration/check_history_lifecycle.py) runs real GLib timers with a synthetic bus and inverter in a temporary directory. It delays the writer by 0.1, 1, 5 and 60 seconds. During the longest delay it also stalls a PV read for 15 seconds and checks that the watchdog clears stale values before either operation finishes. Each scenario sends SIGTERM to the test process itself and compares the saved file with its mirror. The reported lag measures the excess delay of a separate 100 ms heartbeat.

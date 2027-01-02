@@ -98,13 +98,35 @@ def _soc_boundary(value: float | None, snapshot: GXSnapshot | None) -> bool:
     return (previous == 100) != (value == 100)
 
 
+@dataclass(eq=False, slots=True)
+class _Receiver:
+    """Unique callback identity per attempt. Retired receivers retain no reader."""
+
+    rule: dict[str, str]
+    callback: Callable[..., None] | None = None
+    match: SignalMatch | None = None
+
+    def __call__(self, *args: object, **kwargs: object) -> None:
+        if self.callback is not None:
+            self.callback(*args, **kwargs)
+
+    def remove(self, bus: BusConnection) -> None:
+        self.callback = None
+        if self.match is not None:
+            self.match.remove()
+        else:
+            # dbus-python can install the local receiver before AddMatch fails.
+            bus.remove_signal_receiver(self, **self.rule)
+
+
 class GXEvents:
     def __init__(self, bus: BusConnection, revoke: Callable[[], None]) -> None:
         self.revoke = revoke
         self.binding: Binding | None = None
         self.sample: GXSnapshot | None = None
         self.bus = bus
-        self._matches: dict[str, SignalMatch] = {}
+        self._matches: dict[str, _Receiver] = {}
+        self._pending: dict[str, _Receiver] = {}
         self._retry_at = 0.0
         self._delay = 2
         self._closed = False
@@ -142,23 +164,42 @@ class GXEvents:
             self._delay = min(30, self._delay * 2)
         return True
 
+    def _cleanup(self, key: str) -> bool:
+        receiver = self._pending.get(key)
+        if receiver is None:
+            return True
+        try:
+            receiver.remove(self.bus)
+        except Exception:
+            LOG.debug("GX receiver cleanup pending for %s", key, exc_info=True)
+            return False
+        del self._pending[key]
+        return True
+
+    def _subscribe(self, key: str) -> None:
+        if not self._cleanup(key):
+            return
+        callback, rule = self._rule(key)
+        receiver = _Receiver(rule)
+        options = {} if key == "NameOwnerChanged" else {"sender_keyword": "sender"}
+        try:
+            match = self.bus.add_signal_receiver(receiver, **rule, **options)
+            if not callable(getattr(match, "remove", None)):
+                raise RuntimeError("No D-Bus signal match")
+        except Exception:
+            self._pending[key] = receiver
+            self._cleanup(key)
+            return
+        receiver.match = match
+        receiver.callback = callback
+        self._matches[key] = receiver
+
     def _register(self, missing: frozenset[str]) -> None:
         for key in sorted(missing):
-            callback, rule = self._rule(key)
-            options = {} if key == "NameOwnerChanged" else {"sender_keyword": "sender"}
-            try:
-                match = self.bus.add_signal_receiver(callback, **rule, **options)
-                if not callable(getattr(match, "remove", None)):
-                    raise RuntimeError("No D-Bus signal match")
-                self._matches[key] = match
-            except Exception:
-                # A daemon may reject AddMatch after the local receiver was added.
-                remove = getattr(self.bus, "remove_signal_receiver", None)
-                if remove:
-                    try:
-                        remove(callback, **rule)
-                    except Exception:
-                        LOG.debug("Could not remove rejected GX match", exc_info=True)
+            self._subscribe(key)
+        self._report(missing)
+
+    def _report(self, missing: frozenset[str]) -> None:
         remaining = SIGNALS.difference(self._matches)
         if remaining and (self._delay == 2 or missing != remaining):
             LOG.warning("Missing GX subscriptions: %s", ", ".join(sorted(remaining)))
@@ -181,12 +222,10 @@ class GXEvents:
 
     def _release(self) -> None:
         self.binding = self.sample = None
-        matches, self._matches = self._matches, {}
-        for match in matches.values():
-            try:
-                match.remove()
-            except Exception:
-                LOG.debug("GX match already gone", exc_info=True)
+        self._pending.update(self._matches)
+        self._matches.clear()
+        for key in tuple(self._pending):
+            self._cleanup(key)
 
     def _lost(self) -> None:
         self._release()

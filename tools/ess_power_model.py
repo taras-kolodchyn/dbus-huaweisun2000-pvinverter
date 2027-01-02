@@ -4,13 +4,14 @@ from __future__ import annotations
 
 from contextlib import contextmanager
 from dataclasses import replace
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Unpack
 
 import ess_transport
 from ess_lab_paths import DIAG as DIAG, LIMIT as LIMIT, initial_paths, pv_sample
 from ess_feedback import Feedback, VEBus, ac_return_cap, placement_room
 from ess_inverter import SimulatedInverter
 from ess_ownership import Ownership
+from ess_model_config import ModelConfig, ModelOptions
 from ess_planner import Supervisor
 from ess_source_recovery import SourceRecovery
 from ess_supply import RATING as RATING, Supply as Supply
@@ -29,7 +30,6 @@ class PowerLimitModel:
     """A request received before tick N belongs to simulated second N."""
 
     supervisor: SourceRecovery | Supervisor
-    options: Row
     _dongle: _Client | None
     pending: float | None
     return_start: int | None
@@ -42,151 +42,98 @@ class PowerLimitModel:
     RECOVERY_SECONDS = 180
 
     def __init__(
-        self,
-        *,
-        ceiling: int = RATING,
-        available: float = 12000,
-        gradient: float = 0.5,
-        retained_limit: bool = False,
-        readback_delay: int = 1,
-        confirmation_seconds: int = 3,
-        device_ttl: int = 10,
-        release_margin: int | None = None,
-        min_interval: int = 3,
-        rise_hold: int | str = 30,
-        response_delay: int = 0,
-        source_policy: bool = False,
-        dongle_guard: bool = False,
-        check_inputs: bool = False,
-        check_balance: bool = False,
-        forecast: bool = False,
-        adaptive: bool = False,
-        continuous_feedback: bool = False,
-        responsive: bool = False,
-        anticipate: bool = False,
-        guard_owner: bool = False,
+        self, config: ModelConfig | None = None, /, **options: Unpack[ModelOptions]
     ) -> None:
-        if type(guard_owner) is not bool:
-            raise ValueError("Expected a boolean ownership guard")
+        if config is not None and options:
+            raise ValueError("Choose either a model config or individual options")
+        self.config = (
+            config if config is not None else ModelConfig.from_options(options)
+        )
+        plant, planner, policy = (
+            self.config.plant,
+            self.config.planner,
+            self.config.policy,
+        )
         self.ownership = (
-            Ownership(ceiling, confirmation_seconds) if guard_owner else None
+            Ownership(plant.ceiling, planner.confirmation_seconds)
+            if policy.guard_owner
+            else None
         )
-        self._validate_policy(
-            check_balance,
-            check_inputs,
-            dongle_guard,
-            forecast,
-            adaptive,
-            continuous_feedback,
-            responsive,
-            anticipate,
-        )
-        self.check_balance = check_balance
-        self.continuous_feedback = continuous_feedback
         self.adaptive = None
-        if adaptive:
+        if policy.adaptive:
             from ess_adaptive import AdaptiveRecovery
 
             self.adaptive = AdaptiveRecovery(
-                RATING, responsive, gradient, response_delay, anticipate
+                RATING,
+                policy.responsive,
+                plant.gradient,
+                plant.response_delay,
+                policy.anticipate,
             )
         self.prediction = None
         self.forecast = None
-        if forecast:
+        if policy.forecast:
             from ess_forecast import PowerForecast
 
             self.forecast = PowerForecast(RATING, self.adaptive)
-        self.check_inputs = check_inputs
         self.grid_recovery = False
         self.return_start = None
         self.settled_ticks = 0
         self.last_charge = None
-        self.dongle_guard = dongle_guard
-        ess_transport.validate_transport(
-            dongle_guard,
-            source_policy,
-            readback_delay,
-            ceiling,
-            device_ttl,
-            confirmation_seconds,
-            release_margin,
-            min_interval,
-            rise_hold,
-        )
-        self.source_policy = source_policy
         self.pending = self.supply = None
-        if source_policy:
-            self.supervisor = SourceRecovery(
-                "synthetic-sun2000",
-                ceiling,
-                device_ttl,
-                proposal_gap=6,
-                dongle_guard=dongle_guard,
-                forecast=self.forecast,
-            )
-        else:
-            self.supervisor = Supervisor(
-                "synthetic-sun2000",
-                RATING,
-                ceiling,
-                confirmation_seconds,
-                device_ttl,
-                release_margin=release_margin,
-                min_interval=min_interval,
-                rise_hold=rise_hold,
-            )
-        self.options = dict(
-            ceiling=ceiling,
-            available=available,
-            gradient=gradient,
-            retained_limit=retained_limit,
-            device_ttl=device_ttl,
-            readback_delay=readback_delay,
+        self.supervisor = self._supervisor()
+        self.inverter = SimulatedInverter(
+            RATING, **self.options, response_delay=plant.response_delay
         )
-        self.inverter = SimulatedInverter(RATING, **self.options)
-        if type(response_delay) is not int or not 0 <= response_delay <= 10:
-            raise ValueError("Expected an AC delay from 0 to 10 seconds")
-        self.inverter.response_delay = response_delay
         self._dongle = None
         self.second = -1
         self.pv = None
         self.paths = initial_paths(
             self.ownership,
-            source_policy=source_policy,
-            check_inputs=check_inputs,
-            adaptive=adaptive,
-            forecast=forecast,
+            source_policy=policy.source_policy,
+            check_inputs=policy.check_inputs,
+            adaptive=policy.adaptive,
+            forecast=policy.forecast,
         )
 
-    @staticmethod
-    def _validate_policy(
-        check_balance: bool,
-        check_inputs: bool,
-        dongle_guard: bool,
-        forecast: bool,
-        adaptive: bool,
-        continuous_feedback: bool,
-        responsive: bool,
-        anticipate: bool,
-    ) -> None:
-        if type(check_balance) is not bool or (check_balance and not check_inputs):
-            raise ValueError("Balance checks require checked source recovery")
-        if check_inputs and not dongle_guard:
-            raise ValueError("Input checks require guarded source recovery")
-        if type(forecast) is not bool or (forecast and not check_inputs):
-            raise ValueError("Forecast requires checked source recovery")
-        if type(adaptive) is not bool or (adaptive and not check_inputs):
-            raise ValueError("Adaptive recovery requires checked source recovery")
-        if type(continuous_feedback) is not bool or (
-            continuous_feedback and not check_inputs
-        ):
-            raise ValueError(
-                "Continuous meter feedback requires checked source recovery"
+    def _supervisor(self) -> SourceRecovery | Supervisor:
+        plant, planner, policy = (
+            self.config.plant,
+            self.config.planner,
+            self.config.policy,
+        )
+        if policy.source_policy:
+            return SourceRecovery(
+                "synthetic-sun2000",
+                plant.ceiling,
+                plant.device_ttl,
+                proposal_gap=6,
+                dongle_guard=policy.dongle_guard,
+                forecast=self.forecast,
             )
-        if type(responsive) is not bool or (responsive and not adaptive):
-            raise ValueError("Responsive reserve requires adaptive recovery")
-        if type(anticipate) is not bool or (anticipate and not responsive):
-            raise ValueError("Load drop prediction requires responsive reserve")
+        return Supervisor(
+            "synthetic-sun2000",
+            RATING,
+            plant.ceiling,
+            planner.confirmation_seconds,
+            plant.device_ttl,
+            release_margin=planner.release_margin,
+            min_interval=planner.min_interval,
+            rise_hold=planner.rise_hold,
+        )
+
+    @property
+    def options(self) -> Row:
+        """Independent plant arguments for the memory and loopback transports."""
+        plant = self.config.plant
+        return dict(
+            ceiling=plant.ceiling,
+            available=plant.available,
+            gradient=plant.gradient,
+            retained_limit=plant.retained_limit,
+            device_ttl=plant.device_ttl,
+            readback_delay=plant.readback_delay,
+        )
 
     @contextmanager
     def loopback(self) -> Iterator[_Client]:
@@ -214,7 +161,7 @@ class PowerLimitModel:
         # The offline supervisor starts seeded with the assumed ceiling. Wait
         # for the first sample, and never queue work while recovery owns it.
         planner = self.supervisor.planner
-        if self.source_policy:
+        if self.config.policy.source_policy:
             if (
                 self.paths[LIMIT] is None
                 or self.supply != "grid"
@@ -357,7 +304,7 @@ class PowerLimitModel:
         if issue or self.supply != "grid":
             return issue
         issue = snapshot.feedback_issue(self.second)
-        if issue or not self.check_balance:
+        if issue or not self.config.policy.check_balance:
             return issue
         cross = snapshot.balance
         if not isinstance(cross, Balance):
@@ -407,7 +354,11 @@ class PowerLimitModel:
     ) -> Feedback | None:
         # A day-long grid run needs ordinary meter-based rises outside the
         # short recovery window. No extra discharge credit or forecast fit.
-        if self.continuous_feedback and self.supply == "grid" and feedback is None:
+        if (
+            self.config.policy.continuous_feedback
+            and self.supply == "grid"
+            and feedback is None
+        ):
             assert isinstance(snapshot, Supply) and snapshot.evidence is not None
             f = snapshot.feedback
             if self.checked_feedback(f, snapshot.evidence, power):
@@ -440,13 +391,13 @@ class PowerLimitModel:
         feedback = None
         if self.supply == "grid" and pending is not None:
             request = min(int(pending), sup.ceiling)
-            if not self.check_inputs:
+            if not self.config.policy.check_inputs:
                 assert snapshot is not None and snapshot.grid_w is not None
                 request = min(request, snapshot.grid_w)
         elif self.supply == "island":
             assert snapshot is not None
             request = snapshot.island_w
-        if self.check_inputs:
+        if self.config.policy.check_inputs:
             request, feedback = self._checked_demand(
                 snapshot, request, readback, power, identity_ok
             )
@@ -502,7 +453,11 @@ class PowerLimitModel:
         if reboot:
             online = False
         online, identity_ok, readback, power = ess_transport.observe(
-            self.inverter, self._dongle, self.second, online, self.dongle_guard
+            self.inverter,
+            self._dongle,
+            self.second,
+            online,
+            self.config.policy.dongle_guard,
         )
         if online and sample_site is not None:
             assert power is not None

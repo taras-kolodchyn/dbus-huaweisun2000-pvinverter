@@ -4,39 +4,11 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
-from ess_supply import RATING
 from simulate_smart_dongle import LAB_SERIAL
 
 if TYPE_CHECKING:
     from ess_inverter import SimulatedInverter
     from simulate_smart_dongle import _Client
-
-
-def validate_transport(
-    dongle_guard: bool,
-    source_policy: bool,
-    readback_delay: int,
-    ceiling: int,
-    device_ttl: int,
-    confirmation_seconds: int,
-    release_margin: int | None,
-    min_interval: int,
-    rise_hold: int | str,
-) -> None:
-    if dongle_guard and not source_policy:
-        raise ValueError("Dongle guard requires source recovery")
-    if type(readback_delay) is not int or not 1 <= readback_delay <= 60:
-        raise ValueError("Expected a readback delay of 1 to 60 seconds")
-    if source_policy:
-        if ceiling != RATING or not device_ttl:
-            raise ValueError("Source lab requires the rated ceiling and a timer")
-        if (confirmation_seconds, release_margin, min_interval, rise_hold) != (
-            3,
-            None,
-            3,
-            30,
-        ):
-            raise ValueError("Source mode uses its own fixed planner settings")
 
 
 def observe(

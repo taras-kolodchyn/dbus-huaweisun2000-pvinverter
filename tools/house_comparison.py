@@ -26,6 +26,7 @@ from house_dispatch import Schedule, dispatch  # noqa: E402
 from ess_feedback import Feedback, VEBus, grid_import  # noqa: E402
 from quattro_balance import DC_V, CAPACITY_WS, ETA, QuattroBank, PHASES  # noqa: E402
 from shadow_daily import trial_windows  # noqa: E402
+from ess_model_config import ModelConfig, PlannerConfig, PlantConfig  # noqa: E402
 from simulate_dbus_power_limit import DIAG, PowerLimitModel  # noqa: E402
 
 
@@ -81,12 +82,16 @@ class GridCase:
         self.low = min(self.low, x.soc)
         self.high = max(self.high, x.soc)
         self.model = PowerLimitModel(
-            available=x.pv,
-            gradient=self.gradient,
-            response_delay=2,
-            retained_limit=True,
-            device_ttl=HOUSE["assumed_timer_s"],
-            rise_hold="placement",
+            ModelConfig(
+                plant=PlantConfig(
+                    available=x.pv,
+                    gradient=self.gradient,
+                    retained_limit=True,
+                    device_ttl=HOUSE["assumed_timer_s"],
+                    response_delay=2,
+                ),
+                planner=PlannerConfig(rise_hold="placement"),
+            )
         )
 
     def observe(

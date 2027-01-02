@@ -19,6 +19,7 @@ from ess_site import point, PROFILES  # noqa: E402
 from ess_feedback import Feedback, VEBus, grid_import  # noqa: E402
 from ess_telemetry import Evidence  # noqa: E402
 from quattro_balance import QuattroBank, PHASES, DC_V, CAPACITY_WS  # noqa: E402
+from ess_model_config import ModelConfig, PlantConfig, RecoveryPolicy  # noqa: E402
 from simulate_dbus_power_limit import DIAG, PowerLimitModel, Supply  # noqa: E402
 
 SECONDS = 190
@@ -158,15 +159,12 @@ def run(
 ) -> Row:
     """Repeatable synthetic requests, distinct from the stock controller run."""
     m = PowerLimitModel(
-        forecast=forecast,
-        adaptive=adaptive,
-        source_policy=True,
-        dongle_guard=True,
-        check_inputs=True,
-        gradient=rate,
-        response_delay=2,
-        device_ttl=90,
-        retained_limit=True,
+        ModelConfig(
+            plant=PlantConfig(
+                gradient=rate, retained_limit=True, device_ttl=90, response_delay=2
+            ),
+            policy=RecoveryPolicy.checked(forecast=forecast, adaptive=adaptive),
+        )
     )
     bank = QuattroBank(soc)
     rows = []
@@ -242,13 +240,12 @@ def run(
 def full_shed(mode: int, rate: float) -> Row:
     """Matched 12 to 1 kW grid step. Full battery and pass-through converters."""
     model = PowerLimitModel(
-        source_policy=True,
-        dongle_guard=True,
-        check_inputs=True,
-        gradient=rate,
-        response_delay=2,
-        device_ttl=90,
-        retained_limit=True,
+        ModelConfig(
+            plant=PlantConfig(
+                gradient=rate, retained_limit=True, device_ttl=90, response_delay=2
+            ),
+            policy=RecoveryPolicy.checked(),
+        )
     )
     bank = QuattroBank(100)
     rows = []

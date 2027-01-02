@@ -20,6 +20,7 @@ from ess_feedback import Feedback, VEBus, grid_import  # noqa: E402
 from ess_forecast import evaluate  # noqa: E402
 from ess_telemetry import Evidence  # noqa: E402
 from quattro_balance import QuattroBank, PHASES  # noqa: E402
+from ess_model_config import ModelConfig, PlantConfig, RecoveryPolicy  # noqa: E402
 from simulate_dbus_power_limit import DIAG, PowerLimitModel, Supply  # noqa: E402
 from simulate_grid_return import metrics, SOURCES  # noqa: E402
 from simulate_venus_ess import SimulatedInverter  # noqa: E402
@@ -106,13 +107,13 @@ class Plant(SimulatedInverter):
 
 def controller(strategy: str) -> PowerLimitModel:
     return PowerLimitModel(
-        source_policy=True,
-        dongle_guard=True,
-        check_inputs=True,
-        forecast=strategy in ("forecast", "adaptive"),
-        adaptive=strategy in ("reserve", "adaptive"),
-        retained_limit=True,
-        device_ttl=90,
+        ModelConfig(
+            plant=PlantConfig(retained_limit=True, device_ttl=90),
+            policy=RecoveryPolicy.checked(
+                forecast=strategy in ("forecast", "adaptive"),
+                adaptive=strategy in ("reserve", "adaptive"),
+            ),
+        )
     )
 
 

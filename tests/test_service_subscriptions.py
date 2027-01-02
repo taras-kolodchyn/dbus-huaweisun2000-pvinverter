@@ -28,6 +28,13 @@ class PartialBus(SignallingBus):
             raise PermissionError(name)
         return super().add_signal_receiver(callback, **options)
 
+    def remove_signal_receiver(self, callback, **rule):
+        # A rejected AddMatch may have failed before or after local registration.
+        for entry in self.listeners.copy():
+            handler, options = entry
+            if handler is callback and all(options[k] == v for k, v in rule.items()):
+                self.listeners.remove(entry)
+
     def call_on_disconnection(self, fn):
         self.disconnect = fn
 

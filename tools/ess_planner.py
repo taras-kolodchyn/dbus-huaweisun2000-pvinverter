@@ -7,7 +7,8 @@ from pathlib import Path
 import sys
 from typing import TYPE_CHECKING
 
-from ess_feedback import ADAPTIVE_MODES, HOLDS, ResponseGuard
+from ess_feedback import ADAPTIVE_MODES, ResponseGuard
+from ess_model_config import PlannerConfig
 from ess_watchdog import ESS_TIMEOUT, Plan, Recovery, Watchdog, validate_timer
 
 if TYPE_CHECKING:
@@ -53,23 +54,17 @@ class VenusPlanner:
         if type(ceiling_watts) is not int or not 0 <= ceiling_watts <= max_watts:
             raise ValueError("Expected an integer ceiling within the rating")
         self.device_ttl = validate_timer(device_ttl, allow_zero=allow_zero)
-        if type(confirmation_seconds) is not int or not 1 <= confirmation_seconds <= 5:
-            raise ValueError("Confirmation window must be 1 to 5 seconds")
-        if release_margin is None:
-            release_margin = confirmation_seconds
-        if type(release_margin) is not int or not 0 <= release_margin <= 5:
-            raise ValueError("Release margin must be 0 to 5 seconds")
-        if type(min_interval) is not int or not 1 <= min_interval <= 5:
-            raise ValueError("Small-change interval must be 1 to 5 seconds")
-        if rise_hold not in ADAPTIVE_MODES and (
-            type(rise_hold) is not int or rise_hold not in HOLDS
-        ):
-            raise ValueError("Unsupported rise policy")
+        config = PlannerConfig(
+            confirmation_seconds=confirmation_seconds,
+            release_margin=release_margin,
+            min_interval=min_interval,
+            rise_hold=rise_hold,
+        )
         self.adaptive = rise_hold in ADAPTIVE_MODES
         self.hold = rise_hold if isinstance(rise_hold, int) else 0
         self.guard = ResponseGuard(max_watts, placement=rise_hold == "placement")
         self.limit = ceiling_watts
-        self.release_margin = release_margin
+        self.release_margin = config.margin
         self.min_interval = min_interval
         self.small_change = max_watts // 1000
         self.last_request = self.group_floor = None

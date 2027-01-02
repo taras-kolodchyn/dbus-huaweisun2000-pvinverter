@@ -16,6 +16,7 @@ from ess_feedback import Feedback, VEBus, grid_import  # noqa: E402
 from ess_forecast import evaluate, recovery_time  # noqa: E402
 from ess_telemetry import Evidence  # noqa: E402
 from quattro_balance import balance  # noqa: E402
+from ess_model_config import ModelConfig, PlantConfig, RecoveryPolicy  # noqa: E402
 from simulate_dbus_power_limit import PowerLimitModel, DIAG, Supply  # noqa: E402
 from simulate_grid_return import metrics  # noqa: E402
 
@@ -31,15 +32,12 @@ def trial(
 ) -> Row:
     """Match the proposal schedule even when the two plants diverge."""
     model = PowerLimitModel(
-        forecast=forecast,
-        adaptive=adaptive,
-        source_policy=True,
-        dongle_guard=True,
-        check_inputs=True,
-        gradient=rate,
-        response_delay=delay,
-        device_ttl=90,
-        retained_limit=True,
+        ModelConfig(
+            plant=PlantConfig(
+                gradient=rate, retained_limit=True, device_ttl=90, response_delay=delay
+            ),
+            policy=RecoveryPolicy.checked(forecast=forecast, adaptive=adaptive),
+        )
     )
     rows = []
     targets = (225,) * 3

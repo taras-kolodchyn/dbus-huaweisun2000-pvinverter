@@ -36,6 +36,7 @@ from ess_feedback import Feedback, VEBus, grid_import  # noqa: E402
 from ess_telemetry import Evidence  # noqa: E402
 from quattro_balance import balance, CAPACITY_WS, DC_V, DISCHARGE_A  # noqa: E402
 from simulate_ac_coupling import INVERTER_W, PHASE_VA, NOMINAL_WH  # noqa: E402
+from ess_model_config import ModelConfig, PlantConfig, RecoveryPolicy  # noqa: E402
 from simulate_dbus_power_limit import PowerLimitModel, Supply, DIAG  # noqa: E402
 from stress_grid_return import STRATEGIES  # noqa: E402
 
@@ -383,21 +384,24 @@ class Run:
             self.model = None
         elif self.model is None:
             self.model = PowerLimitModel(
-                continuous_feedback=True,
-                source_policy=True,
-                dongle_guard=True,
-                check_inputs=True,
-                forecast=self.policy
-                in ("forecast", "adaptive", "responsive", "anticipate"),
-                adaptive=self.policy
-                in ("reserve", "adaptive", "responsive", "anticipate"),
-                responsive=self.policy in ("responsive", "anticipate"),
-                anticipate=self.policy == "anticipate",
-                available=x.pv if x.grid else 0,
-                gradient=self.gradient,
-                response_delay=self.delay,
-                retained_limit=HOUSE["retained_limit"],
-                device_ttl=HOUSE["assumed_timer_s"],
+                ModelConfig(
+                    plant=PlantConfig(
+                        available=x.pv if x.grid else 0,
+                        gradient=self.gradient,
+                        retained_limit=HOUSE["retained_limit"],
+                        device_ttl=HOUSE["assumed_timer_s"],
+                        response_delay=self.delay,
+                    ),
+                    policy=RecoveryPolicy.checked(
+                        continuous_feedback=True,
+                        forecast=self.policy
+                        in ("forecast", "adaptive", "responsive", "anticipate"),
+                        adaptive=self.policy
+                        in ("reserve", "adaptive", "responsive", "anticipate"),
+                        responsive=self.policy in ("responsive", "anticipate"),
+                        anticipate=self.policy == "anticipate",
+                    ),
+                )
             )
 
     def report(self) -> Row:

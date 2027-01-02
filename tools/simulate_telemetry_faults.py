@@ -15,6 +15,7 @@ if TYPE_CHECKING:
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from quattro_balance import balance  # noqa: E402
 from ess_telemetry import Balance, Evidence  # noqa: E402
+from ess_model_config import ModelConfig, PlantConfig, RecoveryPolicy  # noqa: E402
 from simulate_dbus_power_limit import DIAG, PowerLimitModel, Supply  # noqa: E402
 
 CASES = (
@@ -121,12 +122,10 @@ def run(
     if name not in (BALANCE_CASES if position is not None else CASES):
         raise ValueError("Unknown scenario")
     m = PowerLimitModel(
-        source_policy=True,
-        dongle_guard=True,
-        check_inputs=True,
-        check_balance=position is not None,
-        device_ttl=90,
-        gradient=gradient,
+        ModelConfig(
+            plant=PlantConfig(gradient=gradient, device_ttl=90),
+            policy=RecoveryPolicy.checked(check_balance=position is not None),
+        )
     )
     rows = []
     previous = None

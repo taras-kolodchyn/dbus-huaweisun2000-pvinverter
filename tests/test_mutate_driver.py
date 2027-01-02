@@ -134,3 +134,23 @@ def test_missing_test_pattern_aborts_instead_of_running_unrelated_tests(tmp_path
         lab._stage(
             lab.ROOT, tmp_path, {"poll_cycle.py": ("test_missing_*.py", ("update",))}
         )
+
+
+def test_gx_campaign_can_omit_cleanup_and_revocation_independently():
+    code = """
+class Events:
+    def _lost(self):
+        self._release()
+        self.revoke()
+"""
+    operations = []
+    for mutant in lab.mutations(code, ("_lost",)):
+        ns = {}
+        exec(mutant.source, ns)
+        events = ns["Events"]()
+        calls = []
+        events._release = lambda: calls.append("release")
+        events.revoke = lambda: calls.append("revoke")
+        events._lost()
+        operations.append(calls)
+    assert sorted(operations) == [["release"], ["revoke"]]

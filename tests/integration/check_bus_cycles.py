@@ -45,11 +45,19 @@ def check_match_recovery():
 
     class TransientBus(dbus.bus.BusConnection):
         blocked = True
+        cleanup_blocked = True
+        rejected = 0
+
+        def remove_signal_receiver(self, *args, **kwargs):
+            if self.cleanup_blocked:
+                raise dbus.DBusException("cleanup unavailable")
+            return super().remove_signal_receiver(*args, **kwargs)
 
         def add_match_string(self, rule):
             if self.blocked and (
                 "/Info/MaxChargeCurrent" in rule or "ItemsChanged" in rule
             ):
+                self.rejected += 1
                 raise dbus.DBusException("temporary rejection")
             return super().add_match_string(rule)
 
@@ -64,9 +72,14 @@ def check_match_recovery():
             "ItemsChanged",
             "PropertiesChanged/Info/MaxChargeCurrent",
         }
-        bus.blocked = False
         assert events.ensure(1) and len(events.active) == 20
-        assert events.ensure(2) and events.active == SIGNALS
+        for tick in range(2, 86400, 2):
+            assert events.ensure(tick)
+        assert bus.rejected == 2, "duplicated local receivers while cleanup failed"
+        bus.blocked = False
+        assert events.ensure(86400) and len(events.active) == 20
+        bus.cleanup_blocked = False
+        assert events.ensure(86430) and events.active == SIGNALS
         events.close()
         released = weakref.ref(events)
         del events
