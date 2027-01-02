@@ -1,0 +1,122 @@
+# Development and integration tests
+
+[Technical guides](README.md) · [Contributing](../CONTRIBUTING.md)
+
+## Project layout
+
+- `src/dbus_huaweisun2000_pvinverter/` - packaged Python source
+- `tests/` - unit, property, state machine and integration tests
+- `ci/` - coverage thresholds and comparison against the previous commit
+- `tools/` - offline analysis and simulation utilities
+- `service/` - run scripts used by the Venus OS init system
+- `img/` - screenshots bundled with releases
+
+## Local workflow
+
+1. Install tooling and dependencies:
+
+   ```bash
+   python3.12 -m pip install --upgrade pip
+   python3.12 -m pip install -e '.[dev]'
+   ```
+
+2. Run quality checks locally:
+
+   ```bash
+   black --check .
+   flake8 .
+   python3.12 tests/integration/check_pymodbus.py
+   pytest --maxfail=1 --disable-warnings -q
+   bash docker/test_install_uninstall.sh
+   ```
+
+3. Reproduce the GitHub Actions pipeline with [act](https://github.com/nektos/act):
+
+   ```bash
+   act -j ci
+   # On Apple silicon you may need:
+   act -j ci --container-architecture linux/amd64
+   ```
+
+4. See [CONTRIBUTING.md](../CONTRIBUTING.md) for additional guidelines.
+
+## Driver coverage and mutation tests
+
+See the [validation history](validation-history.md) for earlier results through `ccb30b9`.
+
+Install the development dependencies and run these checks with Python 3.12. The tests use synthetic inputs, in-memory adapters and local TCP sockets. No GX connection, inverter address or private recording is required.
+
+| Scope | Statements | Branches | Combined |
+| --- | ---: | ---: | ---: |
+| Driver (`src/`) | ≥ 99% | ≥ 98% | Report only |
+| Offline tools (`tools/`) | Report only | ≥ 95% | ≥ 95% |
+
+```bash
+export PYTHONPATH="$PWD/src:$PWD/tools"
+reports="$(mktemp -d)"
+export COVERAGE_FILE="$reports/coverage"
+python3.12 -m coverage run --branch --source=src,tools -m pytest -q &&
+python3.12 -m coverage json -o "$reports/coverage.json" &&
+python3.12 ci/quality.py "$reports/coverage.json" &&
+python3.12 tools/mutate_driver.py > "$reports/mutations.json"
+```
+
+[CI](../.github/workflows/python-ci.yml) checks each threshold against unrounded counts from a single run. [The checker](../ci/quality.py) also verifies that the report covers every Python source file in both trees. The summary shows percentage-point changes against the first parent of the PR head or pushed commit when the earlier suite runs successfully. On a PR the current checkout includes GitHub's test merge. An unavailable comparison never bypasses the current thresholds. For local comparisons pass `--previous /path/to/earlier-coverage.json` to the checker.
+
+The [monitoring contract](../tests/monitoring_paths.txt) lists the D-Bus paths, initial Python value types and access flags of the PV service with meter diagnostics, health, Shadow and the power probe enabled. Review any change to this file against the public interface. Separate tests check live transitions and the read-only indicators. The [PyModbus loopback test](../tests/integration/check_pymodbus.py) records the function code of every request and requires FC03 throughout its monitoring scenarios.
+
+[Hypothesis tests](../tests/test_power_properties.py) cover signed meter data, PV limits, invalid and stale measurements, daily energy, polling backoff and available charging power. The state machine mixes source transfers, missed commands, outages and restarts with a saved journal. For longer local runs use up to 20,000 examples per property and 500 sequences of up to 50 steps.
+
+```bash
+HUAWEI_STRESS=1 python3.12 -m pytest -q tests/test_power_properties.py --hypothesis-show-statistics
+```
+
+Hypothesis stores failures locally in `.hypothesis/` and prints reproduction data. Preserve a minimized failure as a regression test. The examples exercise software models and simulated devices. Physical inverter timing and recovery require separate validation.
+
+The [mutation plan](../tools/mutate_driver.py) targets selected comparisons, boundary conditions, signs and multiplications in the driver. It checks each original test module before changing one operator at a time in a temporary copy. A failing test names the detected change in `killed_by`. A broken baseline, collection failure, skip or timeout invalidates the run. Unreviewed survivors cause a nonzero exit. Reviewed equivalents remain in the raw survivor count. The score describes only the selected mutations and cannot establish device safety.
+
+## Strict type checks
+
+Run the type and complexity checks from the repository root with the development dependencies installed. CI flags functions with McCabe complexity above 10 in the driver and offline tools.
+
+```bash
+python3.12 -m mypy
+python3.12 -m flake8 --select=C901 --max-complexity=10 src tools ci
+```
+
+The [mypy configuration](../pyproject.toml) checks `src/`, `tools/` and `ci/` in strict mode for Python 3.12. The [local stubs](../typings/) describe the subset of PyModbus, D-Bus, GLib and Victron APIs used here. They are for static analysis only and stay outside the driver package. Keep runtime validation for dynamic D-Bus values and recorded JSON. Run the private Venus integration checks when changing the platform bindings.
+
+## Docker playground
+
+Launch the simulator stack with:
+
+```bash
+docker compose -f docker-compose.dev.yml up --build
+```
+
+Run the heavier install/runtime/uninstall integration check with:
+
+```bash
+docker compose -f docker-compose.dev.yml -f docker-compose.install-test.yml up --build --abort-on-container-exit --exit-code-from venus
+docker compose -f docker-compose.dev.yml -f docker-compose.install-test.yml down --volumes --remove-orphans
+```
+
+The playground pins the simulator to Modbus unit `1` explicitly, while the real driver default remains `0` until configured.
+
+The install integration test enables Smart Meter indicators in the test container.
+It checks that D-Bus reports 5800 W AC and 6200 W DC from the inverter alongside
+−1050 W in Huawei diagnostics and +1050 W on the meter display. It checks
+the daily totals, power directions, history labels, switch instance and absence of
+period controls over D-Bus.
+Visual acceptance on a GX display and VRM requires a live installation.
+CI also runs a separate TCP compatibility test with the installed PyModbus library,
+outside the pytest process that uses unit-test stubs. It checks client creation,
+register reads, scaling, range reads, and Modbus exception handling against a
+small server implemented with Python's standard library. The Venus container
+upgrades dependencies to the newest versions allowed by `pyproject.toml` and runs
+the same compatibility test before starting the driver, so an older package
+preinstalled in the image cannot hide an incompatible dependency update.
+CI audits installed dependencies with `pip-audit`, always cleans up the Compose
+stack, and retains coverage, mutation results, audit results and failure logs for seven days.
+Actions are pinned to commit SHAs and test images to digests; Dependabot checks
+Actions, Python dependencies, and Compose images weekly.

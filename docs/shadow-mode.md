@@ -1,0 +1,63 @@
+# Shadow Mode diagnostics
+
+[Technical guides](README.md) · [Capture and replay](shadow-replay.md)
+
+Shadow Mode compares two ways to avoid exporting power at the Huawei Smart Meter. It uses the driver's existing three-phase inverter and meter readings. It adds no Modbus requests, sends no inverter commands, leaves ESS settings unchanged and never exposes `/Ac/PowerLimit`. Results are read-only local D-Bus diagnostics. The GX and VRM panels stay unchanged.
+
+The mode is **off by default**. With Smart Meter mode `1` or `indicators` already enabled, use the following command on a GX running this version of the driver.
+
+```bash
+sh /data/dbus-huaweisun2000-pvinverter/configure.sh --shadow-mode 1
+```
+
+Use `--shadow-mode 0` to disable it. Changing `/Settings/HuaweiSUN2000/ShadowMode` restarts the driver. If Smart Meter monitoring is off, Shadow Mode reports `meter-disabled` and leaves the meter off.
+
+Inspect `/Diagnostics/Shadow/` on `com.victronenergy.pvinverter.sun2000` in `dbus-spy`. **Positive grid power means import and negative means export** here and in the replay CSV. All powers are in watts.
+
+| Path | Meaning |
+| --- | --- |
+| `State`, `LastUpdateTimestamp` | Use estimates only while `active` and within 12 seconds of the sample's Unix timestamp |
+| `Generation`, `MaxPower`, `DeviceStatus` | AC output, inverter maximum from register 30075 and Huawei status for this sample |
+| `GridPower`, `L1/GridPower`, `L2/GridPower`, `L3/GridPower` | Total and individual grid flows at the meter |
+| `LimitingPhase` | Phase with the lowest signed grid power, numbered 1–3 |
+| `Total/RequiredReduction`, `PerPhase/RequiredReduction` | Site-wide reduction needed to remove export. It can exceed the available Huawei generation. |
+| `Target`, `Limit`, `Reason` under each strategy | Instantaneous target, simulated limit after the hold and decision reason |
+| `Reduction` under each strategy | Current generation above the simulated limit, floored at zero |
+| `RampSlowSeconds`, `RampFastSeconds` under each strategy | Ideal time to reduce output at 0.5%/s and 5%/s of `MaxPower`. These times exclude communication and response delays. |
+
+**Total** adds the signed grid total to measured generation. **PerPhase** adds three times the lowest signed phase flow to generation. Both calculate a single inverter target rounded down to whole watts between zero and `MaxPower`. Each simulation tightens its limit immediately and requires 30 seconds of sustained headroom before increasing it.
+
+The estimate assumes symmetric changes on all three phases, with loads, batteries and other producers holding steady. It describes conditions at the Huawei meter. Its location can differ from the ESS grid measurement point. The model neither reads ESS requests nor provides island protection.
+
+Each pair requires an online three-phase meter, positive three-phase PV output, a valid inverter maximum and status 512 or 513. The meter reading must complete within three seconds of the start of the PV poll. The total must agree with the phase sum to within the greater of 5 W or 1% of the sum of absolute phase powers. Between meter polls the last pair keeps its original timestamp. Invalid or expired readings clear estimates and reset both holds on the next update.
+
+## Victron source and battery diagnostics
+
+With both Shadow Mode and meter monitoring enabled, the driver also reads [GX D-Bus values](https://github.com/victronenergy/venus/wiki/dbus) asynchronously every two seconds. It uses the active BMS and VE.Bus services selected by the GX and expects three Quattro phases and exactly two connected solar chargers with distinct device instances. The original Total and PerPhase comparisons remain independent of these additional inputs.
+
+Inspect `/Diagnostics/Shadow/Victron/` for this separate estimate. All fields are read-only. The model uses the configured Huawei `Position` (0 for AC-In 1, 1 for AC-Out, 2 for AC-In 2). It checks the GX source against the active VE.Bus input and the configured role of that input.
+
+| Fields | Meaning |
+| --- | --- |
+| `Mode`, `Source`, `ActiveInput`, `AcInput1`, `AcInput2`, `Position` | Detected operating mode, source code, selected input, input roles and PV location |
+| `EssMode`, `Hub4Mode`, `BatteryLifeState`, `GridSetpoint`, `DynamicEssActive`, `DynamicEssError` | ESS settings and Dynamic ESS status. The model does not read the scheduler's requested power. |
+| `Soc`, `Voltage`, `BatteryPower`, `ChargeCurrentLimit`, `VebusChargeCurrentLimit` | State of charge (%), battery voltage (V), signed battery power (W) and BMS and VE.Bus charge ceilings (A) |
+| `Mppt1/Power`, `Mppt2/Power`, `MpptPower` | Individual voltage × current and total DC solar power. Check each `Instance` to identify the charger. |
+| `L1/InputPower`, `L1/OutputPower` and equivalents for L2 and L3 | Signed Quattro input and output power |
+| `ChargeBudget` | Estimated AC charging allowance in watts, using the lower of the VE.Bus ceiling and the BMS ceiling after DC solar. Both current limits use battery voltage. The allowance is zero at 100% SOC and never negative. |
+| `State`, `Reason`, `MeterState`, `Watchdog`, `LimiterReason` | Decision, explanation, meter pair status, Huawei freshness and rise hold |
+| `Generation`, `Target`, `Limit`, `Reduction` | Huawei generation used, instantaneous target, simulated limit and reduction in watts |
+| `LastUpdateTimestamp`, `SampleAge` | Unix time of the GX poll and age of the Huawei sample used in seconds. GX poll time does not establish the age of the device's own sensor reading. |
+
+- **Grid** uses the Huawei meter pair and selects Total or PerPhase from `Hub4Mode`. It subtracts the positive grid setpoint and any battery charging above the calculated allowance including DC solar. A negative setpoint gives no extra export allowance. External ESS control, an ESS error or a missing meter pair clears this estimate.
+- **Island** uses AC-Out PV only. Estimated demand equals Huawei generation plus the signed sum of Quattro outputs. The target adds the charge budget. This calculation can continue during a meter outage. It assumes no other AC producer and ignores conversion losses.
+- **Generator** simulates an immediate zero target for PV on the same bus, even without meter data. `Backfeed` sums reverse flow on individual generator phases so forward flow on another phase cannot hide it. A disconnected PV input reports `separate-input` and has no target.
+
+Missing or inconsistent source data, an invalid required measurement or a GX poll older than five seconds clears the estimate. A failed Huawei read or more than 12 seconds without a fresh reading invalidates the limit even during a Modbus retry. Grid and island estimates require two distinct aligned samples at startup, after a fault or on a source change. New samples must match GX data within three seconds. A tighter synchronized target takes effect immediately. Increases require 30 seconds of sustained headroom. The watchdog only clears diagnostics. It cannot restore a physical inverter limit, prevent backfeed or protect an islanded installation.
+
+Run the synthetic transfer scenario offline for AC-Out and AC-In 2 respectively. These commands use no D-Bus or Modbus connection.
+
+```bash
+python3 -I -S tools/simulate_victron_shadow.py
+python3 -I -S tools/simulate_victron_shadow.py --position 2
+```

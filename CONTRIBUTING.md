@@ -26,7 +26,7 @@ things smooth.
    docker compose -f docker-compose.dev.yml down --volumes --remove-orphans
    ```
 
-Run the [offline checks](README.md#driver-coverage-and-mutation-tests) when
+Run the [offline checks](docs/development.md#driver-coverage-and-mutation-tests) when
 changing register decoding, freshness rules or Shadow Mode. Compare simulated
 decisions and energy totals against the same inputs before and after a refactor.
 Keep hardware and optional Venus imports out of offline calculation modules.
@@ -42,7 +42,7 @@ must invalidate that observation before further diagnostics.
 meter and GX data on the main thread. Neither the models nor the simulator
 should acquire the real Modbus connection.
 
-The PR workflow checks [coverage and mutations](README.md#driver-coverage-and-mutation-tests).
+The PR workflow checks [coverage and mutations](docs/development.md#driver-coverage-and-mutation-tests).
 When changing D-Bus paths, review initial types, access and the values after
 loss of communication. Keep the monitoring service free of writable ESS limits.
 
@@ -62,7 +62,7 @@ loss of communication. Keep the monitoring service free of writable ESS limits.
 - Open an issue describing the problem/feature before starting major work.
 - Reference the issue in your pull request and give a short summary of the
   solution and testing performed.
-- Update documentation (README, changelog) when behaviour or user workflows
-  change.
+- Update the [technical guides](docs/README.md) and relevant Wiki steps when
+  behavior changes. Check release labels and redact screenshots before publishing.
 
 Thanks again for helping improve the Huawei SUN2000 D-Bus driver!

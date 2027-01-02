@@ -15,7 +15,7 @@ python3 -IS tools/compare_ess_polling.py --staircase --gradient 5
 python3 -IS tools/compare_ess_polling.py --staircase --gradient 0.5
 ```
 
-For real-time controller runs use the [existing isolated Venus setup](../README.md#test-with-the-victron-venus-os-390-controller). The commands below assume the verified package tree is already present at `$lab/root`.
+For real-time controller runs use the [existing isolated Venus setup](venus-controller.md#test-with-the-victron-venus-os-390-controller). The commands below assume the verified package tree is already present at `$lab/root`.
 
 ```bash
 run_timed_ess() {
@@ -89,7 +89,7 @@ The staircase starts at 12 kW and requests 9,000, 8,950, 8,900 and 8,850 W at 0,
 
 ## Paired virtual-time sweep
 
-Each 240 s trace includes 60 s of night, 90 s of daylight and five-second requests for 9 kW, zero and 10.5 kW starting at seconds 150, 165 and 185. Each seed adds the same 0–4,999 ms phase offset to all three transitions across policies. The [synthetic RTT distribution](../README.md#smart-dongle-latency-and-emergency-priority) is shared by request type and occurrence. Each row uses 1,000 seeds. Busy time includes inventory and verification.
+Each 240 s trace includes 60 s of night, 90 s of daylight and five-second requests for 9 kW, zero and 10.5 kW starting at seconds 150, 165 and 185. Each seed adds the same 0–4,999 ms phase offset to all three transitions across policies. The [synthetic RTT distribution](smart-dongle.md#smart-dongle-latency-and-emergency-priority) is shared by request type and occurrence. Each row uses 1,000 seeds. Busy time includes inventory and verification.
 
 | Ramp | Polling | Median requests | Median channel busy | Zero verified within 3 s | Within 20 s | Median to verify |
 |---|---|---:|---:|---:|---:|---:|

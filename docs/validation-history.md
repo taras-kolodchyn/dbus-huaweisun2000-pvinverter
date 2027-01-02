@@ -1,6 +1,6 @@
 # Driver validation history through ecc988f
 
-This archive preserves the results previously reported in [PR #12](https://github.com/taras-kolodchyn/dbus-huaweisun2000-pvinverter/pull/12). Counts and scenarios refer to the named revisions. Older tests include controls that have since been removed. Simulations describe offline behavior only. See the [local checks](../README.md#driver-coverage-and-mutation-tests) for the current procedure.
+This archive preserves the results previously reported in [PR #12](https://github.com/taras-kolodchyn/dbus-huaweisun2000-pvinverter/pull/12). Counts and scenarios refer to the named revisions. Older tests include controls that have since been removed. Simulations describe offline behavior only. See the [local checks](development.md#driver-coverage-and-mutation-tests) for the current procedure.
 
 The install checks for these older revisions could return success before testing installation. The later lifecycle test requires a completion marker and checks boot and removal from `/` under `sh`.
 

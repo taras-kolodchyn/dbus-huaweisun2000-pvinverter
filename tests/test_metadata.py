@@ -48,14 +48,21 @@ def test_readme_release_download_matches_workflow_asset_name():
         "releases/download/v1.1.0/dbus-huaweisun2000-pvinverter-v1.1.0.zip"
         not in readme
     )
-    assert "rm -rf dbus-huaweisun2000-pvinverter" in readme
+    assert "rm -rf dbus-huaweisun2000-pvinverter" not in readme
+    assert "mkdir dbus-huaweisun2000-pvinverter &&" in readme
+    assert "unzip -q driver.zip &&" in readme
+    assert "bash install.sh" in readme
+    assert "/wiki/Install-on-Venus-OS" in readme
+    assert "/wiki/Update-and-remove" in readme
+    assert (repo_root / "docs" / "development.md").is_file()
+    guide = (repo_root / "docs" / "README.md").read_text()
     assert (
         "wget https://github.com/taras-kolodchyn/"
         "dbus-huaweisun2000-pvinverter/archive/refs/heads/main.zip "
         "-O dbus-huaweisun2000-pvinverter-main.zip"
-    ) in readme
-    assert "unzip dbus-huaweisun2000-pvinverter-main.zip" in readme
-    assert "unzip main.zip -d dbus-huaweisun2000-pvinverter" not in readme
+    ) in guide
+    assert "unzip dbus-huaweisun2000-pvinverter-main.zip" in guide
+    assert "unzip main.zip -d dbus-huaweisun2000-pvinverter" not in guide
 
 
 def test_venus_docker_harness_exports_version_for_editable_installs():
