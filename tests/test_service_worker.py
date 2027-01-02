@@ -1,7 +1,9 @@
 """Venus service worker behavior."""
 
 import types
+from contextlib import nullcontext
 from unittest.mock import Mock
+import pytest
 from driver_lab.bus import FakeDBus
 from driver_lab.service import (
     FakeConnectorForService,
@@ -48,7 +50,9 @@ def test_worker_delivers_meter_failure_on_main_loop_then_resumes(monkeypatch):
         def poll(self, callback):
             raise RuntimeError("GX offline")
 
-    monkeypatch.setattr(m, "VictronReader", Reader)
+    monkeypatch.setattr(
+        "dbus_huaweisun2000_pvinverter.diagnostics.VictronReader", Reader
+    )
     service = m.DbusSun2000Service(
         "test.worker",
         settings,
@@ -58,9 +62,9 @@ def test_worker_delivers_meter_failure_on_main_loop_then_resumes(monkeypatch):
         timeout_add=timer.add,
         read_executor=types.SimpleNamespace(submit=submit),
     )
-    assert service._gx_reader.snapshot is None
+    assert service.diagnostics.reader.snapshot is None
     assert [ms for ms, _ in timer.calls] == [2000, 1000, 1000]
-    service._smart_meter.poll = Mock(side_effect=TimeoutError("meter offline"))
+    service.diagnostics.meter.poll = Mock(side_effect=TimeoutError("meter offline"))
     paths = service._dbusservice.paths
     service._update()
     run_worker()
@@ -178,18 +182,25 @@ def test_main_loop_failure_releases_worker_and_logs_the_original_error(
 
     workers = []
 
-    def fail_loop(settings, modbus, identity, pool):
+    def fail_loop(settings, modbus, identity, pool, run, writer):
         workers.append(pool.submit(threading.current_thread).result(timeout=5))
         raise RuntimeError("simulated GLib failure")
 
     monkeypatch.setattr(m, "_configure_logging", lambda: None)
     monkeypatch.setattr(m, "DBusGMainLoop", lambda **kwargs: None)
-    monkeypatch.setattr(m, "HuaweiSUN2000Settings", FakeSettingsForService)
+    settings = FakeSettingsForService()
+    settings.dbus_conn = Mock()
+    monkeypatch.setattr(m, "HuaweiSUN2000Settings", lambda: settings)
+    monkeypatch.setattr(m.lifecycle, "Lifecycle", nullcontext)
     monkeypatch.setattr(
-        m, "_discover", lambda settings: (FakeConnectorForService(), {})
+        m.bootstrap,
+        "discover",
+        lambda settings, run, stack: (FakeConnectorForService(), {}),
     )
     monkeypatch.setattr(m, "_serve", fail_loop)
-    m.main()
+    with pytest.raises(SystemExit) as status:
+        m.main()
+    assert status.value.code == 1
     assert len(workers) == 1
     assert not workers[0].is_alive()
     assert "Error in main loop" in caplog.text

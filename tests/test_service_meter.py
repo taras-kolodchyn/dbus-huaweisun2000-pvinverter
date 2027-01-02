@@ -17,7 +17,9 @@ from driver_lab.service import (
 def test_indicator_service_reuses_samples_and_has_no_writable_paths(
     tmp_path, monkeypatch, shadow_mode
 ):
-    monkeypatch.setattr(m, "STATE_FILE", tmp_path / "meter.json")
+    monkeypatch.setattr(
+        "dbus_huaweisun2000_pvinverter.diagnostics.STATE_FILE", tmp_path / "meter.json"
+    )
     settings = FakeSettingsForService()
     settings.set("smart_meter", 2)
     settings.set("shadow_mode", shadow_mode)
@@ -80,7 +82,7 @@ def test_indicator_service_reuses_samples_and_has_no_writable_paths(
     assert labels[ui.paths[state + "Value"]] == "Waiting"
     assert ui.paths[total + "Value"] is None
     clock = Mock(return_value=0)
-    svc._smart_meter._clock = clock
+    svc.diagnostics.meter._clock = clock
     svc._update()
     svc._update()
     read.assert_called_once_with(37100, quantity=39, retries=1, retry_delay=0)
@@ -209,7 +211,7 @@ def test_meter_is_read_only_isolated_and_invalidated_on_disconnect():
     assert format_meter(root + "Type", 1) == "three-phase"
     assert format_meter(root + "State", "offline") == "offline"
     clock = Mock(return_value=0)
-    svc._smart_meter._clock = clock
+    svc.diagnostics.meter._clock = clock
     svc._update()
     assert paths[root + "Power"] == -350
     assert paths["/Ac/Power"] == 42

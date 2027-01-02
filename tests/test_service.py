@@ -208,10 +208,10 @@ def test_handlechangedvalue_updates_custom_name_setting():
 
 
 def test_unconfigured_host_detection():
-    assert m._is_unconfigured_host("255.255.255.255") is True
-    assert m._is_unconfigured_host("0.0.0.0") is True
-    assert m._is_unconfigured_host("") is True
-    assert m._is_unconfigured_host("192.168.1.20") is False
+    assert m.bootstrap.unconfigured("255.255.255.255") is True
+    assert m.bootstrap.unconfigured("0.0.0.0") is True
+    assert m.bootstrap.unconfigured("") is True
+    assert m.bootstrap.unconfigured("192.168.1.20") is False
 
 
 @pytest.mark.parametrize("value", [1.5, -0.5, True, float("inf")])
@@ -231,6 +231,10 @@ def test_startup_waits_for_host_and_complete_identity(monkeypatch, oneshot, dela
     stopped = []
     reads = []
     services = []
+    from unittest.mock import Mock
+
+    disconnected = Mock()
+    settings.dbus_conn = Mock()
 
     class Loop:
         def run(self):
@@ -249,6 +253,7 @@ def test_startup_waits_for_host_and_complete_identity(monkeypatch, oneshot, dela
     class Collector:
         def __init__(self, host, port, modbus_unit, power_correction_factor):
             self.host = host
+            self.invSun2000 = types.SimpleNamespace(disconnect=disconnected)
 
         def getStaticData(self, **kwargs):
             reads.append(self.host)
@@ -273,14 +278,16 @@ def test_startup_waits_for_host_and_complete_identity(monkeypatch, oneshot, dela
     else:
         monkeypatch.setenv("DBUS_HUAWEISUN2000_ONESHOT", oneshot)
     monkeypatch.setattr(m, "HuaweiSUN2000Settings", lambda: settings)
-    monkeypatch.setattr(m, "ModbusDataCollector2000Delux", Collector)
+    monkeypatch.setattr(m.bootstrap, "ModbusDataCollector2000Delux", Collector)
     monkeypatch.setattr(m, "DbusSun2000Service", lambda **kw: services.append(kw))
     monkeypatch.setattr(m, "DBusGMainLoop", lambda **kw: None)
     monkeypatch.setattr(
-        m,
+        m.lifecycle,
         "GLib",
         types.SimpleNamespace(
             MainLoop=Loop,
+            unix_signal_add=lambda priority, signum, cb: signum,
+            source_remove=Mock(),
             timeout_add=lambda ms, cb, *args: timer.append((ms, cb, args)),
         ),
     )
@@ -291,6 +298,8 @@ def test_startup_waits_for_host_and_complete_identity(monkeypatch, oneshot, dela
     m.main()
     assert stopped == ([10000] if delay is None else [10000, delay])
     assert reads == ["test.invalid", "test.invalid"]
+    disconnected.assert_called_once()
+    settings.dbus_conn.close.assert_called_once()
     (service,) = services
     assert service["serialnumber"] == "fake"
     assert service["model_id"] == 42

@@ -71,9 +71,12 @@ PLAN: Plan = {
         ),
     ),
     "victron_reader.py": ("test_victron_shadow.py", ("_requests", "poll", "_request")),
+    "history.py": ("test_history_recovery.py", ("_read", "load")),
+    "history_writer.py": ("test_history_writer.py", ("retry_delay", "_complete")),
+    "lifecycle.py": ("test_lifecycle.py", ("dispatch",)),
     "meter_energy.py": (
         "test_meter_energy.py",
-        ("balance", "decreased", "_late", "observe", "summary"),
+        ("balance", "decreased", "_late", "_restore", "observe", "summary"),
     ),
     "smart_meter.py": (
         "test_smart_meter.py",

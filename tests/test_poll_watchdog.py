@@ -14,7 +14,7 @@ def rig(tmp_path):
     worker = VirtualWorker()
     with VirtualClock().install() as clock, worker.install():
         svc, _, reads, timers = monitor(tmp_path, worker)
-        svc._smart_meter._clock = svc._probe.clock = clock.monotonic
+        svc.diagnostics.meter._clock = svc.diagnostics.probe.clock = clock.monotonic
         yield SimpleNamespace(
             service=svc,
             timers=timers,

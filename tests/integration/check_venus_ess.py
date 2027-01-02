@@ -292,9 +292,9 @@ def check_shadow(address):
         wait_for("State", "recovering")
 
         def second_poll():
-            driver._smart_meter._next_poll = 0
+            driver.diagnostics.meter._next_poll = 0
             driver._update()
-            driver._poll_victron()
+            driver.diagnostics.poll_victron()
             return False
 
         GLib.idle_add(second_poll)
@@ -441,6 +441,7 @@ def check_slow_reads(address):
     """A blocked Modbus read must not block the display on the GLib loop."""
     from dbus_huaweisun2000_pvinverter.main import DbusSun2000Service, _build_dbus_paths
     from dbus_huaweisun2000_pvinverter.meter_indicators import SERVICE_NAME
+    from dbus_huaweisun2000_pvinverter.history_writer import HistoryWriter
 
     server, panel, client = (dbus.bus.BusConnection(address) for _ in range(3))
     loop = GLib.MainLoop()
@@ -495,8 +496,10 @@ def check_slow_reads(address):
     with (
         ThreadPoolExecutor(max_workers=1) as reads_pool,
         TemporaryDirectory() as tmp,
+        HistoryWriter() as writer,
         patch(
-            "dbus_huaweisun2000_pvinverter.main.STATE_FILE", Path(tmp) / "meter.json"
+            "dbus_huaweisun2000_pvinverter.diagnostics.STATE_FILE",
+            Path(tmp) / "meter.json",
         ),
     ):
         DbusSun2000Service(
@@ -511,6 +514,7 @@ def check_slow_reads(address):
             service_factory=service,
             timeout_add=schedule,
             read_executor=reads_pool,
+            writer=writer,
         )
         worker.start()
         try:
@@ -520,6 +524,10 @@ def check_slow_reads(address):
 
             today = item("/GenericInput/5/Settings/PrimaryLabel")
             assert today.GetValue() == "Сьогодні"
+            state = item("/Diagnostics/Storage/State", SERVICE)
+            assert state.GetValue() == "idle"
+            assert state.SetValue("busy") != 0
+            assert item("/Diagnostics/Storage/Failures", SERVICE).GetValue() == 0
             GLib.idle_add(timers[0][1])
             assert pv_started.wait(2)
             assert today.GetValue(timeout=1) == "Сьогодні"
@@ -532,6 +540,9 @@ def check_slow_reads(address):
             meter_release.set()
             assert finished.wait(2)
             assert item("/GenericInput/11/Value").GetValue() == -350
+            assert writer.flush(2)
+            primary = Path(tmp) / "meter.json"
+            assert primary.read_bytes() == (Path(tmp) / "meter.json.bak").read_bytes()
             assert [op for op, _ in reads] == ["pv", "meter"]
             assert reads[0][1] == reads[1][1] != worker.ident
             assert len(timers) == 2 and timers[1][2] == worker.ident

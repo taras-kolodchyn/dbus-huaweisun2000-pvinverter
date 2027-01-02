@@ -23,6 +23,7 @@ run_venus_test tools/simulate_dbus_power_limit.py --available-watts 14000 --grad
 run_venus_test tools/simulate_dbus_power_limit.py --ceiling-watts 11000 --retained-limit
 run_venus_test tests/integration/check_smart_dongle.py
 run_venus_test tests/integration/check_venus_ess.py
+run_venus_test -I tests/integration/check_history_lifecycle.py
 ```
 
 Each `--request SECOND WATTS` sends one `SetValue` call before that simulated second's poll. Second 0 is reserved for the initial sample. Supply at most one call per second. The default requests 9,000 W at seconds 1 and 6. The CSV comes from D-Bus reads on the client connection.
@@ -42,6 +43,8 @@ Each `--request SECOND WATTS` sends one `SetValue` call before that simulated se
 - With `--retained-limit` the model ignores timer expiry. The third example confirms 11,000 W at second 64. Adding `--release-margin 0` delays confirmation to second 67, one second late.
 
 The integration check covers D-Bus change signals, zero and repeated requests, invalid input, expiry, link loss, recovery and refusal. It also checks read-only Shadow Mode, capture and replay, GX language changes, the daily meter panel and slow polling. Expected warnings come from simulated polling failures.
+
+The [history and lifecycle check](../tests/integration/check_history_lifecycle.py) runs real GLib timers with a synthetic bus and inverter in a temporary directory. It delays the writer by 0.1, 1, 5 and 60 seconds. During the longest delay it also stalls a PV read for 15 seconds and checks that the watchdog clears stale values before either operation finishes. Each scenario sends SIGTERM to the test process itself and compares the saved file with its mirror. The reported lag measures the excess delay of a separate 100 ms heartbeat.
 
 ## Test with the Victron Venus OS 3.90 controller
 

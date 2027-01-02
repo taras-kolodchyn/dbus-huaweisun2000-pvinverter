@@ -4,13 +4,13 @@ from __future__ import annotations
 
 import json
 import logging
-import os
 from dataclasses import dataclass
 from datetime import date, datetime
 from pathlib import Path
-from tempfile import NamedTemporaryFile
 from typing import Any
 
+from .history import HistoryFile
+from .history_writer import HistoryWriter
 from .health_alarms import Alerts, describe
 from .string_health import (
     MAX_GAP,
@@ -80,6 +80,7 @@ class Monitor:
         source: str,
         zone: Any = None,
         path: Path | None = None,
+        writer: HistoryWriter | None = None,
         language: str | None = None,
     ) -> None:
         self.groups = groups(profile)
@@ -88,61 +89,45 @@ class Monitor:
         self.language = language
         self.identity = [source, str(zone), profile]
         self.path = path
+        self._history = HistoryFile(path, "inverter diagnostics history", writer)
         self.days: list[Row] = []
         self.events: list[list[Any]] = []
         self.active: list[str] = []
-        self._saved: float | None = None
+        self._submitted: float | None = None
         self._previous: dict[int, Evidence] = {}
         self._last_iso: tuple[float, float] | None = None
         self._last_wall: float | None = None
         self._last_stamp: float | None = None
         self._states: dict[int, tuple[str, float | None]] = {}
-        self._load()
+        self._history.load(self._restore)
 
-    def _load(self) -> None:
-        if self.path is None:
-            return
-        try:
-            saved = json.loads(self.path.read_text())
-            if saved["id"] != self.identity or saved["version"] != 1:
-                return
-            days, events, active = saved["days"], saved["events"], saved["active"]
-            if not valid_history(days, events, active):
-                raise ValueError("invalid history")
-            self.days, self.events, self.active = days, events, active
-        except FileNotFoundError:
-            pass
-        except (OSError, KeyError, TypeError, ValueError, OverflowError) as exc:
-            LOG.warning("Ignoring unreadable inverter diagnostics history: %s", exc)
+    def _restore(self, saved: Row) -> bool:
+        if saved["id"] != self.identity:
+            return False
+        days, events, active = saved["days"], saved["events"], saved["active"]
+        if not valid_history(days, events, active):
+            raise ValueError("invalid history")
+        self.days, self.events, self.active = days, events, active
+        return True
 
     def _save(self, now: float, changed: bool) -> None:
         if self.path is None or (
-            not changed and self._saved is not None and 0 <= now - self._saved < 300
+            not changed
+            and not self._history.dirty
+            and self._submitted is not None
+            and 0 <= now - self._submitted < 300
         ):
             return
-        self._saved = now
-        tmp_path = None
-        try:
-            with NamedTemporaryFile("w", dir=self.path.parent, delete=False) as f:
-                tmp_path = Path(f.name)
-                json.dump(
-                    dict(
-                        version=1,
-                        id=self.identity,
-                        days=self.days,
-                        events=self.events,
-                        active=self.active,
-                    ),
-                    f,
-                    allow_nan=False,
-                )
-                f.flush()
-                os.fsync(f.fileno())
-            tmp_path.replace(self.path)
-        except OSError as exc:
-            LOG.warning("Cannot save inverter diagnostics: %s", exc)
-            if tmp_path:
-                tmp_path.unlink(missing_ok=True)
+        self._history.save(
+            dict(
+                version=1,
+                id=self.identity,
+                days=self.days,
+                events=self.events,
+                active=self.active,
+            )
+        )
+        self._submitted = now
 
     def _reset(self) -> None:
         self._previous.clear()
@@ -291,7 +276,9 @@ class Monitor:
         return row
 
 
-def configured(settings: Any, serial: str) -> Monitor | None:
+def configured(
+    settings: Any, serial: str, *, writer: HistoryWriter | None = None
+) -> Monitor | None:
     """An absent or malformed opt-in file must leave ordinary polling intact."""
     try:
         profile = json.loads(CONFIG.read_text())
@@ -304,7 +291,11 @@ def configured(settings: Any, serial: str) -> Monitor | None:
         )
         source = f"{device}/{settings.get('modbus_unit')}"
         return Monitor(
-            profile, zone=zone, source=source, path=HISTORY if device else None
+            profile,
+            zone=zone,
+            source=source,
+            path=HISTORY if device else None,
+            writer=writer,
         )
     except FileNotFoundError:
         return None

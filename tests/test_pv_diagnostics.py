@@ -271,6 +271,9 @@ def test_truncated_history_cannot_restore_a_spurious_temperature_peak(tmp_path):
     p = tmp_path / "log.json"
     monitor(p).update(reading(1, temp=63), NOON)
     saved = json.loads(p.read_text())
+    # Exercise the v1 domain validator in the absence of a usable mirror.
+    saved.pop("crc32")
+    (tmp_path / "log.json.bak").unlink()
     for broken in (
         False,
         [dict(date="2026-02-01", max=600, stats={})],
@@ -307,11 +310,13 @@ def test_transaction_failure_does_not_overwrite_previous_history(tmp_path, monke
     def full(_):
         raise OSError("disk full")
 
-    monkeypatch.setattr(module().os, "fsync", full)
+    monkeypatch.setattr("os.fsync", full)
     row = monitor(p).update(reading(1, temp=55), NOON + 1)
     assert row["Health/TemperatureMaxToday"] == 55
     assert p.read_bytes() == before
-    assert list(tmp_path.iterdir()) == [p]
+    backup = tmp_path / "log.json.bak"
+    assert backup.read_bytes() == before
+    assert set(tmp_path.iterdir()) == {p, backup}
 
 
 def test_profile_requires_group_layout():

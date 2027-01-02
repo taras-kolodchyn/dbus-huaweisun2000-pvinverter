@@ -11,6 +11,8 @@
 - `service/` - run scripts used by the Venus OS init system
 - `docs/` - technical guides for this version of the driver
 
+`main.py` assembles the service and owns cleanup order. `bootstrap.py` handles discovery, `lifecycle.py` tracks GLib timers, worker replies and signals, and `diagnostics.py` publishes optional monitoring data. The [history layer](history-storage.md) separates file validation and replacement from background scheduling.
+
 ## Local workflow
 
 1. Install tooling and dependencies:
@@ -77,11 +79,13 @@ HUAWEI_STRESS=1 python3.12 -m pytest -q tests/test_power_properties.py tests/tes
 
 Hypothesis stores failures locally in `.hypothesis/` and prints reproduction data. Preserve a minimized failure as a regression test. The examples exercise software models and simulated devices. Physical inverter timing and recovery require separate validation.
 
-The [mutation plan](../tools/mutate_driver.py) changes individual comparisons, boolean conditions, signs and arithmetic operators. It covers block reads, polling and expiry, D-Bus publication, meter energy, Shadow estimates, GX matching and power limits. It checks each original test module before changing one operator at a time in a temporary copy. A failing test names the detected change in `killed_by`. A broken baseline, collection failure, skip or timeout invalidates the run. Unreviewed survivors cause a nonzero exit. Reviewed equivalents remain in the raw survivor count. The score describes only the selected mutations and cannot establish device safety.
+The [mutation plan](../tools/mutate_driver.py) changes individual comparisons, boolean conditions, signs and arithmetic operators. It covers block reads, polling and expiry, D-Bus publication, meter energy, history validation, write retries, GLib callbacks, Shadow estimates, GX matching and power limits. It checks each original test module before changing one operator at a time in a temporary copy. A failing test names the detected change in `killed_by`. A broken baseline, collection failure, skip or timeout invalidates the run. Unreviewed survivors cause a nonzero exit. Reviewed equivalents remain in the raw survivor count. The score describes only the selected mutations and cannot establish device safety.
 
 [Watchdog tests](../tests/test_poll_watchdog.py) advance a virtual clock by 15, 30, 60 and 300 seconds during each of the PV, meter and readiness reads. The [private Venus check](venus-controller.md#test-acpowerlimit-on-a-private-d-bus) also stalls a worker past the deadline under GLib and reads the offline values from a separate D-Bus connection before releasing the worker.
 
 The [combined failure tests](../tests/test_watchdog_properties.py) vary the age of the previous PV sample, the worker delay, timer ordering and D-Bus availability. Each sequence contains up to five failed polls followed by recovery. The extended run uses 1,500 examples. The [shared test adapters](../tests/driver_lab/) provide synthetic measurements, a Modbus client, a D-Bus registry, a virtual clock and a controllable worker. The Venus adapter restores platform imports after loading the service. Import isolation is checked in fresh Python processes in both collection orders.
+
+The [recovery tests](../tests/test_history_recovery.py) interrupt a child process before each rename. The [writer tests](../tests/test_history_writer.py) simulate full and read-only storage, pending updates, retry scheduling and shutdown. The [lifecycle tests](../tests/test_lifecycle.py) cover startup, termination during a read and callback exceptions. For a wall-clock check with GLib and disk delays up to 60 seconds, use the [isolated Venus container](venus-controller.md#test-acpowerlimit-on-a-private-d-bus).
 
 ## Offline monitoring soak
 

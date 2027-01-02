@@ -5,7 +5,9 @@ from .bus import FakeDBus
 from .service import FakeSettingsForService, SpyTimeout, m
 
 
-def monitor(tmp_path, worker=None, *, interval=1000, health=True):
+def monitor(
+    tmp_path, worker=None, *, interval=1000, health=True, writer=None, post=None
+):
 
     settings = FakeSettingsForService()
     settings.values.update(
@@ -45,10 +47,15 @@ def monitor(tmp_path, worker=None, *, interval=1000, health=True):
         device,
         timeout_add=timer.add,
         read_executor=worker,
+        post=post,
+        writer=writer,
         service_factory=FakeDBus,
         monitor=(
             m.pv_diagnostics.Monitor(
-                {"alarms": True}, source="offline", path=tmp_path / "health.json"
+                {"alarms": True},
+                source="offline",
+                path=tmp_path / "health.json",
+                writer=writer,
             )
             if health
             else None

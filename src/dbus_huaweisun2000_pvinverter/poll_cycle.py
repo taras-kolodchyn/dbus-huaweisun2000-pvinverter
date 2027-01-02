@@ -72,6 +72,7 @@ class PollCoordinator:
         on_meter: Callable[[PVObservation, Row | None, bool], None],
         on_probe: Callable[[Row | None], None],
         on_expire: Callable[[Invalidation], None],
+        post: Callable[[Callable[[], None]], None] | None = None,
     ) -> None:
         self.connector = connector
         self.publisher = publisher
@@ -84,6 +85,7 @@ class PollCoordinator:
         self.on_meter = on_meter
         self.on_probe = on_probe
         self.on_expire = on_expire
+        self._post = post
         self._watch = PollWatchdog()
         self._pending: Invalidation | None = None
         self._ticket: object | None = None
@@ -171,7 +173,11 @@ class PollCoordinator:
             return
         self._ticket = object()
         deliver = partial(self._deliver, self._ticket, complete)
-        future.add_done_callback(lambda done: GLib.idle_add(deliver, done.result))
+        post = self._post
+        if post is None:
+            future.add_done_callback(lambda done: GLib.idle_add(deliver, done.result))
+        else:
+            future.add_done_callback(lambda done: post(partial(deliver, done.result)))
 
     def update(self) -> bool:
         start = time.monotonic()

@@ -210,3 +210,59 @@ def test_first_sample_midnight_grace_includes_exactly_two_minutes(clock, partial
 def test_balance_requires_both_counters():
     assert Reading(None, 1).balance is None
     assert Reading(1, None).balance is None
+
+
+def test_transient_midnight_io_failure_keeps_first_point_after_restart(
+    tmp_path, monkeypatch
+):
+    path = tmp_path / "meter.json"
+    energy = MeterEnergy(path, zone=UTC)
+    energy.observe(sample("2027-01-01", 100, 20))
+    with monkeypatch.context() as patch:
+        patch.setattr("os.fsync", Mock(side_effect=OSError("temporary failure")))
+        energy.observe(sample("2027-01-02T00:00:01", 120, 24))
+    energy.observe(sample("2027-01-02T08:00", 128, 26))
+    restored = MeterEnergy(path, zone=UTC)
+    restored.observe(sample("2027-01-02T08:00:01", 128, 26))
+    assert restored.reading() == Reading(8, 2)
+    assert restored.reading().balance == 6
+
+
+@pytest.mark.parametrize("damage", ["missing", "truncated", "counter"])
+def test_mirror_recovers_today_only_for_same_source(tmp_path, damage):
+    path = tmp_path / "meter.json"
+    energy = MeterEnergy(path, zone=UTC, source="one")
+    energy.observe(sample("2027-01-01", 100, 20))
+    if damage == "missing":
+        path.unlink()
+    elif damage == "truncated":
+        path.write_text('{"version":')
+    else:
+        data = json.loads(path.read_text())
+        data["days"][0][1] = 9000
+        path.write_text(json.dumps(data))
+    observation = sample("2027-01-01T08:00", 108, 22)
+    restored = MeterEnergy(path, zone=UTC, source="one")
+    restored.observe(observation)
+    assert restored.reading() == Reading(8, 2)
+    other = MeterEnergy(path, zone=UTC, source="two")
+    other.observe(observation)
+    assert other.reading() == Reading(0, 0, True)
+
+
+@pytest.mark.parametrize("size,accepted", [(370, True), (371, False)])
+def test_history_retention_bound_includes_exact_limit_and_zero_opening(
+    tmp_path, size, accepted
+):
+    path = tmp_path / "history"
+    rows = [[1704067200 + i * 86400, i, 0] for i in range(size)]
+    path.write_text(json.dumps(dict(version=1, period=1, source="A", days=rows)))
+    energy = MeterEnergy(path, source="A", zone=UTC)
+    assert energy.period == int(accepted)
+
+
+@pytest.mark.parametrize("rows", [{}, [[1798761600, 1.5, 1]], [[1798761600, True, 2]]])
+def test_openings_must_be_a_list_of_integer_counters(tmp_path, rows):
+    path = tmp_path / "history"
+    path.write_text(json.dumps(dict(version=1, period=1, source="A", days=rows)))
+    assert MeterEnergy(path, source="A", zone=UTC).period == 0

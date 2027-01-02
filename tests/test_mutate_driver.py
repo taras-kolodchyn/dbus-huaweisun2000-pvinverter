@@ -103,6 +103,9 @@ def test_campaign_covers_all_critical_paths_and_has_distinct_mutations():
         "shadow_coordinator.py",
         "victron_shadow.py",
         "meter_energy.py",
+        "history.py",
+        "history_writer.py",
+        "lifecycle.py",
     } <= lab.PLAN.keys()
     for name, (_, functions) in lab.PLAN.items():
         variants = lab.mutations((package / name).read_text(), functions)

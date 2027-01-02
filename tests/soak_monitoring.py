@@ -95,7 +95,7 @@ class Soak:
         svc, device, self.reads, self.timer = monitor(
             path, worker, interval=2000, health=False
         )
-        svc._smart_meter._clock = svc._probe.clock = clock.monotonic
+        svc.diagnostics.meter._clock = svc.diagnostics.probe.clock = clock.monotonic
         self.bus = svc._dbusservice
         self.session = Session(device.getData, self.stall)
         device.getData = self.session.read

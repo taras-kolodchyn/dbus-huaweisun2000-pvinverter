@@ -41,7 +41,7 @@ def platform_modules():
     }
     # Only the modules bound to these platform adapters must be reloaded.
     # Preserve identities of unrelated dependencies and the package entry point.
-    names = ("main", "settings", "poll_cycle")
+    names = ("main", "settings", "poll_cycle", "lifecycle")
     scoped = [f"{package.__name__}.{name}" for name in names]
     saved = {k: sys.modules[k] for k in [*platform, *scoped] if k in sys.modules}
     attrs = {k: vars(package)[k] for k in names if k in vars(package)}

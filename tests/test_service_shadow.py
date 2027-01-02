@@ -3,6 +3,8 @@
 import types
 import pytest
 from unittest.mock import Mock
+from dbus_huaweisun2000_pvinverter import victron_shadow
+from dbus_huaweisun2000_pvinverter.shadow_coordinator import ShadowCoordinator
 from driver_lab.bus import FakeDBus
 from driver_lab.service import (
     FakeConnectorForService,
@@ -48,7 +50,7 @@ def test_shadow_only_consumes_existing_reads_and_never_advertises_control():
     assert paths[panel + "MaxPower"] is None
     assert not any(k.startswith("/Diagnostics/PowerReadiness/") for k in paths)
     clock = Mock(return_value=0)
-    svc._smart_meter._clock = clock
+    svc.diagnostics.meter._clock = clock
     svc._update()
     assert paths[root + "State"] == "active"
     assert paths[panel + "MaxPower"] == 30000
@@ -92,13 +94,13 @@ def test_precise_gx_time_stays_bound_to_the_poll(monkeypatch):
 
     bus = FakeDBus("test.service")
     reader = types.SimpleNamespace(snapshot=None)
-    shadow = m.ShadowCoordinator(bus, reader, lambda: 2, Mock())
+    shadow = ShadowCoordinator(bus, reader, lambda: 2, Mock())
     clock = types.SimpleNamespace(
         monotonic=Mock(side_effect=[22, 23, 24, 30]),
         time=Mock(side_effect=[1022, 1024.1]),
     )
     monkeypatch.setattr(shadow_coordinator, "time", clock)
-    root = m.victron_shadow.ROOT
+    root = victron_shadow.ROOT
     for poll, expected in [
         (21.25, 1021.25),
         (21.25, 1021.25),
@@ -153,14 +155,16 @@ def test_shadow_failure_leaves_pv_and_meter_polling_intact():
         timeout_add=SpyTimeout().add,
     )
     paths = svc._dbusservice.paths = FaultyPaths(svc._dbusservice.paths)
-    svc._smart_meter.poll = Mock(return_value={"State": "online", "Power": 700})
-    svc._shadow.model.update = Mock(
+    svc.diagnostics.meter.poll = Mock(return_value={"State": "online", "Power": 700})
+    svc.diagnostics.shadow.model.update = Mock(
         return_value={"State": "active", "Total/Limit": 100}
     )
     svc._update()
     assert paths["/Diagnostics/Shadow/State"] == "error"
     assert paths["/Diagnostics/Shadow/Total/Limit"] is None
-    svc._shadow.model.update.side_effect = ValueError("test calculation error")
+    svc.diagnostics.shadow.model.update.side_effect = ValueError(
+        "test calculation error"
+    )
     svc._update()
     assert paths["/Diagnostics/Shadow/State"] == "error"
     connector.power_sample_valid = False
@@ -270,11 +274,13 @@ def test_shadow_error_and_lost_gx_do_not_block_the_next_cycle():
         service_factory=FakeDBus,
         timeout_add=timer.add,
     )
-    svc._smart_meter.poll = Mock(return_value={"State": "online", "Power": 150})
-    svc._probe.poll = Mock(side_effect=TimeoutError("busy"))
-    svc._shadow.victron.observe = Mock(side_effect=ValueError("invalid pair"))
-    svc._shadow._publish_shadow = Mock(side_effect=RuntimeError("busy bus"))
-    svc._indicators = types.SimpleNamespace(
+    svc.diagnostics.meter.poll = Mock(return_value={"State": "online", "Power": 150})
+    svc.diagnostics.probe.poll = Mock(side_effect=TimeoutError("busy"))
+    svc.diagnostics.shadow.victron.observe = Mock(
+        side_effect=ValueError("invalid pair")
+    )
+    svc.diagnostics.shadow._publish_shadow = Mock(side_effect=RuntimeError("busy bus"))
+    svc.diagnostics.indicators = types.SimpleNamespace(
         publish=Mock(side_effect=RuntimeError("busy"))
     )
     svc._update()
@@ -283,10 +289,12 @@ def test_shadow_error_and_lost_gx_do_not_block_the_next_cycle():
     assert paths["/Diagnostics/SmartMeter/Power"] == 150
     assert paths["/Diagnostics/PowerControl/PowerControl"] == 0
     assert timer.called == 2
-    svc._shadow.victron.evaluate = Mock(side_effect=ValueError("missing values"))
-    svc._shadow.refresh()
-    assert paths[m.victron_shadow.ROOT + "State"] == "error"
-    assert paths[m.victron_shadow.ROOT + "Limit"] is None
+    svc.diagnostics.shadow.victron.evaluate = Mock(
+        side_effect=ValueError("missing values")
+    )
+    svc.diagnostics.shadow.refresh()
+    assert paths[victron_shadow.ROOT + "State"] == "error"
+    assert paths[victron_shadow.ROOT + "Limit"] is None
     svc._update()
     assert paths["/Diagnostics/SuccessCount"] == 2
     assert timer.called == 3
@@ -302,10 +310,10 @@ def test_failed_victron_publication_invalidates_panel_limit_before_recovery():
                 raise RuntimeError("flush failed")
 
     svc, _ = build_service()
-    assert svc._poll_victron() is False
+    assert svc.diagnostics.poll_victron() is False
     bus = InterruptedService("test.shadow")
     panel = []
-    shadow = m.ShadowCoordinator(bus, None, lambda: 1, panel.append)
+    shadow = ShadowCoordinator(bus, None, lambda: 1, panel.append)
     assert shadow.poll() is False
     shadow.victron = Mock()
     shadow.victron.evaluate.return_value = dict(State="ready", Limit=2500)
@@ -348,7 +356,7 @@ def test_health_paths_are_read_only_and_invalidated_when_modbus_disconnects(tmp_
         if k.startswith(("/Diagnostics/Strings/", "/Diagnostics/Health/"))
     )
     assert "/Ac/PowerLimit" not in p
-    svc._on_gui_language("en")
+    svc.diagnostics.on_gui_language("en")
     svc._update()
     assert "insulation" in p["/Diagnostics/Health/Message"].lower()
     c.getData = lambda: None
@@ -398,7 +406,7 @@ def test_future_or_expired_gx_values_never_acquire_a_new_timestamp(monkeypatch):
 
     bus = FakeDBus("test.gx")
     reader = types.SimpleNamespace(snapshot=(100, {}))
-    shadow = m.ShadowCoordinator(bus, reader, lambda: 1, Mock())
+    shadow = ShadowCoordinator(bus, reader, lambda: 1, Mock())
     now = 100
     monkeypatch.setattr(
         shadow_coordinator,
@@ -412,4 +420,4 @@ def test_future_or_expired_gx_values_never_acquire_a_new_timestamp(monkeypatch):
         (105.01, None),
     ]:
         shadow.refresh()
-        assert bus.paths[m.victron_shadow.ROOT + "GxTimestamp"] == expected
+        assert bus.paths[victron_shadow.ROOT + "GxTimestamp"] == expected

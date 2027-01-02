@@ -52,7 +52,9 @@ def test_failed_cycles_are_counted_once_and_publish_on_bus_recovery(
         worker.install(),
     ):
         service, device, reads, timer = monitor(Path(tmp), worker, health=False)
-        service._smart_meter._clock = service._probe.clock = clock.monotonic
+        service.diagnostics.meter._clock = service.diagnostics.probe.clock = (
+            clock.monotonic
+        )
         bus = service._dbusservice
         tick = timer.calls[0][1]
         good = device.getData

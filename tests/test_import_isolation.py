@@ -31,7 +31,8 @@ platform = {key: ModuleType(key) for key in ("gi", "vedbus", "dbus")}
 sys.modules.update(platform)
 before = sys.path.copy()
 entry = package.main
-scoped = [package.__name__ + "." + name for name in ("main", "settings", "poll_cycle")]
+names = ("main", "settings", "poll_cycle", "lifecycle")
+scoped = [package.__name__ + "." + name for name in names]
 saved = {key: sys.modules.get(key) for key in scoped}
 for name in sys.argv[1:]:
     importlib.import_module(name)

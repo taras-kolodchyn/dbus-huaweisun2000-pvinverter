@@ -2,6 +2,7 @@
 
 from pathlib import Path
 from driver_lab.monitoring import monitor
+from dbus_huaweisun2000_pvinverter.history_writer import HistoryWriter
 
 import pytest
 
@@ -18,13 +19,14 @@ def schema(service):
 
 
 def test_paths_initial_types_and_access_match_published_monitoring_contract(tmp_path):
-    service, _, _, _ = monitor(tmp_path)
-    assert schema(service) == CONTRACT.read_text().splitlines()
+    with HistoryWriter() as writer:
+        service, _, _, _ = monitor(tmp_path, writer=writer)
+        assert schema(service) == CONTRACT.read_text().splitlines()
 
 
 def test_monitoring_order_throttling_and_invalidation(tmp_path):
     service, device, reads, timer = monitor(tmp_path)
-    service._smart_meter._clock = service._probe.clock = lambda: 100
+    service.diagnostics.meter._clock = service.diagnostics.probe.clock = lambda: 100
     paths = service._dbusservice.paths
     for _ in range(2):
         assert timer.func() is False
