@@ -9,7 +9,7 @@
 - `ci/` - coverage thresholds and comparison against the previous commit
 - `tools/` - offline analysis and simulation utilities
 - `service/` - run scripts used by the Venus OS init system
-- `img/` - screenshots bundled with releases
+- `docs/` - technical guides for this version of the driver
 
 ## Local workflow
 
