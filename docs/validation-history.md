@@ -171,9 +171,9 @@ CI, lint and diff checks passed. CodeQL and Python 3.12.16 checks started at 421
 |9b654cd|849|Placement, stale inputs, load loss, phase margins, 2k seeds. 32 runs (14 pairs, four unloaded) hit 30 kW at 58 s|
 |4683ca5|764|Load loss, stale/conflicting data, 60 s retries, 7,500 ticks, five timers. 22 fallbacks at 58 s. No limit calls in monitoring|
 |18b7a9a|685|Private bus, three Quattros, PID, balance, SOC, read-only feedback, 58 s fallback|
-|92d5706|674|Seven Dongle checks and [ten controller runs](https://github.com/taras-kolodchyn/dbus-huaweisun2000-pvinverter/pull/12#victron-solar-inverter-controller-compatibility)|
+|92d5706|674|Seven Dongle checks and [ten controller runs](https://github.com/taras-kolodchyn/dbus-huaweisun2000-pvinverter/pull/12#issue-7343137504) under “Victron solar inverter controller compatibility”|
 |a592fce|658|64 CSV cases matched on both versions, identical 90-row and day JSON|
-|f09a9bf|635|Seven Dongle checks, PyModbus 2.5.3, D-Bus, shell, [probe and capture](https://github.com/taras-kolodchyn/dbus-huaweisun2000-pvinverter/pull/12#huawei-readiness-and-24-hour-capture-on-cerbo-gx)|
+|f09a9bf|635|Seven Dongle checks, PyModbus 2.5.3, D-Bus, shell, [probe and capture](https://github.com/taras-kolodchyn/dbus-huaweisun2000-pvinverter/pull/12#issue-7343137504) under “Huawei readiness and 24-hour capture on Cerbo GX”|
 |6b38a4a|598|PyModbus, D-Bus, MPPT pair, BMS, VE.Bus, 11,950 W at zero flow/50 W target, read-only paths, disconnect, one FC03/pair|
 |ea8c8e4|560|PyModbus, 12 home summaries, 34,560 minute samples, both modes|
 |ca07735|538|PyModbus, seven Dongle checks, D-Bus. 1,200 deadlines met, five timers, two expiry models, 1–5 s reads, 3–5 s confirmations|

@@ -147,7 +147,7 @@ The quick model uses synthetic five-second proposals, an assumed 90 s timer, a t
 
 ### Replay a house window with stock hub4control
 
-Use the verified beta22 runtime and offline container options from the controller check above. Mount only the saved input file and, if needed, a saved trial directory read-only. The example expects the verified runtime in `$lab/root` and a saved capture in `$PWD/day.jsonl.gz`.
+Use the verified beta22 runtime and offline container options from the [controller lab setup](venus-controller.md#test-with-the-victron-venus-os-390-controller). Mount only the saved input file and, if needed, a saved trial directory read-only. The example expects the verified runtime in `$lab/root` and a saved capture in `$PWD/day.jsonl.gz`.
 
 ```bash
 docker run --rm --pull=never --platform linux/amd64 --network none \

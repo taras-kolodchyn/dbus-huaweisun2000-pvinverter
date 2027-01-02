@@ -15,7 +15,7 @@ Use **[v1.2.1](https://github.com/taras-kolodchyn/dbus-huaweisun2000-pvinverter/
 > **[v2.0 is in development](https://github.com/taras-kolodchyn/dbus-huaweisun2000-pvinverter/wiki/Driver-versions)** on `main`. It will support **Cerbo GX only, with Venus OS v3.90 or later**.
 > Earlier Venus OS versions and other GX devices will be unsupported.
 
-**[Wiki · Illustrated setup guide](https://github.com/taras-kolodchyn/dbus-huaweisun2000-pvinverter/wiki)** · [Download latest stable ZIP](https://github.com/taras-kolodchyn/dbus-huaweisun2000-pvinverter/releases/latest/download/dbus-huaweisun2000-pvinverter.zip) · [Troubleshooting](https://github.com/taras-kolodchyn/dbus-huaweisun2000-pvinverter/wiki/Troubleshooting)
+**[Illustrated guide](https://taras-kolodchyn.github.io/dbus-huaweisun2000-pvinverter/)** · [Wiki](https://github.com/taras-kolodchyn/dbus-huaweisun2000-pvinverter/wiki) · [Download latest stable ZIP](https://github.com/taras-kolodchyn/dbus-huaweisun2000-pvinverter/releases/latest/download/dbus-huaweisun2000-pvinverter.zip) · [Troubleshooting](https://github.com/taras-kolodchyn/dbus-huaweisun2000-pvinverter/wiki/Troubleshooting)
 
 ![Cerbo GX showing Huawei SUN2000 at 545 W, three AC phases and AC input 2](https://raw.githubusercontent.com/wiki/taras-kolodchyn/dbus-huaweisun2000-pvinverter/assets/gx-position.png)
 

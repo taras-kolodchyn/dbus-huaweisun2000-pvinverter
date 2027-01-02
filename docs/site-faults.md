@@ -81,7 +81,7 @@ The generator still sees an initial 8 kW reverse peak in the last example. A zer
 
 ### Source transfers with the stock controller
 
-[check_venus_recovery.py](../tests/integration/check_venus_recovery.py) uses the same pinned beta22 lab as the controller check above. With the verified local root and isolated Docker options from `run_pv_controller`, replace the script name with `tests/integration/check_venus_recovery.py`. Run once with `--mode 1` and once with `--mode 2`.
+[check_venus_recovery.py](../tests/integration/check_venus_recovery.py) uses the [pinned beta22 controller lab](venus-controller.md#test-with-the-victron-venus-os-390-controller). With the verified local root and isolated Docker options from `run_pv_controller`, replace the script name with `tests/integration/check_venus_recovery.py`. Run once with `--mode 1` and once with `--mode 2`.
 
 The 60 s test verifies the sender PID of real hub4control calls on private D-Bus. It injects synthetic AC-Out telemetry, with grid on input 2, islanding at 12 s, a simulated controller interruption at 15 s, loss of BMS at 18 s, generator at 20 s, contradictory inputs at 27 s and grid return at 30 s. The interruption exercises loss of state and readback in the model. The Victron executable stays running. The fixture checks command arbitration and readback, without simulating electrical stability or opening a Modbus connection.
 
@@ -127,7 +127,7 @@ python3 -IS tools/simulate_grid_return.py --trace > traces.json
 python3 -IS tools/simulate_grid_return.py --full-shed > matched-step.json
 ```
 
-For actual controller calls, use the isolated `run_pv_controller` helper above with the script name changed to [check_dynamic_return.py](../tests/integration/check_dynamic_return.py). This runs the pinned beta22 controller with paired loopback Modbus sockets. Choose `--priority mppt`, `ac` or `adaptive` and `--soc 85` or `100`. The adaptive policy defaults to MPPT priority. When measured AC and available DC generation together exceed load plus charge capacity, it lets DC solar yield during the AC ramp while still reserving the MPPT share of the next charge budget. The fixed AC policy gives rectified Huawei power first use of that budget. The model never sends an MPPT command to a device.
+For actual controller calls, use the isolated [`run_pv_controller` helper](venus-controller.md#test-with-the-victron-venus-os-390-controller) with the script name changed to [check_dynamic_return.py](../tests/integration/check_dynamic_return.py). This runs the pinned beta22 controller with paired loopback Modbus sockets. Choose `--priority mppt`, `ac` or `adaptive` and `--soc 85` or `100`. The adaptive policy defaults to MPPT priority. When measured AC and available DC generation together exceed load plus charge capacity, it lets DC solar yield during the AC ramp while still reserving the MPPT share of the next charge budget. The fixed AC policy gives rectified Huawei power first use of that budget. The model never sends an MPPT command to a device.
 
 ```bash
 for mode in 1 2; do
