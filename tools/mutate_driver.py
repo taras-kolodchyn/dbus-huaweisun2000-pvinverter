@@ -27,11 +27,58 @@ PLAN: Plan = {
     ),
     "polling.py": ("test_service.py", ("idle_sample", "mode")),
     "main.py": ("test_service.py", ("_handlechangedvalue",)),
-    "poll_cycle.py": ("test_service.py", ("probe_rating",)),
-    "smart_meter.py": ("test_smart_meter.py", ("decode_meter", "poll")),
-    "power_shadow.py": ("test_power_shadow.py", ("_fresh", "meter_only", "pv_problem")),
+    "poll_cycle.py": (
+        "test_poll_watchdog.py",
+        ("probe_rating", "_expired", "watchdog", "_deliver", "update", "_finish_meter"),
+    ),
+    "block_reader.py": (
+        "test_connector_modbus.py",
+        (
+            "string_timestamp",
+            "_read_live_batch_values",
+            "_read_range_group",
+            "_build_group_read_kwargs",
+            "device_status",
+        ),
+    ),
+    "publication.py": ("test_service.py", ("publish", "health")),
+    "shadow_coordinator.py": ("test_service.py", ("_estimate", "observe", "refresh")),
+    "victron_shadow.py": (
+        "test_victron_shadow.py",
+        (
+            "_blocker",
+            "_gx",
+            "_meter_clock",
+            "_limit",
+            "evaluate",
+            "_check_context",
+            "_match",
+        ),
+    ),
+    "shadow_targets.py": (
+        "test_victron_shadow.py",
+        (
+            "ess_mode",
+            "charge_budget",
+            "remaining",
+            "source_matches",
+            "grid_target",
+            "source_target",
+        ),
+    ),
+    "victron_reader.py": ("test_victron_shadow.py", ("_requests", "poll", "_request")),
+    "meter_energy.py": (
+        "test_meter_energy.py",
+        ("balance", "decreased", "_late", "observe", "summary"),
+    ),
+    "smart_meter.py": (
+        "test_smart_meter.py",
+        ("decode_meter", "_decode_field", "poll"),
+    ),
+    "samples.py": ("test_power_shadow.py", ("is_power", "pv_output", "parse")),
+    "power_shadow.py": ("test_power_shadow.py", ("_fresh", "_pair", "_estimate")),
     "power_readiness.py": ("test_power_readiness.py", ("read_register", "verdict")),
-    "power_limiter.py": ("test_power_limiter.py", ("update",)),
+    "power_limiter.py": ("test_power_limiter.py", ("update", "_validate", "_bounded")),
 }
 COMPARISONS: dict[type[ast.cmpop], type[ast.cmpop]] = {
     ast.Eq: ast.NotEq,
@@ -47,20 +94,45 @@ COMPARISONS: dict[type[ast.cmpop], type[ast.cmpop]] = {
 }
 
 
+REVERSED: dict[type[ast.cmpop], type[ast.cmpop]] = {
+    ast.Lt: ast.GtE,
+    ast.Gt: ast.LtE,
+}
+ARITHMETIC: dict[type[ast.operator], type[ast.operator]] = {
+    ast.Mult: ast.Add,
+    ast.Div: ast.Mult,
+    ast.Add: ast.Sub,
+    ast.Sub: ast.Add,
+}
+
+
 def _variants(node: ast.expr) -> Iterator[ast.expr]:
     """Produce one expression per changed operator, preserving the input tree."""
     if isinstance(node, ast.Compare):
         for i, op in enumerate(node.ops):
-            change = COMPARISONS.get(type(op))
-            if change is not None:
-                altered = copy(node)
-                altered.ops = list(node.ops)
-                altered.ops[i] = change()
-                yield altered
+            # Check each bound independently. For a strict variable bound
+            # also test inversion of the whole ordering.
+            operators = (
+                (COMPARISONS, REVERSED)
+                if len(node.ops) == 1
+                and not isinstance(node.comparators[0], ast.Constant)
+                else (COMPARISONS,)
+            )
+            for changes in operators:
+                if change := changes.get(type(op)):
+                    altered = copy(node)
+                    altered.ops = list(node.ops)
+                    altered.ops[i] = change()
+                    yield altered
     elif isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.USub):
         yield ast.UnaryOp(op=ast.UAdd(), operand=node.operand)
-    elif isinstance(node, ast.BinOp) and isinstance(node.op, ast.Mult):
-        yield ast.BinOp(left=node.left, op=ast.Add(), right=node.right)
+    elif isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.Not):
+        yield node.operand
+    elif isinstance(node, ast.BoolOp) and len(node.values) == 2:
+        connector = ast.Or() if isinstance(node.op, ast.And) else ast.And()
+        yield ast.BoolOp(op=connector, values=node.values)
+    elif isinstance(node, ast.BinOp) and (operator := ARITHMETIC.get(type(node.op))):
+        yield ast.BinOp(left=node.left, op=operator(), right=node.right)
 
 
 @dataclass(frozen=True)
@@ -80,8 +152,15 @@ def mutations(source: str, functions: tuple[str, ...]) -> Iterator[Mutant]:
     for fn in ast.walk(tree):
         if not isinstance(fn, ast.FunctionDef) or fn.name not in functions:
             continue
+        # Ignore assertion and error-message text, which do not decide behavior.
+        excluded = {
+            child
+            for statement in ast.walk(fn)
+            if isinstance(statement, (ast.Assert, ast.Raise))
+            for child in ast.walk(statement)
+        }
         for node in ast.walk(fn):
-            if not isinstance(node, ast.expr):
+            if node in excluded or not isinstance(node, ast.expr):
                 continue
             for altered in _variants(node):
                 if node.end_lineno is None or node.end_col_offset is None:
@@ -158,25 +237,45 @@ def equivalence(module: str, function: str, before: str, after: str) -> str | No
         "current >= 0",
     ):
         return "Zero current adds zero to both sums for finite string voltages."
+    if (module, function, before, after) == (
+        "victron_shadow.py",
+        "_match",
+        "stamp > self._matched[0]",
+        "stamp >= self._matched[0]",
+    ):
+        return "The equal-stamp branch above returns on every path before this check."
     return None
+
+
+def _stage(root: Path, folder: Path, plan: Plan) -> Path:
+    """Copy source, test guards and fixture modules into an isolated tree."""
+    pkg = folder / "src" / PACKAGE
+    shutil.copytree(
+        root / "src" / PACKAGE,
+        pkg,
+        ignore=shutil.ignore_patterns("__pycache__", "*.pyc"),
+    )
+    (folder / "tests").mkdir()
+    if (root / "tools").exists():
+        (folder / "tools").mkdir()
+        for tool in (root / "tools").glob("*.py"):
+            shutil.copyfile(tool, folder / "tools" / tool.name)
+        shutil.copyfile(root / "configure.sh", folder / "configure.sh")
+    guard = root / "tests" / "conftest.py"
+    if guard.exists():
+        shutil.copyfile(guard, folder / "tests" / guard.name)
+    # The watchdog rig uses the service and monitoring fixtures.
+    if "poll_cycle.py" in plan:
+        for helper in ("test_service.py", "test_monitoring_contract.py"):
+            shutil.copyfile(root / "tests" / helper, folder / "tests" / helper)
+    return pkg
 
 
 def run(root: Path = ROOT, plan: Plan = PLAN) -> dict[str, Any]:
     rows = []
     with TemporaryDirectory(prefix="sun2000-mutants-") as tmp:
         folder = Path(tmp)
-        pkg = folder / "src" / PACKAGE
-        shutil.copytree(
-            root / "src" / PACKAGE,
-            pkg,
-            ignore=shutil.ignore_patterns("__pycache__", "*.pyc"),
-        )
-        (folder / "tests").mkdir()
-        if (root / "tools").exists():
-            (folder / "tools").mkdir()
-            for tool in (root / "tools").glob("*.py"):
-                shutil.copyfile(tool, folder / "tools" / tool.name)
-            shutil.copyfile(root / "configure.sh", folder / "configure.sh")
+        pkg = _stage(root, folder, plan)
         for test in sorted({test for test, _ in plan.values()}):
             shutil.copyfile(root / "tests" / test, folder / "tests" / test)
             failure = _test(folder, test, "baseline")

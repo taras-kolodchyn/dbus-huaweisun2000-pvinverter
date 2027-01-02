@@ -36,8 +36,12 @@ Keep hardware and optional Venus imports out of offline calculation modules.
 Keep FC03 block selection and per-inverter caches in `block_reader.py`.
 `connector_modbus.py` converts the results into measurements. Keep the original
 monotonic start time with each PV observation through the entire cycle.
+Validate scalar types and units when constructing snapshots in `samples.py`.
+Keep Unix timestamps for recordings separate from monotonic deadlines.
 `poll_cycle.py` serializes PV, meter and readiness reads. A failed publication
 must invalidate that observation before further diagnostics.
+Keep the expiry timer on GLib. Discard late results before publication and
+wait for the worker to return before resetting its caches or scheduling a retry.
 `publication.py` updates the PV service, and `shadow_coordinator.py` matches
 meter and GX data on the main thread. Neither the models nor the simulator
 should acquire the real Modbus connection.

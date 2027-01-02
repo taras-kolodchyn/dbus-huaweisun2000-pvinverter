@@ -209,6 +209,8 @@ def test_shadow_bounds_include_rated_output_and_expire_after_twelve_seconds():
     assert pv_problem(pv(), 100, 112.01) == "stale"
     assert pv_problem(pv(), 0, 1) == "stale"
     assert pv_problem({**pv(1), "/Ac/MaxPower": 1}, 1, 1) is None
+    assert pv_problem({**pv(0), "/Ac/MaxPower": 0}, 1, 1) == "invalid-power"
+    assert pv_problem({**pv(1), "/Ac/MaxPower": 1.5}, 1, 1) == "invalid-power"
 
 
 @pytest.mark.parametrize("total,delta", [(100, 5), (1000, 10)])
@@ -234,3 +236,77 @@ def test_invalid_total_clears_both_estimates_even_with_valid_phases(total):
     row = model.update(pv(), 105, bad, 105)
     assert row["State"] == "invalid-meter"
     assert row["PerPhase/Limit"] is row["Total/Limit"] is None
+
+
+@pytest.mark.parametrize("bad", [True, 1e308, float("nan"), 10**420])
+def test_bad_timestamp_invalidates_estimates_without_overflow(bad):
+    reading = meter(bad)
+    row = PowerShadow().update(pv(), 100, reading, 100)
+    assert row["State"] == "stale" and row["Total/Limit"] is None
+
+
+def test_dynamic_row_values_cannot_become_unvalidated_status_strings():
+    sample = meter(100)
+    sample["State"] = [1, 2]
+    row = PowerShadow().update(pv(), 100, sample, 100)
+    assert row["State"] == "meter-unavailable"
+
+
+@pytest.mark.parametrize(
+    "invalid",
+    ["L1/GridPower", "L2/GridPower", "L3/GridPower", "GridPower", "Generation"],
+)
+def test_grid_pair_owns_validated_values_and_clock_offset(invalid):
+    from dbus_huaweisun2000_pvinverter.samples import GridPair
+
+    row = PowerShadow().update(pv(), 100, meter(101), 101)
+    reading = GridPair.parse(row)
+    assert reading.offset == 1 and reading.timestamp == 101
+    assert reading.phases_w == (-1000, 0, 1000)
+    assert GridPair.parse(dict(row, **{invalid: True})) == "invalid-meter"
+    for key in ("MeterTimestamp", "PvStartTimestamp"):
+        assert GridPair.parse(dict(row, **{key: None})) == "stale"
+    assert GridPair.parse({"State": "offline"}) == "offline"
+    row.pop("MeterTimestamp")
+    row.pop("PvStartTimestamp")
+    assert GridPair.parse(row).offset == 0
+
+
+@pytest.mark.parametrize("stamp", [None, 0, -1])
+def test_meter_only_requires_timestamp(stamp):
+    from dbus_huaweisun2000_pvinverter.power_shadow import meter_only
+
+    assert meter_only(meter(stamp))["State"] == "stale"
+
+
+def test_skew_boundary_keeps_original_timestamps_and_both_ramp_units():
+    row = PowerShadow().update(pv(), 100, meter(103), 103)
+    assert row["State"] == "active"
+    assert row["PvStartTimestamp"] == 100 and row["MeterTimestamp"] == 103
+    assert row["PerPhase/RampSlowSeconds"] == 20
+    assert row["PerPhase/RampFastSeconds"] == 2
+    assert row["PerPhase/Reduction"] == 3000
+
+
+@pytest.mark.parametrize(
+    "start,stamp,issue",
+    [(101, 100, "meter-not-advanced"), (100, 101, "pv-not-advanced")],
+)
+def test_repeated_stamp_on_only_one_side_of_pair(start, stamp, issue):
+    model = PowerShadow()
+    model.update(pv(), 100, meter(100), 100)
+    assert model.update(pv(), start, meter(stamp), 101)["PairIssue"] == issue
+
+
+def test_rating_change_restarts_both_holds_without_using_the_old_ceiling():
+    model = PowerShadow()
+    model.update(pv(), 100, meter(100), 100)
+    sample = {**pv(), "/Ac/MaxPower": 15000}
+    row = model.update(sample, 105, meter(105, (-3000, -3000, -3000)), 105)
+    assert row["PerPhase/Limit"] == row["Total/Limit"] == 15000
+
+
+def test_signed_low_sentinel_is_invalid_even_for_matching_phases():
+    from dbus_huaweisun2000_pvinverter.power_shadow import meter_only
+
+    assert meter_only(meter(100, (-2147483648, 0, 0)))["State"] == "invalid-meter"

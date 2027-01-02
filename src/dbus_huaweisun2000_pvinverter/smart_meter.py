@@ -103,10 +103,13 @@ class SmartMeterMonitor:
         self._clock = clock
         self._next_poll = 0.0
 
+    def reset(self) -> None:
+        self._next_poll = 0.0
+
     def poll(self, *, inverter_connected: bool = True) -> Row | None:
         """Return a complete snapshot, or None between scheduled meter reads."""
         if not inverter_connected:
-            self._next_poll = 0.0
+            self.reset()
             return empty_snapshot("inverter-offline")
         if self._clock() < self._next_poll:
             return None

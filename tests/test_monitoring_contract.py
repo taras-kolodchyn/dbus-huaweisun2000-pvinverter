@@ -8,7 +8,7 @@ import pytest
 CONTRACT = Path(__file__).with_name("monitoring_paths.txt")
 
 
-def monitor(tmp_path):
+def monitor(tmp_path, worker=None):
     from test_service import FakeService, FakeSettingsForService, SpyTimeout, m
 
     settings = FakeSettingsForService()
@@ -37,6 +37,7 @@ def monitor(tmp_path):
         invSun2000=SimpleNamespace(read_range=read),
         enable_diagnostics=lambda **kw: None,
         diagnostic_sample=None,
+        discard_sample=lambda: None,
     )
     timer = SpyTimeout()
     service = m.DbusSun2000Service(
@@ -45,6 +46,7 @@ def monitor(tmp_path):
         m._build_dbus_paths(),
         device,
         timeout_add=timer.add,
+        read_executor=worker,
         service_factory=FakeService,
         monitor=m.pv_diagnostics.Monitor(
             {"alarms": True}, source="offline", path=tmp_path / "health.json"

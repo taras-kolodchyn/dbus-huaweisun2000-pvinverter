@@ -53,18 +53,32 @@ class PVPublisher:
             error,
         )
         try:
-            with self.bus as paths:
-                paths["/Connected"] = 0
-                paths["/StatusCode"] = None
-                paths["/Diagnostics/DeviceStatus"] = None
-                if "/Ac/StatusCode" in paths:
-                    paths["/Ac/StatusCode"] = None
-                paths["/Status"] = f"Update failed: {error}"[:80]
-                self._write_diagnostics(paths, failed)
+            self.publish_offline(failed, str(error))
         except Exception:
             # A broken D-Bus connection must not swallow the next poll.
             LOG.exception("Could not publish offline status")
         return failed
+
+    def publish_offline(self, state: PollState, reason: str) -> None:
+        """Retry an interrupted offline batch without counting another failure."""
+        with self.bus as paths:
+            paths["/Connected"] = 0
+            paths["/StatusCode"] = None
+            paths["/Diagnostics/DeviceStatus"] = None
+            if "/Ac/StatusCode" in paths:
+                paths["/Ac/StatusCode"] = None
+            for path in (
+                "/Ac/Power",
+                "/Dc/Power",
+                "/Yield/Power",
+                "/Ac/L1/Power",
+                "/Ac/L2/Power",
+                "/Ac/L3/Power",
+            ):
+                if path in paths:
+                    paths[path] = None
+            paths["/Status"] = f"Update failed: {reason}"[:80]
+            self._write_diagnostics(paths, state)
 
     def health(
         self, monitor: pv_diagnostics.Monitor, sample: pv_diagnostics.Sample | None

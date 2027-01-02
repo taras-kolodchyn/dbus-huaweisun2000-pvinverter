@@ -542,3 +542,9 @@ def test_malformed_meter_value_cannot_be_published_as_a_valid_reading(monkeypatc
     monkeypatch.setattr(datatypes, "decode", lambda *_: "1")
     with pytest.raises(ValueError, match="numeric meter register"):
         decode_meter(meter_block())
+
+
+@pytest.mark.parametrize("raw", [-1000, 1000])
+def test_unity_power_factor_is_valid_for_either_direction(raw):
+    row = decode_meter(meter_block(37117, struct.pack(">h", raw)))
+    assert row["PowerFactor"] == raw / 1000 and row["State"] == "online"

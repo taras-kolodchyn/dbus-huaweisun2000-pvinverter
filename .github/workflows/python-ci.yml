@@ -59,7 +59,7 @@ jobs:
 
       - name: Run tests with branch coverage
         run: |
-          python -m coverage run --branch --source=src,tools -m pytest -q -x
+          python -m coverage run --branch --source=src,tools -m pytest -q -x --shuffle-seed="${GITHUB_RUN_ID:-1}"
           python -m coverage xml -o coverage.xml
           python -m coverage json -o coverage.json
 

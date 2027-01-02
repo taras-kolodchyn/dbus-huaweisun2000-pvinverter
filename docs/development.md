@@ -42,9 +42,13 @@
 
 ## Driver coverage and mutation tests
 
-See the [validation history](validation-history.md) for earlier results through `ccb30b9`.
+See the [validation history](validation-history.md) for earlier results through `5bb5fab`.
 
 Install the development dependencies and run these checks with Python 3.12. The tests use synthetic inputs, in-memory adapters and local TCP sockets. No GX connection, inverter address or private recording is required.
+
+[Architecture tests](../tests/test_architecture.py) check imports in the driver and offline tools. The calculation modules work with [immutable measurements and decisions](../src/dbus_huaweisun2000_pvinverter/samples.py). Simulators may use the dedicated local TCP emulator or the private D-Bus lab. They must not import the physical Modbus client. A [pytest audit hook](../tests/conftest.py) rejects non-loopback IP connections, binds and datagram sends in the test process. It does not isolate arbitrary subprocesses or replace network isolation for the Venus lab.
+
+CI shuffles test items using the GitHub run ID. To reproduce an order, pass that number as the seed, for example `python3.12 -m pytest -q --shuffle-seed=42017`. Omit the option for collection order.
 
 | Scope | Statements | Branches | Combined |
 | --- | ---: | ---: | ---: |
@@ -73,7 +77,9 @@ HUAWEI_STRESS=1 python3.12 -m pytest -q tests/test_power_properties.py --hypothe
 
 Hypothesis stores failures locally in `.hypothesis/` and prints reproduction data. Preserve a minimized failure as a regression test. The examples exercise software models and simulated devices. Physical inverter timing and recovery require separate validation.
 
-The [mutation plan](../tools/mutate_driver.py) targets selected comparisons, boundary conditions, signs and multiplications in the driver. It checks each original test module before changing one operator at a time in a temporary copy. A failing test names the detected change in `killed_by`. A broken baseline, collection failure, skip or timeout invalidates the run. Unreviewed survivors cause a nonzero exit. Reviewed equivalents remain in the raw survivor count. The score describes only the selected mutations and cannot establish device safety.
+The [mutation plan](../tools/mutate_driver.py) changes individual comparisons, boolean conditions, signs and arithmetic operators. It covers block reads, polling and expiry, D-Bus publication, meter energy, Shadow estimates, GX matching and power limits. It checks each original test module before changing one operator at a time in a temporary copy. A failing test names the detected change in `killed_by`. A broken baseline, collection failure, skip or timeout invalidates the run. Unreviewed survivors cause a nonzero exit. Reviewed equivalents remain in the raw survivor count. The score describes only the selected mutations and cannot establish device safety.
+
+[Watchdog tests](../tests/test_poll_watchdog.py) advance a virtual clock by 15, 30, 60 and 300 seconds during each of the PV, meter and readiness reads. The [private Venus check](venus-controller.md#test-acpowerlimit-on-a-private-d-bus) also stalls a worker past the deadline under GLib and reads the offline values from a separate D-Bus connection before releasing the worker.
 
 ## Strict type checks
 

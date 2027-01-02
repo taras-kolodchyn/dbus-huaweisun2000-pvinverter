@@ -39,6 +39,9 @@ class BlockReader:
         self._cache = GroupCache(clock)
         self._pv_refresh_failed = False
 
+    def discard_sample(self) -> None:
+        self._cache = GroupCache(self._clock)
+
     def disabled(self, key: str) -> bool:
         return key in self._disabled_optional_keys
 
@@ -238,6 +241,10 @@ class AlarmReader:
         self._clock = clock
         self._disabled: set[int] = set()
         self._alerts: Alerts | None = None
+        self._alarm_due = 0.0
+
+    def discard_sample(self) -> None:
+        self._alerts = None
         self._alarm_due = 0.0
 
     def _alarm_words(self, address: int, count: int) -> tuple[int, ...] | None:

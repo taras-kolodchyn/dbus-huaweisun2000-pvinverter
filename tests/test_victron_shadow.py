@@ -308,3 +308,186 @@ def test_idle_and_unknown_hub_mode_withdraw_a_previous_limit():
     assert idle["Limit"] is None and idle["State"] == "idle"
     unknown = step(model, 118, gx_sample(Hub4Mode=7))
     assert unknown["Limit"] is None and unknown["State"] == "ess-unavailable"
+
+
+def test_later_changes_to_a_caller_owned_pair_cannot_change_the_limit():
+    model, live = ready()
+    pair = {
+        "State": "active",
+        "Generation": 12000,
+        "GridPower": 0,
+        "L1/GridPower": 0,
+        "L2/GridPower": 0,
+        "L3/GridPower": 0,
+    }
+    model.observe(112, {"/Ac/Power": 12000, "/Ac/MaxPower": 30000}, None, pair)
+    pair["GridPower"] = -9000
+    assert model.evaluate(112, (112, gx_sample()), 1)["Limit"] == live["Limit"]
+
+
+@pytest.mark.parametrize(
+    "key",
+    [
+        "BmsControl",
+        "VebusConnected",
+        "BatteryConnected",
+        "Source",
+        "ActiveInput",
+        "Mppt1/Connected",
+        "Hub4Mode",
+    ],
+)
+def test_boolean_is_not_a_gx_source_status_or_mode(key):
+    model, _ = ready()
+    row = step(model, 112, gx_sample(**{key: True}))
+    assert row["Limit"] is None
+
+
+def test_reader_freezes_numeric_values_including_invalid_extremes():
+    bus = FakeBus()
+    reader = gx.VictronReader(bus, lambda: 10)
+    reader.poll(lambda: None)
+    bus.respond([])
+    with pytest.raises(TypeError):
+        reader.snapshot[1]["Source"] = 2
+
+
+def test_invalid_pair_cannot_feed_the_grid_estimate():
+    model, _ = ready()
+    pair = {"State": "active", "GridPower": True, "Generation": 12000}
+    model.observe(112, {"/Ac/Power": 12000, "/Ac/MaxPower": 30000}, None, pair)
+    assert model.evaluate(112, (112, gx_sample()), 1)["Limit"] is None
+
+
+def test_inclusive_sample_and_skew_boundaries_and_reduction():
+    model, row = ready(Hub4Mode=2)
+    assert row["Reduction"] == 3050
+    row = model.evaluate(118, (113, gx_sample(Hub4Mode=2)), 1)
+    assert row["Watchdog"] == "healthy" and row["MeterState"] == "active"
+    assert row["SampleAge"] == 12 and row["Mode"] == "grid"
+    assert model.evaluate(118.001, (118, gx_sample()), 1)["Watchdog"] == "timeout"
+    model, _ = ready()
+    assert model.evaluate(109, (109, gx_sample(GridSetpoint=80)), 1)["Limit"] == 11920
+    observe(model, 118)
+    assert model.evaluate(118, (115, gx_sample()), 1)["Limit"] == 11920
+    assert model.evaluate(118, (112, gx_sample()), 1)["Limit"] is None
+
+
+def test_island_age_and_no_grid_backfeed_value():
+    island = dict(Source=240, ActiveInput=240)
+    model, _ = ready(**island)
+    row = model.evaluate(108, (108, gx_sample(**island)), 1)
+    assert row["SampleAge"] == 2 and row["Backfeed"] is None
+    assert row["Reduction"] == 0
+
+
+def test_bms_and_solar_at_physical_boundaries():
+    _, row = ready(
+        Soc=0, VebusChargeCurrentLimit=300, **{"Mppt1/Current": 0, "Mppt1/Instance": 0}
+    )
+    assert row["State"] == "grid" and row["ChargeBudget"] == 14000
+    row = step(VictronShadow(), 100, gx_sample(**{"Mppt1/Voltage": 0}))
+    assert row["State"] == "gx-unavailable"
+    assert row["Limit"] is None
+    _, row = ready(ChargeCurrentLimit=0)
+    assert row["Reason"] == "no-charge-headroom"
+    _, row = ready(Soc=100)
+    assert row["Reason"] == "battery-full"
+
+
+def test_gx_poll_deadline_and_invalidated_snapshot_while_replacing_a_batch():
+    bus = FakeBus()
+    now = 10
+    reader = gx.VictronReader(bus, lambda: now)
+    reader.poll(lambda: None)
+    assert bus.calls[0][2] == "ListNames" and bus.calls[1][2] == "GetValue"
+    now = 12
+    bus.respond([])
+    assert reader.snapshot[0] == 10
+    reader.poll(lambda: None)
+    assert reader.snapshot[0] == 10
+    now = 13
+    reader.poll(lambda: None)
+    assert len(bus.pending) == 3
+    now = 14
+    reader.poll(lambda: None)
+    assert reader.snapshot is None
+
+
+@pytest.mark.parametrize("offset,reason", [(2, "waiting-for-gx"), (0, None)])
+def test_meter_offset_is_applied_in_the_direction_of_later_completion(offset, reason):
+    model, _ = ready()
+    pair = {
+        "State": "active",
+        "Generation": 12000,
+        "GridPower": 0,
+        "L1/GridPower": 0,
+        "L2/GridPower": 0,
+        "L3/GridPower": 0,
+        "PvStartTimestamp": 1000,
+        "MeterTimestamp": 1000 + offset,
+    }
+    model.observe(112, {"/Ac/Power": 12000, "/Ac/MaxPower": 30000}, None, pair)
+    row = model.evaluate(114, (110, gx_sample()), 1)
+    if reason:
+        assert row["Reason"] == reason and row["Limit"] is None
+    else:
+        assert row["Limit"] == 11950
+
+
+def test_skewed_meter_with_simultaneous_gx_and_pv_cannot_confirm_an_old_limit():
+    model, _ = ready()
+    pair = {
+        "State": "active",
+        "Generation": 12000,
+        "GridPower": 0,
+        "L1/GridPower": 0,
+        "L2/GridPower": 0,
+        "L3/GridPower": 0,
+        "PvStartTimestamp": 1000,
+        "MeterTimestamp": 1004,
+    }
+    model.observe(112, {"/Ac/Power": 12000, "/Ac/MaxPower": 30000}, None, pair)
+    row = model.evaluate(116, (112, gx_sample()), 1)
+    assert row["Limit"] is None and row["Reason"] == "unsynchronized"
+
+
+@pytest.mark.parametrize(
+    "watts,rating",
+    [
+        (True, 30000),
+        (100, False),
+        (30001, 30000),
+        (None, None),
+        (-1, 30000),
+        (0, 0),
+        (1, 1.5),
+    ],
+)
+def test_bad_observation_clears_previous_hold_even_if_caller_missed_the_fault(
+    watts, rating
+):
+    model, _ = ready()
+    model.observe(112, {"/Ac/Power": watts, "/Ac/MaxPower": rating}, None, None)
+    row = model.evaluate(112, (112, gx_sample()), 1)
+    assert row["State"] == "inverter-lost" and row["Limit"] is None
+
+
+def test_valid_zero_under_curtailment_is_distinct_from_an_idle_inverter():
+    model, _ = ready()
+    row = step(model, 112, generation=0)
+    assert row["State"] == "grid" and row["Limit"] == 0
+    row = step(model, 118, generation=0, fault="idle")
+    assert row["State"] == "idle" and row["Limit"] is None
+
+
+def test_meter_only_expiry_does_not_cancel_island_or_generator_policies():
+    island = dict(Source=240, ActiveInput=240)
+    model, row = ready(**island)
+    model.expire(False)
+    assert model.evaluate(107, (107, gx_sample(**island)), 1)["Limit"] == row["Limit"]
+    assert (
+        model.evaluate(107, (107, gx_sample(Source=2, ActiveInput=0)), 1)["Limit"] == 0
+    )
+    model.expire(True)
+    assert model.evaluate(107, (107, gx_sample(**island)), 1)["Limit"] is None

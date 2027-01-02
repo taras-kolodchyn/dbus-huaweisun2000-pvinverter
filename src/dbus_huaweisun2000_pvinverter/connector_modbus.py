@@ -266,6 +266,14 @@ class ModbusDataCollector2000Delux:
             compare_allowed,
         )
 
+    def discard_sample(self) -> None:
+        """Only call once the worker has relinquished the connection."""
+        self.power_sample_valid = False
+        self.diagnostic_sample = None
+        self._blocks.discard_sample()
+        if self._alarm_reader is not None:
+            self._alarm_reader.discard_sample()
+
     def getData(self) -> Row | None:
         self.power_sample_valid = False
         self.diagnostic_sample = None

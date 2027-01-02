@@ -16,4 +16,6 @@ The following mapping to [Victron PV inverter codes](https://github.com/victrone
 
 Before the first successful poll and after a connection failure the numeric status paths are invalid. Check `/Connected` to distinguish a lost GX connection from a reported inverter shutdown. For example, both normal on-grid operation (512) and power-limited operation (513) map to 7.
 
+On a failed read or [poll timeout](shadow-mode.md#when-polling-stalls), the service sets `/Connected` to 0 and invalidates AC, per-phase, DC and yield power. Treat those readings as missing. A zero from a successful measurement has a different meaning. Cumulative energy counters are preserved. The timeout check also runs when Shadow Mode is disabled.
+
 The client checks the transaction, protocol, unit ID, function and decoded payload size on holding-register reads. Mismatched replies invalidate the session. Configure the unit ID actually returned by the inverter, including when using unit 0.

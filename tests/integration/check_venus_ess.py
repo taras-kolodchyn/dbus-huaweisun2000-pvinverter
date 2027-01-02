@@ -451,12 +451,14 @@ def check_slow_reads(address):
     reads = []
     timers = []
     finished = threading.Event()
-    failures = iter((False, True, False))
+    failures = iter((False, True, False, False, False))
+    discarded = threading.Event()
+    watchdogs = []
 
     def pv():
         reads.append(("pv", threading.get_ident()))
         pv_started.set()
-        assert pv_release.wait(5)
+        assert pv_release.wait(22)
         if next(failures):
             raise TimeoutError("Simulated PV timeout")
         return {"/Ac/Power": 1234}
@@ -471,6 +473,9 @@ def check_slow_reads(address):
         return bytes(payload)
 
     def schedule(ms, callback):
+        if callback.__name__ == "watchdog":
+            watchdogs.append(GLib.timeout_add(ms, callback))
+            return watchdogs[-1]
         timers.append((ms, callback, threading.get_ident()))
         if len(timers) > 1:
             finished.set()
@@ -498,7 +503,11 @@ def check_slow_reads(address):
             SERVICE,
             settings,
             _build_dbus_paths(),
-            SimpleNamespace(getData=pv, invSun2000=SimpleNamespace(read_range=meter)),
+            SimpleNamespace(
+                getData=pv,
+                discard_sample=discarded.set,
+                invSun2000=SimpleNamespace(read_range=meter),
+            ),
             service_factory=service,
             timeout_add=schedule,
             read_executor=reads_pool,
@@ -546,9 +555,38 @@ def check_slow_reads(address):
             assert today.GetValue() == "Сьогодні"
             assert [op for op, _ in reads] == ["pv", "meter", "pv", "pv", "meter"]
             assert len({tid for _, tid in reads}) == 1
+
+            # Leave the worker blocked past the TTL. Only the GLib watchdog
+            # can invalidate the published values before the reply arrives.
+            assert len(watchdogs) == 1
+            pv_started.clear()
+            pv_release.clear()
+            finished.clear()
+            power = item("/Ac/Power", SERVICE)
+            GLib.idle_add(timers[-1][1])
+            assert pv_started.wait(2)
+            deadline = time.monotonic() + 17
+            while connected.GetValue(timeout=1) or visible.GetValue(timeout=1):
+                assert time.monotonic() < deadline
+                time.sleep(0.1)
+            assert unwrap_dbus_value(power.GetValue()) is None
+            assert not finished.is_set() and not discarded.is_set()
+            assert today.GetValue(timeout=1) == "Сьогодні"
+            pv_release.set()
+            assert finished.wait(2) and discarded.is_set()
+            assert len(reads) == 6 and timers[-1][0] == 5000
+            assert connected.GetValue() == 0
+            assert unwrap_dbus_value(power.GetValue()) is None
+            finished.clear()
+            GLib.idle_add(timers[-1][1])
+            assert finished.wait(2)
+            assert connected.GetValue() == 1 and power.GetValue() == 1234
+            assert visible.GetValue() == 4
         finally:
             pv_release.set()
             meter_release.set()
+            for source in watchdogs:
+                GLib.source_remove(source)
             loop.quit()
             worker.join(timeout=3)
             for bus in (client, panel, server):

@@ -68,3 +68,58 @@ def test_collection_error_is_not_a_kill(tmp_path):
     (tests / "test_data.py").write_text("raise RuntimeError('fixture import failed')")
     with pytest.raises(RuntimeError, match="invalid pytest"):
         lab._test(tmp_path, "test_data.py", "invalid")
+
+
+@pytest.mark.parametrize(
+    "expression,expected",
+    [
+        ("x + y", {3}),
+        ("x - y", {7}),
+        ("x / y", {10}),
+        ("x and y", {5}),
+        ("x or y", {2}),
+        ("not x", {5}),
+        ("x < y", {False, True}),
+    ],
+)
+def test_faults_in_signs_units_logic_and_order(expression, expected):
+    source = f"def compute(x, y): return {expression}"
+    outcomes = []
+    for mutant in lab.mutations(source, ("compute",)):
+        ns = {}
+        exec(mutant.source, ns)
+        outcomes.append(ns["compute"](5, 2))
+    assert set(outcomes) == expected
+
+
+def test_campaign_covers_all_critical_paths_and_has_distinct_mutations():
+    package = lab.ROOT / "src" / lab.PACKAGE
+    selected = set()
+    assert {
+        "block_reader.py",
+        "poll_cycle.py",
+        "publication.py",
+        "shadow_coordinator.py",
+        "victron_shadow.py",
+        "meter_energy.py",
+    } <= lab.PLAN.keys()
+    for name, (_, functions) in lab.PLAN.items():
+        variants = lab.mutations((package / name).read_text(), functions)
+        for item in variants:
+            key = (name, item.source)
+            assert key not in selected
+            selected.add(key)
+    assert len(selected) >= 300
+
+
+def test_watchdog_campaign_uses_the_same_guards_and_fixtures_as_the_suite(tmp_path):
+    staged = lab._stage(lab.ROOT, tmp_path, lab.PLAN)
+    assert staged == tmp_path / "src" / lab.PACKAGE
+    for name in (
+        "tests/conftest.py",
+        "tests/test_service.py",
+        "tests/test_monitoring_contract.py",
+        "tools/simulate_power_limit.py",
+        "configure.sh",
+    ):
+        assert (tmp_path / name).read_bytes() == (lab.ROOT / name).read_bytes()

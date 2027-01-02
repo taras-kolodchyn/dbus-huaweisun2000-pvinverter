@@ -2011,6 +2011,7 @@ def test_cached_groups_are_isolated_and_empty_refresh_cannot_extend_freshness():
     now += 4
     cache.store(group, {})
     assert cache.fresh(group, cache.lookup(group))
+    assert not cache.fresh(group, None)
     now += 1
     assert not cache.fresh(group, cache.lookup(group))
     assert cache.stamp(group, 0) == 100
@@ -2042,3 +2043,43 @@ def test_repeated_alarm_opt_in_preserves_throttle_and_can_be_disabled():
         now += 1
     assert client.read_range_calls.count((32008, 32010)) == 1
     assert client.read_range_calls.count((32090, 32090)) == 1
+
+
+def test_discard_late_cycle_purges_held_strings_alarms_and_energy():
+    client = DiagnosticDongle(values=build_values())
+    c = cm.ModbusDataCollector2000Delux(
+        inverter_factory=lambda **kw: client, time_fn=lambda: 10
+    )
+    c.enable_diagnostics(alarms=True)
+    c.getData()
+    first = list(client.read_range_calls)
+    client.read_range_calls.clear()
+    c.discard_sample()
+    assert c.diagnostic_sample is None and not c.power_sample_valid
+    client.fault = 777
+    c.getData()
+    assert c.diagnostic_sample.alerts.fault == 777
+    assert client.read_range_calls == first
+
+
+def test_string_evidence_uses_only_original_stamp_through_12_seconds():
+    now = 5
+    c = cm.ModbusDataCollector2000Delux(
+        inverter_factory=lambda **kw: DiagnosticDongle(values=build_values()),
+        time_fn=lambda: now,
+    )
+    c.getData()
+    now = 17
+    assert c._blocks.string_timestamp() == 5
+    now = 17.001
+    assert c._blocks.string_timestamp() is None
+
+
+def test_timed_out_collector_without_alarms_requires_a_new_live_sample():
+    client = DiagnosticDongle(values=build_values())
+    c = cm.ModbusDataCollector2000Delux(inverter_factory=lambda **kw: client)
+    c.getData()
+    assert c.power_sample_valid
+    c.discard_sample()
+    assert not c.power_sample_valid
+    assert c.getData()["/Ac/Power"] == 1800

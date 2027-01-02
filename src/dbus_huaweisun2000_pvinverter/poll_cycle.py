@@ -8,12 +8,15 @@ from dataclasses import dataclass
 from functools import partial
 import logging
 import time
+from types import MappingProxyType
 from typing import TYPE_CHECKING
 
 from gi.repository import GLib
 
 from . import power_readiness, pv_diagnostics
 from .publication import PVPublisher
+from .power_shadow import MAX_AGE
+from .samples import Fields, MonotonicSeconds, is_power
 from .smart_meter import SmartMeterMonitor
 from .telemetry import Row
 
@@ -28,8 +31,8 @@ Result = Callable[[], Row | None]
 class PVObservation:
     """Associate validity and the original monotonic start with this PV sample."""
 
-    start: float
-    values: Row | None
+    start: MonotonicSeconds
+    values: Fields | None
     measured: bool
 
     def probe_rating(self) -> float | None:
@@ -38,7 +41,8 @@ class PVObservation:
             and self.values
             and self.values.get("/Diagnostics/DeviceStatus") in (512, 513)
         ):
-            return self.values.get("/Ac/MaxPower")
+            rating = self.values.get("/Ac/MaxPower")
+            return rating if is_power(rating) else None
         return None
 
 
@@ -58,6 +62,7 @@ class PollCoordinator:
         on_pv: Callable[[object], None],
         on_meter: Callable[[PVObservation, Row | None, bool], None],
         on_probe: Callable[[Row | None], None],
+        on_expire: Callable[[bool], None],
     ) -> None:
         self.connector = connector
         self.publisher = publisher
@@ -69,7 +74,79 @@ class PollCoordinator:
         self.on_pv = on_pv
         self.on_meter = on_meter
         self.on_probe = on_probe
-        self._busy = False
+        self.on_expire = on_expire
+        self._started: float | None = None
+        self._pv_start: float | None = None
+        self._meter_start: float | None = None
+        self._discard = False
+        self._pending_expiry: bool | None = None
+        self._ticket: object | None = None
+        self._reported = False
+
+    @staticmethod
+    def _expired(start: float | None, now: float) -> bool:
+        return start is not None and not 0 <= now - start <= MAX_AGE
+
+    def watchdog(self) -> bool:
+        """Run on GLib independently of the single Modbus worker."""
+        now = time.monotonic()
+        if self._expired(self._started, now):
+            self._discard = True
+        # Long configured intervals expire a pair, not the connection.
+        overdue = self.publisher.state.interval_ms < MAX_AGE * 1000 and self._expired(
+            self._pv_start, now
+        )
+        if (overdue or self._discard) and not self._reported:
+            self._reported = True
+            self._pv_start = self._meter_start = None
+            self.publisher.state = self.publisher.state.failure()
+            self._pending_expiry = True
+            LOG.warning("PV poll expired for %s", self.publisher.name)
+        elif self._expired(self._meter_start, now):
+            self._meter_start = None
+            self._pending_expiry = False
+        self._flush_expiry()
+        return True
+
+    def _flush_expiry(self) -> None:
+        lost = self._pending_expiry
+        if lost is None:
+            return
+        try:
+            try:
+                if lost:
+                    self.publisher.publish_offline(
+                        self.publisher.state, "PV poll expired"
+                    )
+                    if self.monitor is not None:
+                        self.publisher.health(self.monitor, None)
+                    self.on_pv(None)
+            finally:
+                self.on_expire(lost)
+        except Exception:
+            LOG.exception("Retrying expired diagnostics on next tick")
+        else:
+            self._pending_expiry = None
+
+    def _deliver(
+        self, ticket: object, complete: Callable[[Result], None], result: Result
+    ) -> None:
+        if ticket is not self._ticket:
+            return
+        self._ticket = None
+        # A queued reply may beat the next timer tick. Never touch the
+        # worker-owned caches before the operation has returned.
+        self.watchdog()
+        if self._discard:
+            self.connector.discard_sample()
+            if self.probe is not None:
+                self.probe.reset()
+            if self.meter is not None:
+                self.meter.reset()
+            self._complete(None)
+            self.schedule(self.publisher.state.delay_ms)
+            return
+        complete(result)
 
     def _read(self, operation: Result, complete: Callable[[Result], None]) -> None:
         if self.executor is None:
@@ -84,14 +161,14 @@ class PollCoordinator:
             future.set_exception(error)
             complete(future.result)
             return
-        future.add_done_callback(lambda done: GLib.idle_add(complete, done.result))
+        self._ticket = object()
+        deliver = partial(self._deliver, self._ticket, complete)
+        future.add_done_callback(lambda done: GLib.idle_add(deliver, done.result))
 
     def update(self) -> bool:
-        if not self._busy:
-            self._busy = True
-            self._read(
-                self.connector.getData, partial(self._finish_pv, time.monotonic())
-            )
+        if self._started is None:
+            self._started = time.monotonic()
+            self._read(self.connector.getData, partial(self._finish_pv, self._started))
         return False
 
     def _finish_pv(self, start: float, result: Result) -> None:
@@ -115,6 +192,10 @@ class PollCoordinator:
                 )
             LOG.debug("Updated %s in %.1fms", self.publisher.name, latency)
 
+        self._pv_start = start if sample is not None else None
+        if sample is not None:
+            self._pending_expiry = None
+            self._reported = False
         self.publisher.state = state
         if self.monitor is not None:
             self.publisher.health(
@@ -130,8 +211,8 @@ class PollCoordinator:
             )
         self.on_pv(sample.get("/Ac/MaxPower") if sample else None)
         observation = PVObservation(
-            start,
-            sample,
+            MonotonicSeconds(start),
+            MappingProxyType(sample.copy()) if sample is not None else None,
             sample is not None and getattr(self.connector, "power_sample_valid", True),
         )
         self._diagnostics(observation, state.delay_ms)
@@ -156,7 +237,11 @@ class PollCoordinator:
         self, pv: PVObservation, due: float | None, result: Result
     ) -> None:
         try:
-            self.on_meter(pv, result(), True)
+            row = result()
+            if row is not None:
+                online = row.get("State") in ("online", "partial")
+                self._meter_start = pv.start if online else None
+            self.on_meter(pv, row, True)
         except Exception:
             LOG.exception("Could not update Smart Meter diagnostics")
             self.on_meter(pv, {"State": "read-error"}, False)
@@ -184,6 +269,7 @@ class PollCoordinator:
             self._complete(due)
 
     def _complete(self, due: float | None) -> None:
-        self._busy = False
+        self._started = None
+        self._discard = self._reported = False
         if due is not None:
             self.schedule(round((due - time.monotonic()) * 1000))

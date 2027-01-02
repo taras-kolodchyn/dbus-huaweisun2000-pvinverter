@@ -1454,7 +1454,7 @@ def test_worker_delivers_meter_failure_on_main_loop_then_resumes(monkeypatch):
         read_executor=types.SimpleNamespace(submit=submit),
     )
     assert service._gx_reader.snapshot is None
-    assert [ms for ms, _ in timer.calls] == [2000, 1000]
+    assert [ms for ms, _ in timer.calls] == [2000, 1000, 1000]
     service._smart_meter.poll = Mock(side_effect=TimeoutError("meter offline"))
     paths = service._dbusservice.paths
     service._update()
@@ -1463,13 +1463,13 @@ def test_worker_delivers_meter_failure_on_main_loop_then_resumes(monkeypatch):
     cb, arg = queue.pop()
     cb(arg)
     assert paths["/UpdateIndex"] == 1
-    assert timer.called == 2
+    assert timer.called == 3
     run_worker()
     cb, arg = queue.pop()
     cb(arg)
     assert paths["/Diagnostics/Shadow/State"] == "read-error"
     assert paths["/Connected"] == 1
-    assert timer.called == 3
+    assert timer.called == 4
     assert 100 <= timer.ms <= 1000
     assert not worker and not queue
 
@@ -1647,7 +1647,7 @@ def test_health_failure_keeps_the_pv_worker_running_without_meter_or_probe(monke
     for i in range(1, 4):
         timer.func()
         assert svc._dbusservice.paths["/UpdateIndex"] == i
-        assert timer.called == i + 1
+        assert timer.called == i + 2
 
 
 def test_reentered_timeout_cannot_queue_a_second_poll_before_probe_finishes(
@@ -1696,10 +1696,10 @@ def test_reentered_timeout_cannot_queue_a_second_poll_before_probe_finishes(
     for _ in range(3):  # PV, meter, then the readiness probe
         assert service._update() is False
         assert len(work) == 1
-        assert timer.called == 1
+        assert timer.called == 2
         respond()
     assert not work and not replies
-    assert timer.called == 2
+    assert timer.called == 3
     assert service._dbusservice.paths["/UpdateIndex"] == 1
     assert timer.func() is False
     assert len(work) == 1
@@ -1735,8 +1735,44 @@ def test_worker_rejection_cannot_permanently_wedge_the_cycle(monkeypatch):
     )
     timer.func()
     assert service._dbusservice.paths["/Connected"] == 0
-    assert timer.called == 2 and timer.ms == 5000
+    assert timer.called == 3 and timer.ms == 5000
     timer.func()
     assert service._dbusservice.paths["/Connected"] == 1
-    assert timer.called == 3
+    assert timer.called == 4
     assert connector.calls == 1
+
+
+def test_future_or_expired_gx_values_never_acquire_a_new_timestamp(monkeypatch):
+    from dbus_huaweisun2000_pvinverter import shadow_coordinator
+
+    bus = FakeService("test.gx")
+    reader = types.SimpleNamespace(snapshot=(100, {}))
+    shadow = m.ShadowCoordinator(bus, reader, lambda: 1, Mock())
+    now = 100
+    monkeypatch.setattr(
+        shadow_coordinator,
+        "time",
+        types.SimpleNamespace(monotonic=lambda: now, time=lambda: 1700000000 + now),
+    )
+    for now, expected in [
+        (99, None),
+        (100, 1700000100),
+        (105, 1700000100),
+        (105.01, None),
+    ]:
+        shadow.refresh()
+        assert bus.paths[m.victron_shadow.ROOT + "GxTimestamp"] == expected
+
+
+def test_boolean_ac_sample_does_not_enable_idle_polling():
+    from dbus_huaweisun2000_pvinverter.polling import idle_sample
+
+    assert not idle_sample({"/Ac/Power": True})
+
+
+@pytest.mark.parametrize("version,part,expected", [(None, None, None), (0, "part", 0)])
+def test_missing_hardware_identity_does_not_invent_an_inverter_model(
+    version, part, expected
+):
+    service, _ = build_service(hardware_version=version, partnumber=part)
+    assert service._dbusservice.paths["/HardwareVersion"] == expected

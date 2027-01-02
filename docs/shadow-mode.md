@@ -29,7 +29,17 @@ Inspect `/Diagnostics/Shadow/` on `com.victronenergy.pvinverter.sun2000` in `dbu
 
 The estimate assumes symmetric changes on all three phases, with loads, batteries and other producers holding steady. It describes conditions at the Huawei meter. Its location can differ from the ESS grid measurement point. The model neither reads ESS requests nor provides island protection.
 
-Each pair requires an online three-phase meter, positive three-phase PV output, a valid inverter maximum and status 512 or 513. The meter reading must complete within three seconds of the start of the PV poll. The total must agree with the phase sum to within the greater of 5 W or 1% of the sum of absolute phase powers. Between meter polls the last pair keeps its original timestamp. Invalid or expired readings clear estimates and reset both holds on the next update.
+Each pair requires an online three-phase meter, positive three-phase PV output, a valid inverter maximum and status 512 or 513. The meter reading must complete within three seconds of the start of the PV poll. The total must agree with the phase sum to within the greater of 5 W or 1% of the sum of absolute phase powers. Between meter polls the last pair keeps its original timestamp. Invalid readings clear estimates and reset both holds.
+
+### When polling stalls
+
+The installed service checks elapsed time once a second on the GLib main loop and again before processing each worker reply. It uses a monotonic clock, starting at the beginning of the PV read. Exactly 12 seconds is still valid.
+
+- When a pair expires, `State` becomes `stale` and `PairIssue` becomes `pair-expired`. The meter values, both estimates and the grid estimate from Victron are cleared. Fresh PV alone cannot renew the meter reading. Island and generator calculations can still use fresh PV and GX data.
+- When an in-flight cycle exceeds 12 seconds, the service reports `/Connected = 0` and `pv-expired`. It clears instantaneous PV power, meter data, readiness and Shadow limits. The same applies to missing PV updates when the configured interval is shorter than 12 seconds. An intentional interval of 12 seconds or longer can expire the pair between polls without counting a link failure.
+- The service discards the late reply and clears cached measurements once the worker returns. It uses a single Modbus worker. With a one-second polling interval, consecutive timeouts delay retries by 5, 10, 20 and then 30 seconds. Only fresh data can restore estimates.
+
+The watchdog requires a running GLib loop. It cannot interrupt a blocked socket or issue an inverter command. If a read never returns, diagnostics stay offline and the service does not open a second connection.
 
 ## Victron source and battery diagnostics
 

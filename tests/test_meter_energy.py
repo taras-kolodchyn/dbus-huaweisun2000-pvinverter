@@ -196,3 +196,17 @@ def test_corrupt_but_parseable_history_cannot_seed_today(tmp_path, period, point
     energy.observe(sample("2026-12-29T12:00", 22, 30))
     energy.observe(sample("2026-12-30T12:30", 23, 31))
     assert energy.reading() == Reading(3, 1, True)
+
+
+@pytest.mark.parametrize(
+    "clock,partial", [("00:01:59", False), ("00:02:00", False), ("00:02:01", True)]
+)
+def test_first_sample_midnight_grace_includes_exactly_two_minutes(clock, partial):
+    energy = MeterEnergy(zone=UTC)
+    energy.observe(sample("2027-01-01T" + clock, 110, 27))
+    assert energy.reading().partial is partial
+
+
+def test_balance_requires_both_counters():
+    assert Reading(None, 1).balance is None
+    assert Reading(1, None).balance is None

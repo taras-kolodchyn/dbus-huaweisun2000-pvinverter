@@ -2,76 +2,37 @@
 
 from __future__ import annotations
 
-import math
 import time
 from collections.abc import Callable
 from typing import TYPE_CHECKING
 
 from .telemetry import Row
+from .gx_schema import (
+    FIELDS as FIELDS,
+    PREFIX as PREFIX,
+    SYSTEM as SYSTEM,
+    SETTINGS as SETTINGS,
+    BATTERY as BATTERY,
+    VEBUS as VEBUS,
+    MPPT as MPPT,
+)
+from .samples import GXSnapshot
 
 if TYPE_CHECKING:
     from dbus.bus import BusConnection
 
-Snapshot = tuple[float, Row]
+__all__ = [
+    "FIELDS",
+    "PREFIX",
+    "SYSTEM",
+    "SETTINGS",
+    "BATTERY",
+    "VEBUS",
+    "MPPT",
+    "VictronReader",
+]
+
 Requests = dict[str, tuple[str, str]]
-
-PREFIX = "com.victronenergy."
-SYSTEM = {
-    "Source": "/Ac/ActiveIn/Source",
-    "Soc": "/Dc/Battery/Soc",
-    "Voltage": "/Dc/Battery/Voltage",
-    "BatteryPower": "/Dc/Battery/Power",
-    "BmsControl": "/Control/BmsParameters",
-    "Hub": "/Hub",
-    "DynamicEssActive": "/DynamicEss/Active",
-    "DynamicEssError": "/DynamicEss/ErrorCode",
-}
-SETTINGS = {
-    "AcInput1": "/Settings/SystemSetup/AcInput1",
-    "AcInput2": "/Settings/SystemSetup/AcInput2",
-    "Hub4Mode": "/Settings/CGwacs/Hub4Mode",
-    "BatteryLifeState": "/Settings/CGwacs/BatteryLife/State",
-    "GridSetpoint": "/Settings/CGwacs/AcPowerSetPoint",
-}
-BATTERY = {
-    "BatteryConnected": "/Connected",
-    "ChargeCurrentLimit": "/Info/MaxChargeCurrent",
-}
-VEBUS = {
-    "VebusConnected": "/Connected",
-    "Phases": "/Ac/NumberOfPhases",
-    "EssAssistant": "/Hub4/AssistantId",
-    "ActiveInput": "/Ac/ActiveIn/ActiveInput",
-    "VebusChargeCurrentLimit": "/BatteryOperationalLimits/MaxChargeCurrent",
-    **{f"L{i}/OutputPower": f"/Ac/Out/L{i}/P" for i in (1, 2, 3)},
-    **{f"L{i}/InputPower": f"/Ac/ActiveIn/L{i}/P" for i in (1, 2, 3)},
-}
-MPPT = {
-    "Instance": "/DeviceInstance",
-    "Connected": "/Connected",
-    "Voltage": "/Dc/0/Voltage",
-    "Current": "/Dc/0/Current",
-}
-FIELDS = (
-    *SYSTEM,
-    *SETTINGS,
-    *BATTERY,
-    *VEBUS,
-    *(f"Mppt{i}/{key}" for i in (1, 2) for key in MPPT),
-)
-
-
-def _number(value: object) -> float | None:
-    # A Venus invalid value is an empty D-Bus array. Never convert that to zero.
-    if (
-        not isinstance(value, bool)
-        and isinstance(value, (int, float))
-        and math.isfinite(value)
-    ):
-        if isinstance(value, int):
-            return int(value)
-        return float(value)
-    return None
 
 
 def _requests(services: Row) -> Requests:
@@ -101,7 +62,7 @@ class VictronReader:
         self.bus = bus
         self.clock = clock
         self.started: float | None = None
-        self.snapshot: Snapshot | None = None
+        self.snapshot: GXSnapshot | None = None
         self._batch = 0
 
     def poll(self, on_result: Callable[[], None]) -> None:
@@ -116,7 +77,7 @@ class VictronReader:
 
         def finish(data: Row) -> None:
             if 0 <= self.clock() - now <= 2:
-                self.snapshot = (now, {k: _number(v) for k, v in data.items()})
+                self.snapshot = GXSnapshot.capture(now, data)
             else:
                 self.snapshot = None
             self.started = None

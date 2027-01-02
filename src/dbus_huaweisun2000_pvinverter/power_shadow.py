@@ -1,10 +1,10 @@
 """Compare two zero-export estimates from existing PV and meter samples only."""
 
-import math
 from collections.abc import Callable
 from typing import TypeGuard
 
 from .telemetry import Row
+from .samples import Fields, MeterSample, PVSample, meter_state, number, UnixSeconds
 from .power_limiter import PowerLimiter
 
 ROOT = "/Diagnostics/Shadow/"
@@ -44,14 +44,10 @@ def empty(state: str) -> Row:
     return fields
 
 
-def _power(value: object) -> TypeGuard[float]:
-    # Signed 32-bit Huawei power readings exclude the two sentinel values.
-    return (type(value) is float or type(value) is int) and -(2**31) < value < 2**31 - 1
-
-
 def _fresh(stamp: object, now: float) -> TypeGuard[float]:
     return (
         (type(stamp) is float or type(stamp) is int)
+        and number(stamp) is not None
         and stamp > 0
         and 0 <= now - stamp <= MAX_AGE
     )
@@ -60,77 +56,48 @@ def _fresh(stamp: object, now: float) -> TypeGuard[float]:
 def _time_issue(source: str, stamp: object, now: float) -> str:
     if (
         (type(stamp) is not int and type(stamp) is not float)
-        or not math.isfinite(stamp)
+        or number(stamp) is None
         or stamp <= 0
     ):
         return source + "-invalid"
     return source + ("-future" if stamp > now else "-expired")
 
 
-def meter_only(meter: Row) -> Row:
+def meter_only(meter: Fields) -> Row:
     """Estimate site export pressure without assuming any available PV."""
-    if meter.get("State") != "online":
-        return empty(meter.get("State") or "meter-unavailable")
-    if type(meter.get("Type")) is not int or meter["Type"] != 1:
-        return empty("unsupported-topology")
-    total = meter.get("Power")
-    if not _power(total):
-        return empty("invalid-meter")
-    phases: list[float] = []
-    for i in (1, 2, 3):
-        phase = meter.get(f"L{i}/Power")
-        if not _power(phase):
-            return empty("invalid-meter")
-        phases.append(phase)
-    if abs(total - sum(phases)) > max(5, 0.01 * sum(map(abs, phases))):
-        return empty("meter-mismatch")
+    reading = MeterSample.parse(meter)
+    return empty(reading) if isinstance(reading, str) else _meter_row(reading)
 
-    # Huawei reports export as positive. Expose the Victron sign here.
-    worst = max(phases)
+
+def _meter_row(reading: MeterSample) -> Row:
+    phases = reading.phases_w
+    worst = min(phases)
     result = empty("meter-only")
     result.update(
-        LastUpdateTimestamp=meter["LastUpdateTimestamp"],
-        GridPower=-total,
+        LastUpdateTimestamp=reading.timestamp,
+        GridPower=reading.grid_w,
         LimitingPhase=phases.index(worst) + 1,
     )
     for i, power in enumerate(phases, 1):
-        result[f"L{i}/GridPower"] = -power
-    result["Total/RequiredReduction"] = max(0, total)
-    result["PerPhase/RequiredReduction"] = max(0, 3 * worst)
+        result[f"L{i}/GridPower"] = power
+    result["Total/RequiredReduction"] = max(0, -reading.grid_w)
+    result["PerPhase/RequiredReduction"] = max(0, -3 * worst)
     return result
 
 
-def pv_problem(pv: Row | None, pv_time: float, now: float) -> str | None:
-    if not pv:
-        return "inverter-offline"
-    generation = pv.get("/Ac/Power")
-    maximum = pv.get("/Ac/MaxPower")
-    if pv.get("/Ac/NumberOfPhases") != 3:
-        return "unsupported-topology"
-    if not (
-        _power(generation)
-        and _power(maximum)
-        and 0 <= generation <= maximum
-        and maximum >= 1
-        and int(maximum) == maximum
-    ):
-        return "invalid-power"
-    if generation == 0:
-        return "idle"
-    status = pv.get("/Diagnostics/DeviceStatus")
-    if status not in (512, 513):
-        return "inverter-unavailable"
-    if not _fresh(pv_time, now):
-        return "stale"
-    return None
+def pv_problem(pv: Fields | None, pv_time: float, now: float) -> str | None:
+    reading = PVSample.parse(pv, pv_time)
+    if isinstance(reading, str):
+        return reading
+    return None if _fresh(reading.started, now) else "stale"
 
 
 class PowerShadow:
     """Keep separate rise holds for total and symmetric three-phase estimates."""
 
     def __init__(self) -> None:
-        self._last_pv: float | None = None
-        self._last: float | None = None
+        self._last_pv: UnixSeconds | None = None
+        self._last: UnixSeconds | None = None
         self._maximum: int | None = None
         self._limiters: dict[str, PowerLimiter] = {}
 
@@ -140,7 +107,7 @@ class PowerShadow:
         return empty(state)
 
     def update(
-        self, pv: Row | None, pv_time: float, meter: Row | None, now: float
+        self, pv: Fields | None, pv_time: float, meter: Fields | None, now: float
     ) -> Row | None:
         """Return a complete diagnostic snapshot, or None between valid pairs."""
         stamp = meter.get("LastUpdateTimestamp") if meter is not None else None
@@ -152,19 +119,17 @@ class PowerShadow:
                 ("PvStartTimestamp", pv_time),
                 ("MeterTimestamp", stamp),
             ):
-                if (type(value) is float or type(value) is int) and math.isfinite(
-                    value
-                ):
+                if number(value) is not None:
                     row[name] = value
             return row
 
         if meter is not None and meter.get("State") != "online":
-            return self.reset(meter.get("State") or "meter-unavailable")
-        problem = pv_problem(pv, pv_time, now)
-        if problem == "stale":
+            return self.reset(meter_state(meter))
+        reading = PVSample.parse(pv, pv_time)
+        if isinstance(reading, str):
+            return self.reset(reading)
+        if not _fresh(reading.started, now):
             return stale(_time_issue("pv", pv_time, now))
-        if problem:
-            return self.reset(problem)
         if meter is None:
             if self._last is not None and (
                 not _fresh(self._last, now) or not _fresh(self._last_pv, now)
@@ -172,18 +137,17 @@ class PowerShadow:
                 return stale("pair-expired")
             return None
 
-        assert pv is not None
-        return self._pair(pv, pv_time, meter, stamp, now, stale)
+        return self._pair(reading, meter, stamp, now, stale)
 
     def _pair(
         self,
-        pv: Row,
-        pv_time: float,
-        meter: Row,
-        stamp: float | None,
+        pv: PVSample,
+        meter: Fields,
+        stamp: object,
         now: float,
         stale: Callable[[str], Row],
     ) -> Row:
+        pv_time = pv.started
         if not _fresh(stamp, now):
             return stale(_time_issue("meter", stamp, now))
         if self._last is not None and stamp <= self._last:
@@ -192,16 +156,15 @@ class PowerShadow:
             return stale("pv-not-advanced")
         if abs(stamp - pv_time) > MAX_SKEW:
             return stale("pair-skew")
-        result = meter_only(meter)
-        if result["State"] != "meter-only":
-            return self.reset(result["State"])
+        reading = MeterSample.parse(meter)
+        if isinstance(reading, str):
+            return self.reset(reading)
+        return self._estimate(pv, reading)
 
-        return self._estimate(pv, pv_time, stamp, result)
-
-    def _estimate(self, pv: Row, pv_time: float, stamp: float, result: Row) -> Row:
-        generation = pv["/Ac/Power"]
-        maximum = int(pv["/Ac/MaxPower"])
-        status = pv["/Diagnostics/DeviceStatus"]
+    def _estimate(self, pv: PVSample, meter: MeterSample) -> Row:
+        generation, maximum = pv.generation_w, pv.rated_w
+        pv_time, stamp = pv.started, meter.timestamp
+        result = _meter_row(meter)
         if self._maximum != maximum or not _fresh(self._last, stamp):
             self._limiters = {mode: PowerLimiter(maximum) for mode in MODES}
         self._last_pv, self._last, self._maximum = pv_time, stamp, maximum
@@ -211,12 +174,12 @@ class PowerShadow:
             MeterTimestamp=stamp,
             Generation=generation,
             MaxPower=maximum,
-            DeviceStatus=int(status),
+            DeviceStatus=pv.status,
         )
         # Keep other sources and loads fixed. A 3 W change in symmetric PV
         # changes each phase's flow by 1 W.
-        worst = result[f"L{result['LimitingPhase']}/GridPower"]
-        for mode, flow in (("Total", result["GridPower"]), ("PerPhase", 3 * worst)):
+        worst = min(meter.phases_w)
+        for mode, flow in (("Total", meter.grid_w), ("PerPhase", 3 * worst)):
             target = int(max(0, min(maximum, generation + flow)))
             decision = self._limiters[mode].update(stamp, target)
             reduction = max(0, generation - decision.limit_watts)

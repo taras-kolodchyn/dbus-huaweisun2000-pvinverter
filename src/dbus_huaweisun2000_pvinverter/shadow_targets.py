@@ -2,7 +2,7 @@
 
 from dataclasses import dataclass
 
-from .power_shadow import _power
+from .samples import GridPair, Percent, Watts, is_power as _power
 from .telemetry import Row
 
 
@@ -33,6 +33,18 @@ def ess_mode(row: Row) -> str | None:
     if state in range(10, 13):
         return "optimized"
     return None
+
+
+@dataclass(frozen=True, slots=True)
+class ChargeLimits:
+    soc: Percent
+    bms_w: Watts
+    vebus_w: Watts
+
+    def remaining(self, solar_w: Watts) -> int:
+        if self.soc == 100.0:
+            return 0
+        return int(max(0, min(self.bms_w - solar_w, self.vebus_w)))
 
 
 def charge_budget(row: Row) -> int | None:
@@ -69,9 +81,8 @@ def charge_budget(row: Row) -> int | None:
         or ve < 0
     ):
         return None
-    if soc == 100:
-        return 0
-    return int(max(0, min(v * ccl - solar, v * ve)))
+    limits = ChargeLimits(Percent(soc), Watts(v * ccl), Watts(v * ve))
+    return limits.remaining(Watts(solar))
 
 
 def source_matches(row: Row) -> bool:
@@ -90,7 +101,7 @@ def source_matches(row: Row) -> bool:
     return bool(row["Source"] == row["AcInput1" if active == 0 else "AcInput2"])
 
 
-def grid_target(row: Row, pair: Row, budget: int) -> Target | Blocked:
+def grid_target(row: Row, pair: GridPair, budget: int) -> Target | Blocked:
     if not row["EssMode"] or row["EssMode"] == "external":
         return Blocked("ess-unavailable", "unsupported-ess-mode")
     if row["DynamicEssError"] not in (None, 0) or (
@@ -99,10 +110,10 @@ def grid_target(row: Row, pair: Row, budget: int) -> Target | Blocked:
         return Blocked("ess-unavailable", "dynamic-ess-error")
     if not _power(row["GridSetpoint"]) or not _power(row["BatteryPower"]):
         return Blocked("gx-unavailable", "invalid-grid-or-battery-power")
-    flow = pair["GridPower"]
+    flow: float = pair.grid_w
     reason = "total"
     if row["Hub4Mode"] == 2:
-        flow = 3 * min(pair[f"L{i}/GridPower"] for i in (1, 2, 3))
+        flow = 3 * min(pair.phases_w)
         reason = "per-phase"
     # BatteryPower includes MPPT. Never count hypothetical charging as load.
     allowed = min(row["Voltage"] * row["ChargeCurrentLimit"], row["MpptPower"] + budget)
@@ -110,12 +121,12 @@ def grid_target(row: Row, pair: Row, budget: int) -> Target | Blocked:
         allowed = 0
     excess = max(0, row["BatteryPower"] - allowed)
     return Target(
-        pair["Generation"] + flow - max(0, row["GridSetpoint"]) - excess, reason
+        pair.generation_w + flow - max(0, row["GridSetpoint"]) - excess, reason
     )
 
 
 def source_target(
-    row: Row, pair: Row, pair_time: float | None, now: float
+    row: Row, pair: GridPair | str, pair_time: float | None, now: float
 ) -> Target | Blocked:
     budget = row["ChargeBudget"]
     output = [row[f"L{i}/OutputPower"] for i in (1, 2, 3)]
@@ -124,8 +135,8 @@ def source_target(
     if row["Mode"] == "island":
         # AC-Out Quattro output is signed load minus generation.
         return Target(row["Generation"] + sum(output) + budget, "island-balance")
-    if row["MeterState"] != "active" or pair_time is None:
+    if isinstance(pair, str) or row["MeterState"] != "active" or pair_time is None:
         return Blocked("meter-lost", row["MeterState"])
-    row["Generation"] = pair["Generation"]
+    row["Generation"] = pair.generation_w
     row["SampleAge"] = int(now - pair_time)
     return grid_target(row, pair, budget)

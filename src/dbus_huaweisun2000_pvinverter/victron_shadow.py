@@ -1,8 +1,17 @@
 """Diagnostic-only AC source transitions. All ages use the same monotonic clock."""
 
 from .power_limiter import PowerLimiter
-from .power_shadow import MAX_AGE, MAX_SKEW, _power
-from .victron_reader import FIELDS, Snapshot
+from .power_shadow import MAX_AGE, MAX_SKEW
+from .gx_schema import FIELDS
+from .samples import (
+    Fields,
+    GridPair,
+    GXSnapshot,
+    PowerDecision,
+    Watts,
+    is_power,
+    pv_output,
+)
 from .telemetry import Row
 from .shadow_targets import (
     Blocked,
@@ -14,6 +23,7 @@ from .shadow_targets import (
 )
 
 ROOT = "/Diagnostics/Shadow/Victron/"
+Snapshot = tuple[float, Fields]
 GX_MAX_AGE = 5
 SOURCES = {1: "grid", 2: "generator", 240: "island"}
 OUTPUTS = (
@@ -52,7 +62,7 @@ class VictronShadow:
         self._pv_time: float | None = None
         self._pair_time: float | None = None
         self._fault: str | None = "waiting"
-        self._pair: Row = {"State": "waiting"}
+        self._pair: GridPair | str = "waiting"
         self._generation: float = 0
         self._maximum = 0
         self._last_seen: float | None = None
@@ -63,39 +73,51 @@ class VictronShadow:
         self._context: tuple[object, ...] | None = None
         self._matched: tuple[float, float] | None = None
         self._limiter: PowerLimiter | None = None
-        self._decision: Row | None = None
+        self._decision: PowerDecision | None = None
+
+    def expire(self, pv_lost: bool) -> None:
+        self._pair = "meter-timeout"
+        self._pair_time = None
+        if pv_lost:
+            self._fault = "pv-timeout"
+        if pv_lost or (self._context and self._context[0] == "grid"):
+            self._reset()
 
     def observe(
-        self, stamp: float, pv: Row | None, problem: str | None, pair: Row | None
+        self, stamp: float, pv: Fields | None, problem: str | None, pair: Fields | None
     ) -> None:
         """Accept only prevalidated PV and the original matched meter pair."""
         if self._pv_time is not None and not 0 < stamp - self._pv_time <= MAX_AGE:
             self._reset()
-            self._pair = {"State": "stale"}
+            self._pair = "stale"
         self._fault = problem
         self._pv_time = stamp
         if problem:
-            self._pair = {"State": problem}
+            self._pair = problem
             self._reset()
             return
         assert pv is not None
-        self._generation = pv["/Ac/Power"]
-        if self._maximum != pv["/Ac/MaxPower"]:
-            self._pair = {"State": "waiting"}
-        self._maximum = int(pv["/Ac/MaxPower"])
+        output = pv_output(pv)
+        if output is None:
+            self._fault = self._pair = "invalid-power"
+            self._reset()
+            return
+        self._generation, rating = output
+        if self._maximum != rating:
+            self._pair = "waiting"
+        self._maximum = rating
         if pair is not None:
             self._pair_time = stamp
-            self._pair = pair
+            self._pair = GridPair.parse(pair)
 
     def _meter_clock(self, row: Row, now: float) -> float | None:
-        row["MeterState"] = self._pair["State"]
-        row["PairTimestamp"] = self._pair.get("MeterTimestamp")
-        if row["MeterState"] != "active" or self._pair_time is None:
+        if isinstance(self._pair, str):
+            row["MeterState"] = self._pair
             return None
-        # Transfer only the wall-clock difference to the monotonic clock.
-        stamp = self._pair_time
-        if row["PairTimestamp"] is not None:
-            stamp += row["PairTimestamp"] - self._pair["PvStartTimestamp"]
+        row["MeterState"] = "active"
+        row["PairTimestamp"] = self._pair.timestamp
+        assert self._pair_time is not None
+        stamp = self._pair_time + self._pair.offset
         if not all(0 <= now - t <= MAX_AGE for t in (stamp, self._pair_time)):
             row["MeterState"] = "meter-timeout"
         return stamp
@@ -104,12 +126,16 @@ class VictronShadow:
     def _gx(row: Row, now: float, snapshot: Snapshot | None) -> float | None:
         gx_time = None
         if snapshot is not None and 0 <= now - snapshot[0] <= GX_MAX_AGE:
-            gx_time, values = snapshot
+            gx_time, values = (
+                snapshot
+                if isinstance(snapshot, GXSnapshot)
+                else GXSnapshot.capture(*snapshot)
+            )
             row.update({k: values.get(k) for k in FIELDS})
         row["Mode"] = SOURCES.get(row["Source"], "unknown")
         row["EssMode"] = ess_mode(row)
         inputs = [row[f"L{i}/InputPower"] for i in (1, 2, 3)]
-        if row["Mode"] == "generator" and all(map(_power, inputs)):
+        if row["Mode"] == "generator" and all(map(is_power, inputs)):
             row["Backfeed"] = sum(max(0, -p) for p in inputs)
         row["ChargeBudget"] = _charge_budget(row)
         return gx_time
@@ -194,8 +220,8 @@ class VictronShadow:
     ) -> bool:
         """A repeated PV sample can only tighten an existing decision."""
         if self._matched is not None and self._matched[0] == stamp:
-            if self._decision is not None and target >= self._decision["Target"]:
-                row.update(self._decision)
+            if self._decision is not None and target >= self._decision.target_w:
+                row.update(self._decision.fields())
                 return False
             if self._limiter is not None and skew > MAX_SKEW:
                 self._decision = None
@@ -203,7 +229,7 @@ class VictronShadow:
                 return False
             return True
         if skew > MAX_SKEW:
-            if gx_time > stamp:
+            if gx_time >= stamp:
                 self._stop(row, "waiting", "unsynchronized")
             else:
                 row.update(State="waiting", Reason="waiting-for-gx")
@@ -242,13 +268,13 @@ class VictronShadow:
             reason = "battery-full"
         elif row["ChargeBudget"] == 0:
             reason = "no-charge-headroom"
-        self._decision = dict(
-            State=row["Mode"],
-            Reason=reason,
-            Target=target,
-            Limit=decision.limit_watts,
-            LimiterReason=decision.reason,
-            Reduction=max(0, row["Generation"] - decision.limit_watts),
+        self._decision = PowerDecision(
+            row["Mode"],
+            reason,
+            target,
+            decision.limit_watts,
+            decision.reason,
+            Watts(max(0, row["Generation"] - decision.limit_watts)),
         )
-        row.update(self._decision)
+        row.update(self._decision.fields())
         return row

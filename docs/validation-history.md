@@ -1,10 +1,35 @@
-# Driver validation history through ecc988f
+# Driver validation history through 5bb5fab
 
 This archive preserves the results previously reported in [PR #12](https://github.com/taras-kolodchyn/dbus-huaweisun2000-pvinverter/pull/12). Counts and scenarios refer to the named revisions. Older tests include controls that have since been removed. Simulations describe offline behavior only. See the [local checks](development.md#driver-coverage-and-mutation-tests) for the current procedure.
 
-The install checks for these older revisions could return success before testing installation. The later lifecycle test requires a completion marker and checks boot and removal from `/` under `sh`.
+## Driver architecture and CI · [cf80e44](https://github.com/taras-kolodchyn/dbus-huaweisun2000-pvinverter/commit/cf80e44eeb2bc8b67b00632282d922b83bcd042f)
+
+Separated Modbus reads, D-Bus publication, polling and Shadow sample matching. Timer ticks cannot overlap reads. Failed worker submissions invalidate readings and schedule a retry. Clock rollback invalidates cached blocks.
+
+The lifecycle test now verifies boot and removal from `/` under `sh`. This exposed a Bash-only path lookup in both scripts. Both now use `$0`. No deployment, Huawei writes or changes to trial 42019.
+
+**2,704 tests and 242 subtests passed** locally and on GitHub with Python 3.12.16. All 350 synthetic polling cycles matched ecc988f, including requests and published values. The monitoring contract checks 304 D-Bus paths, initial types and write permissions. The PyModbus TCP loopback observed only FC03 reads.
+
+| Local coverage | ecc988f | cf80e44 | Required |
+|---|---:|---:|---:|
+| Driver statements | 99.32% | 3,199/3,220 (99.35%) | 99% |
+| Driver branches | 98.08% | 926/940 (98.51%) | 98% |
+| Tool branches | 95.82% | 3,734/3,896 (95.84%) | 95% |
+| Tools combined | 97.38% | 13,917/14,291 (97.38%) | 95% |
+
+Coverage uses `--branch --source=src,tools`. CI checks raw counts and all source files even if the parent run fails.
+
+- **Extended Hypothesis run** (`HUAWEI_STRESS=1`) passed 120,000 examples across six properties plus 500 event sequences. Cases included signed phase readings, stale samples, invalid power, midnight rollover, backoff, BMS and MPPT constraints, source changes, connection loss and restart. CI uses the shorter profile.
+- **Mutation tests** detected 100 of 101 selected changes. The remaining comparison in `pv_summary` is a reviewed equivalent. No unreviewed survivors.
+- Black, Flake8, McCabe ≤ 10, strict mypy (99 files) and diff checks passed. The Debian lifecycle test verified configuration, installation, boot and removal. The isolated Venus container verified PV and Smart Meter telemetry. These runs do not establish physical inverter response.
+
+[First CI run](https://github.com/taras-kolodchyn/dbus-huaweisun2000-pvinverter/actions/runs/53275402731) confirmed the local counts. The parent tests passed in 370 s, beyond the 6 min step limit, so GitHub omitted the deltas. [5bb5fab](https://github.com/taras-kolodchyn/dbus-huaweisun2000-pvinverter/commit/5bb5fab66dceb5769dced31fc9026f3803846b30) allows 10 min for the parent, 25 min overall and warns on comparison failure.
+
+[Python CI](https://github.com/taras-kolodchyn/dbus-huaweisun2000-pvinverter/actions/runs/53277115268) and [CodeQL](https://github.com/taras-kolodchyn/dbus-huaweisun2000-pvinverter/actions/runs/53277110431) passed. All six coverage deltas were 0.00 pp against cf80e44, as expected for a workflow-only change. The table compares the driver refactor to ecc988f.
 
 ## Offline tool coverage · ecc988f
+
+The install checks through ecc988f could return success before testing installation. The later lifecycle test requires a completion marker and checks boot and removal from `/` under `sh`.
 
 **2,677 tests and 242 subtests passed** locally on Python 3.15.3. Black, Flake8/C901, strict mypy (94 files) and `git diff --check` passed.
 
@@ -22,7 +47,9 @@ Tests cover malformed Modbus replies, crash recovery, stale readings, shading, g
 
 aea9f45 · 2,597 tests + 242 subtests · [CI](https://github.com/taras-kolodchyn/dbus-huaweisun2000-pvinverter/actions/runs/53270140825) · [CodeQL](https://github.com/taras-kolodchyn/dbus-huaweisun2000-pvinverter/actions/runs/53270137018)
 
-## Offline tool refactor checks · dfa1478
+## Offline tool refactor checks · [dfa1478](https://github.com/taras-kolodchyn/dbus-huaweisun2000-pvinverter/commit/dfa14781a8e96946280308f6dbbc967c72117671)
+
+Split 46 complex functions across 30 tools. The ESS planner now handles readback, limit calculation and dispatch separately. Shadow replay advances each policy on the same sample, while house accounting and CSV output run independently. CI now checks McCabe complexity across `src/` and `tools/` with a limit of 10. This revision leaves the installed driver, Cerbo configuration and scheduled 42019 trial unchanged.
 
 2,443 local tests passed, including 13 regressions for foreign limits, ramps, inputs and meter history.
 
@@ -42,6 +69,10 @@ aea9f45 · 2,597 tests + 242 subtests · [CI](https://github.com/taras-kolodchyn
 [Python CI](https://github.com/taras-kolodchyn/dbus-huaweisun2000-pvinverter/actions/runs/53267871406) and [CodeQL](https://github.com/taras-kolodchyn/dbus-huaweisun2000-pvinverter/actions/runs/53267865580) passed for dfa1478.
 
 ## Driver and simulator refactor · [ccb30b9](https://github.com/taras-kolodchyn/dbus-huaweisun2000-pvinverter/commit/ccb30b9afc5e25b9d2d950db1a060b06d1647c6d)
+
+D-Bus path registration, Modbus group decoding and cache freshness, and Shadow Mode target calculations now live in separate modules. Single and grouped reads share the same scaling rules. The private ESS lab separates writer identity, telemetry checks, command planning and feedback. The write-budget replay keeps plant state and energy totals across a simulated controller restart.
+
+[Strict mypy](https://github.com/taras-kolodchyn/dbus-huaweisun2000-pvinverter/blob/ccb30b9afc5e25b9d2d950db1a060b06d1647c6d/README.md#strict-type-checks) covers all 32 driver modules and 62 tool modules for Python 3.12, using local platform stubs. Dynamic D-Bus values and JSON still require runtime checks. Control stays in the lab. No deployment, hardware writes or changes to the scheduled 42019 trial.
 
 **2,430 local tests passed** on Python 3.15.3 (+18). New tests cover invalid meter totals, text in numeric registers, scaled status codes, isolated caches, failed refreshes, fallback settings and loss or replacement of the D-Bus writer. Black, Flake8, strict mypy and `git diff --check` passed locally.
 

@@ -136,15 +136,10 @@ class DbusSun2000Service:
         if meter_mode == config.SMART_METER_INDICATORS:
             self._start_indicators(service_factory, serialnumber, language)
 
-        # Keep the panel and the independent freshness check alive during retries.
-        responsive = any(
-            x is not None
-            for x in (self._indicators, self._gx_reader, self._probe, monitor)
-        )
         self._cycle = PollCoordinator(
             data_connector,
             PVPublisher(self._dbusservice, servicename, initial_poll),
-            executor=read_executor if responsive else None,
+            executor=read_executor,
             meter=self._smart_meter,
             probe=self._probe,
             monitor=monitor,
@@ -152,10 +147,13 @@ class DbusSun2000Service:
             on_pv=lambda watts: self._refresh_panel(watts=watts),
             on_meter=self._meter_result,
             on_probe=self._probe_result,
+            on_expire=self._expire,
         )
         if self._gx_reader is not None:
             self._poll_victron()
             self._timeout_add(2000, self._poll_victron)
+        if read_executor is not None:
+            self._timeout_add(1000, self._cycle.watchdog)
         self._schedule_next_update(initial_poll.interval_ms)
 
     def _add_diagnostics(self, meter_mode: int | None) -> None:
@@ -298,6 +296,15 @@ class DbusSun2000Service:
 
     def _update(self) -> bool:
         return self._cycle.update()
+
+    def _expire(self, pv_lost: bool) -> None:
+        if self._shadow is not None:
+            self._shadow.expire(pv_lost)
+        if self._smart_meter is not None:
+            state = "inverter-offline" if pv_lost else "offline"
+            self._publish_smart_meter(empty_snapshot(state))
+        if pv_lost and self._probe is not None:
+            self._probe_result(power_readiness.empty("unavailable"))
 
     def _meter_result(
         self, observation: PVObservation, snapshot: Sample | None, publish: bool
