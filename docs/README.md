@@ -1,7 +1,21 @@
 # Technical guides
 
-For a GX installation, start with the [illustrated guide](https://github.com/taras-kolodchyn/dbus-huaweisun2000-pvinverter/wiki).
-Use the instructions in the same checkout as the driver when working on code.
+**v2.0 is in development.** These guides describe the code in this checkout.
+
+**v2.0 will support only Cerbo GX running Venus OS v3.90 or later.** Earlier Venus OS versions and other GX devices will be unsupported.
+
+For a working GX, use the [stable v1.2.1 ZIP](https://github.com/taras-kolodchyn/dbus-huaweisun2000-pvinverter/releases/tag/v1.2.1) and the [illustrated installation guide](https://github.com/taras-kolodchyn/dbus-huaweisun2000-pvinverter/wiki/Install-on-Venus-OS).
+
+## Choose the right guide
+
+| What you want to do | Where to start |
+| --- | --- |
+| View PV power, phase readings and energy with v1.2.1 | [Cerbo GX](https://github.com/taras-kolodchyn/dbus-huaweisun2000-pvinverter/wiki/Verify-on-GX) · [VRM](https://github.com/taras-kolodchyn/dbus-huaweisun2000-pvinverter/wiki/Verify-in-VRM) |
+| Check which settings your installed driver supports | [Compare versions](https://github.com/taras-kolodchyn/dbus-huaweisun2000-pvinverter/wiki/Driver-versions) |
+| Investigate status, meter readings or PV strings in a development checkout | [Monitoring references](#monitoring-references) |
+| Compare proposed power limits without controlling equipment | [Shadow Mode](shadow-mode.md) · [Offline simulation](ess-simulation.md) |
+
+## Work on the driver
 
 - [Project layout](development.md#project-layout)
 - [Local workflow and CI](development.md#local-workflow)
@@ -10,7 +24,9 @@ Use the instructions in the same checkout as the driver when working on code.
 
 ## Monitoring references
 
-These references track this checkout. The [Wiki](https://github.com/taras-kolodchyn/dbus-huaweisun2000-pvinverter/wiki) distinguishes released features from PR previews.
+The following features are under development for v2.0. The stable v1.2.1 package
+does not include the meter, string diagnostics, Shadow Mode or the power probe.
+The monitoring driver sends no power commands to Huawei.
 
 - [Status codes and communication failures](inverter-status.md)
 - [Smart Meter modes, displays and D-Bus paths](smart-meter.md)
@@ -37,9 +53,17 @@ tests expose simulated writable limits. None of these experiments enables invert
 
 ## Runtime settings
 
-Use [configure.sh](https://github.com/taras-kolodchyn/dbus-huaweisun2000-pvinverter/wiki/Configure-the-inverter) on the GX. The script stores
-connection settings under `/Settings/HuaweiSUN2000`. Inspect them with `dbus-spy`
-or `sh configure.sh --show`. The VRM instance is stored separately under
+Check the installed script on the GX before using a development option. Both commands are read-only.
+
+```sh
+cd /data/dbus-huaweisun2000-pvinverter &&
+sh configure.sh --help &&
+sh configure.sh --show
+```
+
+Use the [stable configuration guide](https://github.com/taras-kolodchyn/dbus-huaweisun2000-pvinverter/wiki/Configure-the-inverter) for the Modbus endpoint and PV position.
+The script stores connection settings under `/Settings/HuaweiSUN2000`.
+The VRM instance is stored separately under
 `/Settings/Devices/HuaweiSUN2000/ClassAndVrmInstance`.
 
 For a development process, `DBUS_HUAWEISUN2000_LOGLEVEL` changes logging.
@@ -55,9 +79,11 @@ start one foreground process from the checkout with:
 PYTHONPATH="$PWD/src" python3 -m dbus_huaweisun2000_pvinverter
 ```
 
-Use a release ZIP for the normal installation. For source testing you can copy
-the checkout to an unused working directory over SCP or download the main branch
-into an empty directory. The branch archive extracts a folder with a `-main` suffix.
+## Download development sources
+
+The `main.zip` archive contains unfinished v2.0 code. Extract it in an empty working
+directory for testing. Keep it separate from the installed driver under `/data`.
+For reproducible tests, record the exact Git commit or use a pinned checkout.
 
 ```sh
 wget https://github.com/taras-kolodchyn/dbus-huaweisun2000-pvinverter/archive/refs/heads/main.zip -O dbus-huaweisun2000-pvinverter-main.zip

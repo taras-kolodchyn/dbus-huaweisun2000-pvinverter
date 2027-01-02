@@ -10,7 +10,12 @@ Monitor your Huawei SUN2000 on a Cerbo GX and in the VRM Portal.
 a native PV inverter service on Venus OS. The driver sends no power commands
 and reconnects automatically after a lost connection.
 
-**[Wiki · Illustrated setup guide](https://github.com/taras-kolodchyn/dbus-huaweisun2000-pvinverter/wiki)** · [Download release ZIP](https://github.com/taras-kolodchyn/dbus-huaweisun2000-pvinverter/releases/latest/download/dbus-huaweisun2000-pvinverter.zip) · [Troubleshooting](https://github.com/taras-kolodchyn/dbus-huaweisun2000-pvinverter/wiki/Troubleshooting)
+Use **[v1.2.1](https://github.com/taras-kolodchyn/dbus-huaweisun2000-pvinverter/releases/tag/v1.2.1)** for stable GX installations.
+
+> **[v2.0 is in development](https://github.com/taras-kolodchyn/dbus-huaweisun2000-pvinverter/wiki/Driver-versions)** on `main`. It will support **Cerbo GX only, with Venus OS v3.90 or later**.
+> Earlier Venus OS versions and other GX devices will be unsupported.
+
+**[Wiki · Illustrated setup guide](https://github.com/taras-kolodchyn/dbus-huaweisun2000-pvinverter/wiki)** · [Download latest stable ZIP](https://github.com/taras-kolodchyn/dbus-huaweisun2000-pvinverter/releases/latest/download/dbus-huaweisun2000-pvinverter.zip) · [Troubleshooting](https://github.com/taras-kolodchyn/dbus-huaweisun2000-pvinverter/wiki/Troubleshooting)
 
 ![Cerbo GX showing Huawei SUN2000 at 545 W, three AC phases and AC input 2](https://raw.githubusercontent.com/wiki/taras-kolodchyn/dbus-huaweisun2000-pvinverter/assets/gx-position.png)
 
@@ -18,6 +23,8 @@ and reconnects automatically after a lost connection.
 each phase. [See the GX walkthrough in the Wiki](https://github.com/taras-kolodchyn/dbus-huaweisun2000-pvinverter/wiki/Verify-on-GX).
 
 ## Requirements
+
+The following requirements apply to **v1.2.1**.
 
 - Cerbo GX or another compatible device running Venus OS (**v3.71+**) with Python 3.12.
   Tested on Cerbo GX through v3.87. Venus OS below v3.71 is not supported.
@@ -28,7 +35,7 @@ This project now targets **GUI-v2 only**.
 
 ## Quick start
 
-For a **new installation** on the GX, [check compatibility](https://github.com/taras-kolodchyn/dbus-huaweisun2000-pvinverter/wiki/Before-you-start)
+For a **new v1.2.1 installation** on the GX, [check compatibility](https://github.com/taras-kolodchyn/dbus-huaweisun2000-pvinverter/wiki/Before-you-start)
 and note your Modbus host, port and unit ID. If the driver is already installed,
 follow [Update and remove](https://github.com/taras-kolodchyn/dbus-huaweisun2000-pvinverter/wiki/Update-and-remove) to preserve the previous version.
 
@@ -41,7 +48,7 @@ The command stops if the installation directory exists. See the
 cd /data &&
 mkdir dbus-huaweisun2000-pvinverter &&
 cd dbus-huaweisun2000-pvinverter &&
-wget https://github.com/taras-kolodchyn/dbus-huaweisun2000-pvinverter/releases/latest/download/dbus-huaweisun2000-pvinverter.zip -O driver.zip &&
+wget https://github.com/taras-kolodchyn/dbus-huaweisun2000-pvinverter/releases/download/v1.2.1/dbus-huaweisun2000-pvinverter.zip -O driver.zip &&
 unzip -q driver.zip &&
 bash install.sh
 ```
@@ -85,7 +92,7 @@ tail -n 20 /var/log/dbus-huaweisun2000/current | tai64nlocal
 ## Documentation and support
 
 - **Owners** · [Wiki](https://github.com/taras-kolodchyn/dbus-huaweisun2000-pvinverter/wiki) · [Connection problems](https://github.com/taras-kolodchyn/dbus-huaweisun2000-pvinverter/wiki/Troubleshooting) · [Restart, update or uninstall](https://github.com/taras-kolodchyn/dbus-huaweisun2000-pvinverter/wiki/Update-and-remove)
-- **Developers** · [Technical guides](docs/) · [Contributing](CONTRIBUTING.md).
+- **Developers** · [v2.0 development guides](docs/) · [Contributing](CONTRIBUTING.md).
   The playground pins the simulator to Modbus unit `1`.
 - **Community** · [Discussions](https://github.com/taras-kolodchyn/dbus-huaweisun2000-pvinverter/discussions) · [Report an issue](https://github.com/taras-kolodchyn/dbus-huaweisun2000-pvinverter/issues)
 - **Support** · [PrivatBank](https://www.privat24.ua/send/h21hq)
