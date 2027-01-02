@@ -94,7 +94,7 @@ tail -n 20 /var/log/dbus-huaweisun2000/current | tai64nlocal
 ## Documentation and support
 
 - **Owners** · [Wiki](https://github.com/taras-kolodchyn/dbus-huaweisun2000-pvinverter/wiki) · [Connection problems](https://github.com/taras-kolodchyn/dbus-huaweisun2000-pvinverter/wiki/Troubleshooting) · [Restart, update or uninstall](https://github.com/taras-kolodchyn/dbus-huaweisun2000-pvinverter/wiki/Update-and-remove)
-- **Developers** · [v2.0 development guides](docs/) · [Contributing](CONTRIBUTING.md).
+- **Developers** · [v2.0 development guides](docs/) · [Read SUN2000 power limits](https://github.com/taras-kolodchyn/dbus-huaweisun2000-pvinverter/wiki/Power-diagnostics#read-power-limits-without-the-driver) · [Contributing](CONTRIBUTING.md).
   The playground pins the simulator to Modbus unit `1`.
 - **Community** · [Discussions](https://github.com/taras-kolodchyn/dbus-huaweisun2000-pvinverter/discussions) · [Report an issue](https://github.com/taras-kolodchyn/dbus-huaweisun2000-pvinverter/issues)
 - **Support** · [PrivatBank](https://www.privat24.ua/send/h21hq)

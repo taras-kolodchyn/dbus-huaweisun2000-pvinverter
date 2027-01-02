@@ -7,7 +7,7 @@
 - `src/dbus_huaweisun2000_pvinverter/` - packaged Python source
 - `tests/` - unit, property, state machine and integration tests
 - `ci/` - coverage thresholds, comparisons and the isolated monitoring checks
-- `tools/` - offline analysis and simulation utilities
+- `tools/` - analysis, simulation and the [standalone read-only diagnostic](https://github.com/taras-kolodchyn/dbus-huaweisun2000-pvinverter/wiki/Power-diagnostics#read-power-limits-without-the-driver)
 - `service/` - run scripts used by the Venus OS init system
 - `docs/` - technical guides for this version of the driver
 
@@ -63,14 +63,14 @@ See the [validation history](validation-history.md) for earlier results through 
 
 Install the development dependencies and run these checks with Python 3.12. The tests use synthetic inputs, in-memory adapters and local TCP sockets. No GX connection, inverter address or private recording is required.
 
-[Architecture tests](../tests/test_architecture.py) check imports in the driver and offline tools. The calculation modules work with [immutable measurements and decisions](../src/dbus_huaweisun2000_pvinverter/samples.py). Simulators may use the dedicated local TCP emulator or the private D-Bus lab. They must not import the physical Modbus client. A [pytest audit hook](../tests/conftest.py) rejects non-loopback IP connections, binds and datagram sends in the test process. It does not isolate arbitrary subprocesses or replace network isolation for the Venus lab.
+[Architecture tests](../tests/test_architecture.py) check imports in the driver and tools. Among the tools, only `read_power_limits.py` connects to a physical inverter. Offline tools cannot import it. The calculation modules work with [immutable measurements and decisions](../src/dbus_huaweisun2000_pvinverter/samples.py). Simulators may use the dedicated local TCP emulator or the private D-Bus lab. They must not import the physical Modbus client. A [pytest audit hook](../tests/conftest.py) rejects non-loopback IP connections, binds and datagram sends in the test process. It does not isolate arbitrary subprocesses or replace network isolation for the Venus lab.
 
 CI shuffles test items using the GitHub run ID. To reproduce an order, pass that number as the seed, for example `python3.12 -m pytest -q --shuffle-seed=42017`. Omit the option for collection order.
 
 | Scope | Statements | Branches | Combined |
 | --- | ---: | ---: | ---: |
 | Driver (`src/`) | ≥ 99% | ≥ 98% | Report only |
-| Offline tools (`tools/`) | Report only | ≥ 95% | ≥ 95% |
+| Tools (`tools/`) | Report only | ≥ 95% | ≥ 95% |
 
 ```bash
 export PYTHONPATH="$PWD/src:$PWD/tools"
@@ -134,7 +134,7 @@ Wall-clock mode uses a GLib loop and a single background thread. It reports the 
 
 ## Strict type checks
 
-Run the type and complexity checks from the repository root with the development dependencies installed. CI flags functions with McCabe complexity above 10 in the driver and offline tools.
+Run the type and complexity checks from the repository root with the development dependencies installed. CI flags functions with McCabe complexity above 10 in the driver and tools.
 
 ```bash
 python3.12 -m mypy

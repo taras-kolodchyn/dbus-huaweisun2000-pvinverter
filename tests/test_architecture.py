@@ -74,7 +74,15 @@ def violations(name, dependencies, *, driver):
                     and path in {"main.DbusSun2000Service", "main._build_dbus_paths"}
                 )
             )
-            or (root in {"socket", "socketserver"} and name != "simulate_smart_dongle")
+            # Only the explicit FC03 diagnostic may open a client socket.
+            # Keep the diagnostic out of all offline tools, including simulators.
+            or root == "read_power_limits"
+            or (root == "tools" and path.split(".")[0] == "read_power_limits")
+            or (
+                root in {"socket", "socketserver"}
+                and name != "simulate_smart_dongle"
+                and not (name == "read_power_limits" and root == "socket")
+            )
         ):
             yield dep
 
@@ -99,6 +107,8 @@ def test_offline_layers_do_not_own_hardware_or_depend_on_simulators(directory, d
         f"from {PACKAGE}.sun2000_modbus import inverter",
         f"import {PACKAGE}.main",
         "import socket as tcp",
+        "import read_power_limits",
+        "from tools import read_power_limits",
         "importlib.import_module('pymodbus.client')",
     ],
 )
