@@ -1,6 +1,6 @@
 # Capture and replay Shadow Mode
 
-[Technical guides](README.md) · [Enable Shadow Mode](shadow-mode.md)
+**v2.0 · In development** · [Technical guides](README.md) · [Version comparison](https://github.com/taras-kolodchyn/dbus-huaweisun2000-pvinverter/wiki/Driver-versions) · [Enable Shadow Mode](shadow-mode.md)
 
 ## Capture and replay samples
 

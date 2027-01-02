@@ -1,6 +1,6 @@
 # Huawei Smart Meter monitoring
 
-[Technical guides](README.md)
+**v2.0 · In development** · [Technical guides](README.md) · [Version comparison](https://github.com/taras-kolodchyn/dbus-huaweisun2000-pvinverter/wiki/Driver-versions)
 
 Monitoring is **off by default**. Enable it only if the SUN2000 exposes a meter through the same Modbus unit. To display live readings on a GX device with GUI-v2 and in VRM, use Venus OS 3.80 or later and run this command on the GX device.
 

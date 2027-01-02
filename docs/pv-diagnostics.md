@@ -1,5 +1,7 @@
 # PV strings and inverter health
 
+**v2.0 · In development** · [Technical guides](README.md) · [Version comparison](https://github.com/taras-kolodchyn/dbus-huaweisun2000-pvinverter/wiki/Driver-versions)
+
 This optional monitor publishes read-only paths under the existing PV inverter D-Bus service. It has no ESS writer or control path. It leaves Smart Meter indicators and the Shadow Mode capture format unchanged. It does not add a new GX or VRM screen.
 
 ## Configuration
