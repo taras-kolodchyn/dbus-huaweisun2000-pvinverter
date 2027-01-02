@@ -10,22 +10,10 @@ LEGACY_GUI_V2_BACKUP_DIR="$BACKUP_DIR/gui-v2"
 RC_LOCAL_ENTRY="sh $SCRIPT_DIR/install.sh"
 LEGACY_RC_LOCAL_ENTRY="$SCRIPT_DIR/install.sh"
 
-stop_service() {
-    local service_path=$1
-    if [ ! -e "$service_path" ]; then
-        return
-    fi
-
-    echo "INFO: Stopping service: $service_path"
-    svc -d "$service_path/log" 2>/dev/null || true
-    svc -d "$service_path" 2>/dev/null || true
-    sleep 1
-}
-
-cleanup_supervise_dirs() {
-    local service_root=$1
-    rm -rf "$service_root/supervise" "$service_root/log/supervise"
-}
+if [ -f "$SCRIPT_DIR/.driver-update/pending" ]; then
+    python3 -IB "$SCRIPT_DIR/.driver-update/recover.py" recover "$SCRIPT_DIR"
+    exec sh "$SCRIPT_DIR/install.sh"
+fi
 
 restore_legacy_gui_v2_backups() {
     local backup_root=$1
@@ -55,22 +43,7 @@ restore_legacy_gui_v2_backups() {
 
 echo "SCRIPT_DIR: $SCRIPT_DIR"
 echo "SERVICE_NAME: $SERVICE_NAME"
-stop_service "/service/$SERVICE_NAME"
-
-if [ -L "/service/$SERVICE_NAME" ]; then
-    EXISTING_TARGET=$(readlink "/service/$SERVICE_NAME" || true)
-    if [ -n "$EXISTING_TARGET" ] && [ -d "$EXISTING_TARGET" ]; then
-        echo "INFO: Cleaning stale supervise state in $EXISTING_TARGET"
-        cleanup_supervise_dirs "$EXISTING_TARGET"
-    fi
-fi
-cleanup_supervise_dirs "$SCRIPT_DIR/service"
-
-chmod 744 "$SCRIPT_DIR/restart.sh" "$SCRIPT_DIR/uninstall.sh" "$SCRIPT_DIR/configure.sh"
-chmod 755 "$SCRIPT_DIR/install.sh"
-chmod 755 "$SCRIPT_DIR/service/run" "$SCRIPT_DIR/service/log/run"
-
-ln -sfn "$SCRIPT_DIR/service" "/service/$SERVICE_NAME"
+python3 -IB "$SCRIPT_DIR/service/manage.py" install "$SCRIPT_DIR"
 
 if [ ! -f "$RC_LOCAL" ]; then
     touch "$RC_LOCAL"
@@ -83,6 +56,3 @@ sed -i "\~$LEGACY_RC_LOCAL_ENTRY~d" "$RC_LOCAL"
 grep -qxF "$RC_LOCAL_ENTRY" "$RC_LOCAL" || echo "$RC_LOCAL_ENTRY" >> "$RC_LOCAL"
 
 restore_legacy_gui_v2_backups "$LEGACY_GUI_V2_BACKUP_DIR" "$GUI_V2_DIR"
-
-svc -u "/service/$SERVICE_NAME/log" 2>/dev/null || true
-svc -u "/service/$SERVICE_NAME" 2>/dev/null || true

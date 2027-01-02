@@ -49,17 +49,18 @@ jobs:
       - name: Lint with flake8
         run: |
           flake8 .
-          flake8 --select=C901 --max-complexity=10 src tools ci
+          flake8 --select=C901 --max-complexity=10 src tools ci service/manage.py
 
       - name: Check strict typing
-        run: python -m mypy --strict src tools ci
+        run: python -m mypy --strict src tools ci service/manage.py
 
       - name: Test driver with real pymodbus over TCP
         run: python tests/integration/check_pymodbus.py
 
       - name: Run tests with branch coverage
         run: |
-          python -m coverage run --branch --source=src,tools -m pytest -q -x --shuffle-seed="${GITHUB_RUN_ID:-1}"
+          python -m coverage run --branch --source=src,tools,service -m pytest -q -x --shuffle-seed="${GITHUB_RUN_ID:-1}"
+          python -m coverage report --include=service/manage.py --precision=2 --fail-under=95
           python -m coverage xml -o coverage.xml
           python -m coverage json -o coverage.json
 

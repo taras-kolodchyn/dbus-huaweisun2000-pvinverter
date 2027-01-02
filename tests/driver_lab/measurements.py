@@ -8,6 +8,8 @@ from dbus_huaweisun2000_pvinverter.sun2000_modbus import datatypes, registers
 
 
 class FakeSun2000:
+    connection_key = ("lab.invalid", 502, 7, object())
+
     def __init__(self, *, values=None, **_):
         self.values = values or {}
         self._connected = False

@@ -52,3 +52,27 @@ def test_rejects_startup_only_disconnected_or_incorrect_measurements(
     snapshot[path] = value
     with pytest.raises(ValueError):
         telemetry.validate_snapshot(snapshot)
+
+
+def test_compose_inverter_has_a_stable_identity_without_starting_tcp(monkeypatch):
+    import runpy
+    import struct
+    from unittest.mock import Mock
+
+    from dbus_huaweisun2000_pvinverter.device_identity import known
+
+    start = Mock()
+    monkeypatch.setattr("pymodbus.server.sync.StartTcpServer", start)
+    monkeypatch.setenv("MODBUS_SIM_UNIT", "1")
+    runpy.run_path(str(HELPER.with_name("modbus_sim.py")))
+    context = start.call_args.args[0][1]
+
+    def field(address, count):
+        words = context.getValues(3, address, count=count)
+        return struct.pack(f">{count}H", *words).rstrip(b"\x00").decode("ascii")
+
+    serial, model = field(30015, 10), field(30000, 15)
+    assert known(serial, model)
+    assert serial == "LAB-PV-0001" and model == "SUN2000-10KTL-M1"
+    assert field(30035, 15) == "LAB-V1"
+    assert context.getValues(3, 30075, count=2) == [0, 10000]

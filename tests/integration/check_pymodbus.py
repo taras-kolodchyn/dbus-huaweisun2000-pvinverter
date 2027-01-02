@@ -66,13 +66,14 @@ class RegisterServer(socketserver.BaseRequestHandler):
                 return
             self.server.functions.append(payload[0])
             function, address, count = struct.unpack(">BHH", payload)
+            values = getattr(self.server, "registers", REGISTERS)
             if protocol != 0 or unit not in (0, 7) or function != 3:
                 response = bytes([function | 0x80, 3])
-            elif any(address + i not in REGISTERS for i in range(count)):
+            elif any(address + i not in values for i in range(count)):
                 response = bytes([function | 0x80, 2])
             else:
                 response = bytes([function, count * 2]) + b"".join(
-                    struct.pack(">H", REGISTERS[address + i]) for i in range(count)
+                    struct.pack(">H", values[address + i]) for i in range(count)
                 )
             fault = getattr(self.server, "fault", None)
             if fault == "late":
@@ -167,12 +168,43 @@ class RealPymodbusTest(unittest.TestCase):
                 collector.enable_diagnostics(alarms=True)
                 self.assertEqual(collector.getData()["/Ac/Power"], 5800)
                 self.assertEqual(collector.getData()["/Diagnostics/DeviceStatus"], 512)
+                self.check_replacement(driver, server)
             finally:
                 if driver is not None:
                     driver.disconnect()
                 server.shutdown()
                 worker.join(timeout=5)
             self.assertEqual(set(server.functions), {3}, server.functions)
+
+    def check_replacement(self, driver, server):
+        def identity(serial):
+            values = dict(REGISTERS)
+            values.update(dict.fromkeys(range(30000, 30073), 0))
+            values.update(dict.fromkeys(range(31000, 31015), 0))
+            for address, text in (
+                (30000, b"SUN2000-30KTL-M3"),
+                (30015, serial),
+                (30035, b"v1"),
+            ):
+                for i, (word,) in enumerate(struct.iter_unpack(">H", text)):
+                    values[address + i] = word
+            server.registers = values
+
+        identity(b"A001")
+        monitor = ModbusDataCollector2000Delux(inverter_factory=lambda **kw: driver)
+        self.assertEqual(monitor.getStaticData()["SN"], "A001")
+        self.assertEqual(monitor.getData()["/Ac/MaxPower"], 30000)
+        driver.disconnect()
+        identity(b"B001")
+        self.assertIsNone(monitor.getData())
+        self.assertFalse(monitor.power_sample_valid)
+        identity(b"A001")
+        driver.disconnect()
+        self.assertEqual(monitor.getData()["/Ac/Power"], 5800)
+        self.assertEqual(
+            monitor.read_diagnostic(37100, quantity=1, retries=1, retry_delay=0),
+            b"\x00\x01",
+        )
 
 
 if __name__ == "__main__":

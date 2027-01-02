@@ -18,3 +18,9 @@ check_venus check_monitoring_stack
 check_venus check_venus_ess
 check_venus check_history_lifecycle
 check_venus check_service_cycles
+
+docker run --rm --pull=never --platform linux/amd64 --network none \
+    --user 65534:65534 --cap-drop ALL --security-opt no-new-privileges \
+    --read-only --tmpfs /tmp:exec --tmpfs /data:exec,mode=1777 --tmpfs /service:exec,mode=1777 \
+    -v "$PWD:/workspace:ro" -w /workspace --entrypoint /bin/sh "$image" \
+    tests/integration/check_supervisor.sh

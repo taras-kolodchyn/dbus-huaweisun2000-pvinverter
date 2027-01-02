@@ -215,11 +215,14 @@ class FakeBus:
         self, service, path, interface, method, signature, args, ok, error, timeout
     ):
         self.calls.append((service, path, method, signature, args, timeout))
-        self.pending.append((service, path, ok, error))
+        self.pending.append((service, path, method, args, ok, error))
 
     def respond(self, names):
         while self.pending:
-            service, path, ok, error = self.pending.pop()
+            service, path, method, args, ok, error = self.pending.pop()
+            if method == "GetNameOwner":
+                ok(":1." + str(abs(hash(args[0]))))
+                continue
             values = {
                 "/org/freedesktop/DBus": names,
                 "/ActiveBmsService": gx.PREFIX + "battery.selected",
@@ -256,9 +259,18 @@ def test_discovery_uses_selected_devices_only_and_read_methods_only():
     assert values["Mppt2/Connected"] == 1
     for service, path, method, signature, args, timeout in bus.calls:
         assert service != gx.PREFIX + "battery.other"
-        assert method in ("ListNames", "GetValue") and signature == "" and args == ()
+        if method == "GetNameOwner":
+            assert signature == "s" and len(args) == 1
+            assert args[0] != gx.PREFIX + "battery.other"
+        else:
+            assert (
+                method in ("ListNames", "GetValue") and signature == "" and args == ()
+            )
         assert timeout < 1
     reader.poll(lambda: events.append(2))
+    bus.respond(names + [gx.PREFIX + "solarcharger.c"])
+    assert reader.snapshot is None
+    reader.poll(lambda: events.append(3))
     bus.respond(names + [gx.PREFIX + "solarcharger.c"])
     assert "Mppt1/Connected" not in reader.snapshot[1]
 
@@ -296,9 +308,7 @@ def test_synchronous_gx_errors_complete_poll_without_retaining_old_values():
     reader.snapshot = (9, {"Hub": 4, "Voltage": 52})
     done = []
     reader.poll(lambda: done.append(reader.snapshot))
-    [(stamp, row)] = done
-    assert stamp == 10 and row["Soc"] == 87.5
-    assert row["Hub"] is None and row["Voltage"] is None
+    assert done == [None]
 
 
 def test_idle_and_unknown_hub_mode_withdraw_a_previous_limit():
@@ -410,8 +420,10 @@ def test_gx_poll_deadline_and_invalidated_snapshot_while_replacing_a_batch():
     reader.poll(lambda: None)
     assert len(bus.pending) == 3
     now = 14
-    reader.poll(lambda: None)
+    invalidations = []
+    reader.poll(lambda: invalidations.append(reader.snapshot))
     assert reader.snapshot is None
+    assert invalidations == [None]
 
 
 @pytest.mark.parametrize("offset,reason", [(2, "waiting-for-gx"), (0, None)])
@@ -537,3 +549,140 @@ def test_typed_grid_decision_does_not_depend_on_mutable_dbus_rows():
 def test_malformed_grid_inputs_never_reach_target_calculation(key, invalid):
     row = step(VictronShadow(), 100, gx_sample(**{key: invalid}))
     assert row["Reason"] == "invalid-grid-or-battery-power" and row["Limit"] is None
+
+
+class SwitchingBus:
+    """Two battery services remain online while the selected one changes."""
+
+    def __init__(self):
+        self.names = [
+            gx.PREFIX + suffix
+            for suffix in (
+                "system",
+                "settings",
+                "battery.a",
+                "battery.b",
+                "vebus.a",
+                "vebus.b",
+                "solarcharger.a",
+                "solarcharger.b",
+            )
+        ]
+        self.owners = {n: f":1.{i}" for i, n in enumerate(self.names)}
+        self.battery, self.vebus = self.names[2], self.names[4]
+        self.pending = []
+        self.reads = []
+
+    def call_async(
+        self, service, path, interface, method, signature, args, ok, error, timeout
+    ):
+        self.pending.append((service, path, method, args, ok, error))
+
+    def answer(self, service, path, method, args):
+        if method == "ListNames":
+            return list(self.names)
+        if method == "GetNameOwner":
+            return self.owners.get(args[0])
+        assert method == "GetValue"
+        if path == "/ActiveBmsService":
+            return self.battery
+        if path == "/VebusService":
+            return self.vebus
+        self.reads.append(service)
+        owner = {v: k for k, v in self.owners.items()}.get(service, service)
+        index = self.names.index(owner)
+        group = (
+            gx.SYSTEM,
+            gx.SETTINGS,
+            gx.BATTERY,
+            gx.BATTERY,
+            gx.VEBUS,
+            gx.VEBUS,
+            gx.MPPT,
+            gx.MPPT,
+        )[index]
+        key = next(k for k, p in group.items() if p == path)
+        if index >= 6:
+            key = f"Mppt{index-5}/" + key
+        if index == 3 and key == "ChargeCurrentLimit":
+            return 0
+        return gx_sample()[key]
+
+    def respond(self, change=None):
+        changed = False
+        while self.pending:
+            service, path, method, args, ok, error = self.pending.pop(0)
+            value = self.answer(service, path, method, args)
+            if change and path == "/Info/MaxChargeCurrent" and not changed:
+                change()
+                changed = True
+            if value is None:
+                error(RuntimeError("gone"))
+            else:
+                ok(value)
+            ok(777)
+        assert changed or not change
+
+
+@pytest.mark.parametrize("fault", ["bms", "vebus", "owner", "missing", "mppt"])
+def test_reject_mixed_gx_batch_and_requalify_after_transfer(fault):
+    bus = SwitchingBus()
+    now = 100
+    reader = gx.VictronReader(bus, lambda: now)
+    model = VictronShadow()
+    results = []
+
+    def transfer():
+        if fault == "bms":
+            bus.battery = bus.names[3]
+        elif fault == "vebus":
+            bus.vebus = bus.names[5]
+        elif fault == "owner":
+            bus.owners[bus.battery] = ":1.50"
+        elif fault == "missing":
+            del bus.owners[bus.battery]
+        else:
+            bus.names.append(gx.PREFIX + "solarcharger.c")
+
+    def cycle(t, during=None):
+        nonlocal now
+        now = t
+        observe(model, t)
+        reader.poll(lambda: results.append(model.evaluate(t, reader.snapshot, 2)))
+        bus.respond(during)
+        return results[-1]
+
+    assert cycle(100)["Limit"] is None
+    assert cycle(106)["Limit"] == 11950
+    rejected = cycle(112, transfer)
+    assert rejected["Limit"] is rejected["ChargeBudget"] is None
+    assert reader.snapshot is None
+    if fault == "missing":
+        bus.owners[bus.battery] = ":1.51"
+    if fault == "mppt":
+        bus.names.pop()
+    assert cycle(118)["Limit"] is None
+    assert cycle(124)["Limit"] == (8950 if fault == "bms" else 11950)
+    assert len(results) == 5
+    assert all(n.startswith(":") for n in bus.reads)
+
+
+def test_owner_changed_between_polls_does_not_inherit_previous_decision():
+    bus = SwitchingBus()
+    reader = gx.VictronReader(bus, lambda: 8)
+    events = []
+    for owner in (":1.20", ":1.25", ":1.25"):
+        bus.owners[bus.vebus] = owner
+        reader.poll(lambda: events.append(reader.snapshot is not None))
+        bus.respond()
+    assert events == [True, False, True]
+
+
+def test_alias_is_not_a_unique_dbus_owner():
+    bus = SwitchingBus()
+    bus.owners[bus.battery] = bus.battery
+    reader = gx.VictronReader(bus, lambda: 10)
+    reader.poll(lambda: None)
+    bus.respond()
+    assert reader.snapshot is None
+    assert not bus.reads

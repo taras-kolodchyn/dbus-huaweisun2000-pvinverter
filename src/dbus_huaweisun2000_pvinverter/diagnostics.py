@@ -115,16 +115,19 @@ class Diagnostics:
         self._shadow_enabled = settings.get("shadow_mode") == 1
         self.reader = None
         self.probe = None
+        read_range = getattr(data_connector, "read_diagnostic", None)
         if settings.get("power_probe") == 1:
             self.probe = power_readiness.PowerProbe(
-                data_connector.invSun2000.read_range
+                read_range or data_connector.invSun2000.read_range
             )
             for name, value in power_readiness.empty().items():
                 self._dbusservice.add_path(
                     power_readiness.ROOT + name, value, writeable=False
                 )
         if meter_mode in (1, config.SMART_METER_INDICATORS):
-            self.meter = SmartMeterMonitor(data_connector.invSun2000.read_range)
+            self.meter = SmartMeterMonitor(
+                read_range or data_connector.invSun2000.read_range
+            )
             for name, value in empty_snapshot("waiting").items():
                 self._dbusservice.add_path(
                     SMART_METER_ROOT + name,

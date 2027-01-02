@@ -8,6 +8,7 @@ import time
 from collections.abc import Callable, Iterator, Mapping
 
 from . import config
+from . import device_identity
 from .block_reader import AlarmReader, BlockReader
 from .pv_diagnostics import Sample
 from .metrics import DIRECT_REGISTER_METRICS
@@ -124,6 +125,9 @@ class ModbusDataCollector2000Delux:
         self._phase_type: str | None = None
         self._time_fn = time_fn
         self._blocks = BlockReader(self.invSun2000, time_fn, LOG)
+        self._identity: device_identity.DeviceIdentity | None = None
+        self._session: inverter.ConnectionKey | None = None
+        self.session_restored = False
         self._diagnostics = False
         self.diagnostic_sample: Sample | None = None
         self._alarm_reader: AlarmReader | None = None
@@ -274,14 +278,62 @@ class ModbusDataCollector2000Delux:
         if self._alarm_reader is not None:
             self._alarm_reader.discard_sample()
 
+    def _forget_session(self) -> None:
+        self._session = None
+        self.power_sample_valid = False
+        self.diagnostic_sample = None
+        self._blocks = BlockReader(self.invSun2000, self._time_fn, LOG)
+        if self._alarm_reader is not None:
+            self._alarm_reader = AlarmReader(self.invSun2000, self._time_fn)
+
+    def _begin_sample(self) -> bool:
+        self.session_restored = False
+        if not self.invSun2000.connect():
+            self._forget_session()
+            return False
+        key = self.invSun2000.connection_key
+        if self._identity is not None and key != self._session:
+            self._forget_session()
+            if not self._identity.matches(self.invSun2000, key):
+                return False
+            self.session_restored = True
+        self._session = key
+        return True
+
+    def read_diagnostic(
+        self, start_address: int, *, quantity: int, retries: int, retry_delay: float
+    ) -> bytes:
+        """Do not attach a meter or probe reply from another socket to this PV."""
+        if self._session != self.invSun2000.connection_key:
+            raise ConnectionError("PV session ended")
+        data = self.invSun2000.read_range(
+            start_address, quantity=quantity, retries=retries, retry_delay=retry_delay
+        )
+        if self._session != self.invSun2000.connection_key:
+            raise ConnectionError("Session changed during diagnostic read")
+        return data
+
     def getData(self) -> Row | None:
         self.power_sample_valid = False
         self.diagnostic_sample = None
-        # The connect() method internally checks whether there's already a connection
-        if not self.invSun2000.connect():
-            LOG.error("Connection error Modbus TCP")
+        try:
+            if not self._begin_sample():
+                LOG.warning("Cannot confirm the configured inverter")
+                return None
+            data = self._measure()
+            if self.invSun2000.connection_key != self._session:
+                raise ConnectionError("Session changed during PV read")
+            if self._identity is not None:
+                self._identity.check_rating(
+                    data["/Ac/MaxPower"], self.power_sample_valid
+                )
+            return data
+        except (ConnectionError, TimeoutError) as error:
+            LOG.warning("Rejecting PV sample: %s", error)
+            self._forget_session()
             return None
 
+    def _measure(self) -> Row:
         direct: dict[str, float] = {}
         batch_values = self._blocks.collect()
 
@@ -317,6 +369,25 @@ class ModbusDataCollector2000Delux:
         self.power_sample_valid = measured_power
         return data
 
+    def _static_value(
+        self, register: Register, name: str, default: str | int, formatted: bool = False
+    ) -> inverter.Value:
+        try:
+            value = (
+                self.invSun2000.read_formatted(register)
+                if formatted
+                else self.invSun2000.read(register)
+            )
+        except inverter.InvalidResponseError:
+            raise
+        except Exception as e:
+            LOG.warning("Could not read %s: %s", name, e)
+            return default
+
+        if isinstance(default, str):
+            return _clean_static_string(value, default)
+        return value
+
     def getStaticData(self, phase_type_override: str | None = None) -> Row | None:
         """
         Collects static information from the inverter using Modbus TCP.
@@ -328,30 +399,12 @@ class ModbusDataCollector2000Delux:
             LOG.error("Connection error Modbus TCP")
             return None
 
+        key = self.invSun2000.connection_key
         data: Row = {}
-
-        def safe_read(
-            register: Register, name: str, default: str | int, formatted: bool = False
-        ) -> inverter.Value:
-            try:
-                value = (
-                    self.invSun2000.read_formatted(register)
-                    if formatted
-                    else self.invSun2000.read(register)
-                )
-            except inverter.InvalidResponseError:
-                raise
-            except Exception as e:
-                LOG.warning("Could not read %s: %s", name, e)
-                return default
-
-            if isinstance(default, str):
-                return _clean_static_string(value, default)
-            return value
 
         try:
             for spec in _STATIC_DATA_SPECS:
-                data[spec["name"]] = safe_read(
+                data[spec["name"]] = self._static_value(
                     spec["register"],
                     spec["name"],
                     spec["default"],
@@ -362,6 +415,15 @@ class ModbusDataCollector2000Delux:
             LOG.warning("Discarding partial inverter identity: %s", exc)
             return None
 
+        if key != self.invSun2000.connection_key:
+            self._forget_session()
+            return None
+        self._forget_session()
+        self._identity = device_identity.DeviceIdentity(
+            key[:3], data["SN"], data["Model"], data["FirmwareVersion"]
+        )
+        if device_identity.known(data["SN"], data["Model"]):
+            self._session = key
         data["PhaseType"] = infer_phase_type(
             data["Model"], override=phase_type_override
         )

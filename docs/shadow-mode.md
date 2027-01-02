@@ -56,6 +56,10 @@ The watchdog requires a running GLib loop. It cannot interrupt a blocked socket 
 
 With both Shadow Mode and meter monitoring enabled, the driver also reads [GX D-Bus values](https://github.com/victronenergy/venus/wiki/dbus) asynchronously every two seconds. It uses the active BMS and VE.Bus services selected by the GX and expects three Quattro phases and exactly two connected solar chargers with distinct device instances. The original Total and PerPhase comparisons remain independent of these additional inputs.
 
+For each poll the driver selects GX services and resolves their unique D-Bus owners. It reads values from those owners, then verifies the selections, charger set and owners again. If a source changes during the poll, the driver discards the batch. A different owner between consecutive polls also clears the previous estimate. A replacement poll withdraws any pending estimate from an expired batch. This checks the endpoints of a poll and does not make D-Bus reads simultaneous.
+
+Grid and island estimates resume after two fresh, synchronized observations. A GX reply alone cannot qualify a Huawei sample taken during the interruption. In the private D-Bus test a transfer from a 320 A BMS limit to 0 A clears the simulated 11,950 W limit before the new 8,950 W estimate appears. These values depend on the synthetic load and generation.
+
 Inspect `/Diagnostics/Shadow/Victron/` for this separate estimate. All fields are read-only. The model uses the configured Huawei `Position` (0 for AC-In 1, 1 for AC-Out, 2 for AC-In 2). It checks the GX source against the active VE.Bus input and the configured role of that input.
 
 | Fields | Meaning |

@@ -48,6 +48,7 @@ PLAN: Plan = {
             "string_timestamp",
             "_read_live_batch_values",
             "_read_range_group",
+            "_after_failed_read",
             "_build_group_read_kwargs",
             "device_status",
         ),
@@ -77,7 +78,14 @@ PLAN: Plan = {
             "source_target",
         ),
     ),
-    "victron_reader.py": ("test_victron_shadow.py", ("_requests", "poll", "_request")),
+    "victron_reader.py": (
+        "test_victron_shadow.py",
+        ("_requests", "poll", "_request", "_collect", "_verify"),
+    ),
+    "device_identity.py": (
+        "test_connector_session.py",
+        ("matches", "check_rating", "known"),
+    ),
     "history.py": ("test_history_recovery.py", ("_read", "load")),
     "history_writer.py": ("test_history_writer.py", ("retry_delay", "_complete")),
     "lifecycle.py": ("test_lifecycle.py", ("dispatch",)),

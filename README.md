@@ -26,6 +26,8 @@ each phase. [See the GX walkthrough in the Wiki](https://github.com/taras-kolodc
 
 This project now targets **GUI-v2 only**.
 
+For development builds that include `service/manage.py`, see [guarded driver updates and recovery](docs/driver-update.md).
+
 ## Quick start
 
 For a **new installation** on the GX, [check compatibility](https://github.com/taras-kolodchyn/dbus-huaweisun2000-pvinverter/wiki/Before-you-start)

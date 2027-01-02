@@ -469,3 +469,24 @@ def test_lost_notification_for_failed_read_preserves_single_backoff(rig):
     rig.drain()
     assert rig.paths["/Connected"] == 1
     assert rig.service._cycle.recovered == 1
+
+
+def test_offline_drops_the_previous_inverter_rating(rig):
+    start(rig)
+    rig.service._data_connector.getData = lambda: None
+    rig.timers.func()
+    rig.drain()
+    assert rig.paths["/Ac/MaxPower"] is None
+
+
+def test_reverified_session_cannot_reuse_an_old_meter_or_probe_cycle(rig):
+    start(rig)
+    rig.clock.now += 1
+    rig.reads.clear()
+    rig.service._data_connector.session_restored = True
+    rig.timers.func()
+    rig.respond()
+    assert rig.paths["/Diagnostics/SmartMeter/Power"] is None
+    assert rig.paths["/Diagnostics/Shadow/Total/Limit"] is None
+    rig.drain()
+    assert [r[0] for r in rig.reads if isinstance(r, tuple)] == [37100, 40125]

@@ -143,7 +143,9 @@ def test_termination_waits_for_inflight_read_and_drops_its_glib_reply(
     from threading import Event
 
     settings, _, device = fake_device(monkeypatch, "synthetic.invalid")
-    device.getStaticData.return_value = {"PhaseType": "Three-phase"}
+    device.getStaticData.return_value = dict(
+        SN="A01", Model="M3", PhaseType="Three-phase"
+    )
     entered = Event()
     release = Event()
     events = []
@@ -314,10 +316,16 @@ def test_stop_between_startup_stages_never_registers_pv(loop, monkeypatch, stage
     assert not loop.callbacks
 
 
-def test_unavailable_device_honors_total_startup_deadline(loop, monkeypatch):
+@pytest.mark.parametrize(
+    "identity", [None, dict(Model="M3", SN="unknown"), dict(SN="abc", Model="")]
+)
+def test_unavailable_device_honors_total_startup_deadline(loop, monkeypatch, identity):
     settings, _, device = fake_device(monkeypatch, "lab.invalid")
-    device.getStaticData.return_value = None
+    device.getStaticData.return_value = identity
     now = [100]
+    monkeypatch.setattr(
+        m, "_serve", lambda *args: pytest.fail("published incomplete identity")
+    )
     monkeypatch.setattr(m.lifecycle, "monotonic", lambda: now[0])
 
     def immediate(worker, action):

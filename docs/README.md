@@ -12,6 +12,7 @@ Use the instructions in the same checkout as the driver when working on code.
 
 These references track this checkout. The [Wiki](https://github.com/taras-kolodchyn/dbus-huaweisun2000-pvinverter/wiki) distinguishes released features from PR previews.
 
+- [Guarded driver updates and recovery](driver-update.md)
 - [Status codes and communication failures](inverter-status.md)
 - [Smart Meter modes, displays and D-Bus paths](smart-meter.md)
 - [PV strings, alarm history and monitoring thresholds](pv-diagnostics.md)

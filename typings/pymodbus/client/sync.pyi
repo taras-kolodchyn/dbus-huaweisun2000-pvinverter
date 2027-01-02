@@ -6,6 +6,9 @@ class Response:
     def isError(self) -> bool: ...
 
 class ModbusTcpClient:
+    host: str
+    port: int
+    socket: object
     transaction: Transaction
     def __init__(self, host: str, port: int, *, timeout: float) -> None: ...
     def connect(self) -> bool: ...
