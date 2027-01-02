@@ -12,7 +12,9 @@ from .block_reader import AlarmReader, BlockReader
 from .pv_diagnostics import Sample
 from .metrics import DIRECT_REGISTER_METRICS
 from .pv_metrics import Measurement, ac_summary, energy_summary, pv_summary
+from .samples import measured_generation, scaled_measurement
 from .sun2000_modbus import inverter, registers
+from .sun2000_modbus.datatypes import DataType
 from .modbus_groups import (
     _PV_STRING_SPECS,
     _DEVICE_STATUS,
@@ -36,6 +38,20 @@ def safe_float(val: inverter.Value | None, default: float | None = 0.0) -> float
     return number if math.isfinite(number) else default
 
 
+def _measurement(register: Register, value: object) -> float | None:
+    spec = register.value
+    assert spec.gain is not None
+    reading = scaled_measurement(
+        value,
+        spec.quantity * 16,
+        spec.gain,
+        signed=spec.data_type in (DataType.INT16_BE, DataType.INT32_BE),
+    )
+    if register is Register.PowerFactor and reading is not None and abs(reading) > 1:
+        return None
+    return reading
+
+
 def _victron_status_code(status: int | None) -> int:
     """Map Huawei 32089 to the Victron pvinverter /StatusCode enum."""
     if status == 0x0100:
@@ -54,7 +70,7 @@ def _victron_status_code(status: int | None) -> int:
 @dataclass(frozen=True, slots=True)
 class MeasurementBatch:
     values: Mapping[str, object]
-    rating: float
+    rating: float | None
     measured: bool
     diagnostic: Sample | None
 
@@ -79,7 +95,9 @@ class PvReader:
                     registers.InverterEquipmentRegister.DailyEnergyYieldRealtime,
                     batch_values,
                 )
-                daily_yield_kwh = safe_float(daily_yield_raw, None)
+                daily_yield_kwh = _measurement(
+                    Register.DailyEnergyYieldRealtime, daily_yield_raw
+                )
                 if daily_yield_kwh is not None:
                     return round(daily_yield_kwh * 1000.0, 1), None
             except inverter.UnsupportedRegisterError as err:
@@ -110,14 +128,14 @@ class PvReader:
         except Exception as err:
             return None, err if last_error is None else last_error
 
-        daily_yield_kwh = safe_float(daily_yield_raw, None)
+        daily_yield_kwh = _measurement(Register.DailyEnergyYield, daily_yield_raw)
         if daily_yield_kwh is None:
             return None, last_error
         return round(daily_yield_kwh * 1000.0, 1), last_error
 
     def _string_value(self, key: str, register: Register, batch: Batch) -> float | None:
         try:
-            return safe_float(self._blocks.value(key, register, batch), None)
+            return _measurement(register, self._blocks.value(key, register, batch))
         except inverter.InvalidResponseError:
             raise
         except Exception:
@@ -132,7 +150,7 @@ class PvReader:
             )
 
     def _summarize(
-        self, direct: Mapping[str, float], batch: Batch
+        self, direct: Mapping[str, float | None], batch: Batch
     ) -> tuple[dict[str, object], list[Measurement]]:
         data: dict[str, object] = dict(direct)
         lifetime = self._blocks.value(
@@ -142,7 +160,11 @@ class PvReader:
         if today is None and error is not None:
             LOG.warning("Could not read DailyEnergyYield: %s", error)
         data.update(
-            energy_summary(safe_float(lifetime) or 0.0, today, self._phase_divisor)
+            energy_summary(
+                _measurement(Register.AccumulatedEnergyYield, lifetime),
+                today,
+                self._phase_divisor,
+            )
         )
 
         frequency = self._blocks.value("_grid_frequency", Register.GridFrequency, batch)
@@ -151,8 +173,8 @@ class PvReader:
             ac_summary(
                 direct,
                 self._phase_divisor,
-                safe_float(frequency, None),
-                safe_float(factor) or 0.0,
+                _measurement(Register.GridFrequency, frequency),
+                _measurement(Register.PowerFactor, factor),
                 self.power_correction_factor,
             )
         )
@@ -193,17 +215,15 @@ class PvReader:
         )
 
     def read(self, diagnostics: bool) -> MeasurementBatch:
-        direct: dict[str, float] = {}
+        direct: dict[str, float | None] = {}
         batch_values = self._blocks.collect()
 
-        measured_power = True
         for path, spec in DIRECT_REGISTER_METRICS.items():
             raw = self._blocks.value(path, spec["register"], batch_values)
-            value = safe_float(raw, None)
-            if path in ("/Ac/Power", "/Ac/MaxPower") and value is None:
-                # Preserve the existing UI fallback, but never model it as measured.
-                measured_power = False
-            direct[path] = spec["initial"] if value is None else value
+            direct[path] = _measurement(spec["register"], raw)
+
+        power, rating = measured_generation(direct), direct["/Ac/MaxPower"]
+        measured_power = power is not None and rating is not None
 
         data, strings = self._summarize(direct, batch_values)
         status = self._blocks.device_status(batch_values)
@@ -222,8 +242,7 @@ class PvReader:
                 batch_values,
                 status,
                 strings,
-                measured_power
-                and 0 < direct["/Ac/Power"] < 0.98 * direct["/Ac/MaxPower"],
+                power is not None and rating is not None and 0 < power < 0.98 * rating,
             )
         return MeasurementBatch(
             MappingProxyType(data), direct["/Ac/MaxPower"], measured_power, diagnostic

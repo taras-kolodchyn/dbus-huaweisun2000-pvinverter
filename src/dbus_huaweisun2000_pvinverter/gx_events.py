@@ -19,15 +19,12 @@ BUS = "org.freedesktop.DBus"
 BUS_PATH = "/org/freedesktop/DBus"
 ITEM = "com.victronenergy.BusItem"
 SELECTORS = {"/ActiveBmsService": "battery", "/VebusService": "vebus"}
-# SOC moves normally during charging. Validate it in the two reads, without
-# restarting qualification on every fractional update.
-WATCH = CONTROL_FIELDS - {"Soc"}
 PATHS = (
     frozenset(
         path
         for group in (SYSTEM, SETTINGS, BATTERY, VEBUS, MPPT)
         for key, path in group.items()
-        if key in WATCH or f"Mppt1/{key}" in WATCH
+        if key in CONTROL_FIELDS or f"Mppt1/{key}" in CONTROL_FIELDS
     )
     | SELECTORS.keys()
 )
@@ -49,7 +46,11 @@ class Binding:
         return cls(
             MappingProxyType(dict(owners)),
             MappingProxyType(
-                {address: key for key, address in targets.items() if key in WATCH}
+                {
+                    address: key
+                    for key, address in targets.items()
+                    if key in CONTROL_FIELDS
+                }
             ),
             MappingProxyType({path: services[key] for path, key in SELECTORS.items()}),
         )
@@ -66,7 +67,17 @@ class Binding:
         key = self.fields.get((sender, path))
         if key is None:
             return False
+        if key == "Soc":
+            return _soc_boundary(number(value), snapshot)
         return snapshot is None or number(value) != snapshot.values.get(key)
+
+
+def _soc_boundary(value: float | None, snapshot: GXSnapshot | None) -> bool:
+    """Revoke on invalidation or crossing full, never trust a signal as a sample."""
+    if value is None or not 0 <= value <= 100:
+        return True
+    previous = snapshot.values.get("Soc") if snapshot else None
+    return (previous == 100) != (value == 100)
 
 
 class GXEvents:

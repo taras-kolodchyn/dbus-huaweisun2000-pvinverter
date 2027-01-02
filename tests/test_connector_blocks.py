@@ -602,14 +602,16 @@ def test_get_data_recovers_after_initial_connection_flap():
     assert holder["instance"].connect_calls == 2
 
 
-@pytest.mark.parametrize("bad", [float("nan"), float("inf"), True, "invalid"])
+@pytest.mark.parametrize(
+    "bad", [float("nan"), float("inf"), True, "invalid", "100", -(2**31), 2**31 - 1]
+)
 def test_invalid_live_power_cannot_arm_shadow_or_probe(bad):
     values = build_values()
     values[registers.InverterEquipmentRegister.ActivePower] = bad
     collector = cm.ModbusDataCollector2000Delux(
         inverter_factory=lambda **_: FakeSun2000(values=values)
     )
-    assert collector.getData()["/Ac/Power"] == 0
+    assert collector.getData()["/Ac/Power"] is None
     assert collector.power_sample_valid is False
 
 

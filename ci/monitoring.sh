@@ -16,6 +16,11 @@ check_venus() {
 
 check_venus check_monitoring_stack
 check_venus check_venus_ess
+gx_report=$(check_venus check_gx_performance)
+printf '%s\n' "$gx_report"
+if [[ -n ${GITHUB_STEP_SUMMARY:-} ]]; then
+    printf '### Private GX bus benchmark\n\n~~~json\n%s\n~~~\n' "$gx_report" >> "$GITHUB_STEP_SUMMARY"
+fi
 check_venus check_history_lifecycle
 check_venus check_service_cycles
 

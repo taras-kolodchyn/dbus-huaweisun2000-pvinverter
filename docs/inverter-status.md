@@ -14,11 +14,21 @@ The following mapping to [Victron PV inverter codes](https://github.com/victrone
 | Fault, OVGR, communication shutdown or rapid cutoff | 10 |
 | Unavailable register, unknown state or no equivalent | 99 |
 
-Before the first successful poll and after a connection failure the numeric status paths are invalid. Check `/Connected` to distinguish a lost GX connection from a reported inverter shutdown. For example, both normal on-grid operation (512) and power-limited operation (513) map to 7.
+Before the first status reply and after a connection failure the numeric status paths are invalid. Check `/Connected` to distinguish a lost GX connection from a reported inverter shutdown. For example, both normal on-grid operation (512) and power-limited operation (513) map to 7.
 
 ## Measurement freshness
 
 The PV service starts with `/Connected = 0` and unknown live readings. The first successful poll publishes the data and sets `/Connected = 1` in the same batch. A measured zero is valid. A missing live field becomes invalid, even when other fields are available. A failed string refresh also invalidates the PV voltage and current derived from that block.
+
+### Invalid measurements
+
+The driver checks signed measurements against both reserved endpoints and unsigned measurements against the all-ones value using each register's scale. This covers block and individual reads. In particular, values `0x7fffffff` and `0x80000000` in active or DC input power invalidate the PV frame. Zero and signed readings such as `-1 W` remain valid for display. Shadow Mode applies additional generation and rating checks.
+
+An invalid power frame keeps `/Connected = 1`, increments the read-only `/Diagnostics/InvalidSampleCount` and clears live power, readiness and Shadow estimates. The last energy counters, update index, success timestamp and latency average stay unchanged. Device status and independent Smart Meter readings remain available. The next poll uses the active interval. A verified measurement resumes normal publication. A socket or identity failure still takes the offline path and increments `/Diagnostics/FailureCount`.
+
+An invalid phase input clears its dependent power calculation. Unavailable energy counters and their phase shares are unknown. The daily counter can use the legacy register if the real-time value is invalid.
+
+### Disconnections
 
 On a failed read or [poll timeout](shadow-mode.md#when-polling-stalls), the following rules apply even with Shadow Mode disabled.
 

@@ -81,11 +81,18 @@ PLAN: Plan = {
         ),
     ),
     "victron_reader.py": (
-        "test_victron_shadow.py",
-        ("poll", "_request", "_collect"),
+        "test_victron_shadow*.py",
+        ("poll", "_request", "_collect", "_left_full"),
+    ),
+    "gx_batch.py": (
+        "test_victron_shadow*.py",
+        ("split_requests", "_unpack", "_claim", "_reply", "_error"),
     ),
     "gx_plan.py": ("test_victron_shadow.py", ("request_paths", "stable", "capture")),
-    "gx_events.py": ("test_gx_coherence.py", ("changed", "owner_changed")),
+    "gx_events.py": (
+        "test_gx_coherence.py",
+        ("changed", "owner_changed", "_soc_boundary"),
+    ),
     "device_identity.py": (
         "test_connector_session.py",
         ("matches", "check_rating", "known"),
@@ -104,7 +111,7 @@ PLAN: Plan = {
     ),
     "samples.py": (
         "test_power_shadow.py",
-        ("is_power", "pv_output", "parse", "remaining", "bms_w"),
+        ("is_power", "measured_generation", "pv_output", "parse", "remaining", "bms_w"),
     ),
     "power_shadow.py": ("test_power_shadow.py", ("_fresh", "_pair", "_estimate")),
     "power_readiness.py": ("test_power_readiness.py", ("read_register", "verdict")),

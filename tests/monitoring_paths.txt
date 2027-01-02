@@ -44,6 +44,7 @@
 /Diagnostics/Health/Message str ro
 /Diagnostics/Health/Temperature NoneType ro
 /Diagnostics/Health/TemperatureMaxToday NoneType ro
+/Diagnostics/InvalidSampleCount int ro
 /Diagnostics/LastUpdateTimestamp NoneType ro
 /Diagnostics/LatencyAverage NoneType ro
 /Diagnostics/Poll/LastRecoveredStage str ro

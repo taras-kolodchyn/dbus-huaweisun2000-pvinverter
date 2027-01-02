@@ -16,7 +16,7 @@ from . import power_readiness, pv_diagnostics
 from .publication import PVPublisher
 from .read_dispatch import ReadDispatcher, Result, PendingRead
 from .poll_watchdog import Expiry, ModbusStall, Phase, PollWatchdog
-from .samples import Fields, MonotonicSeconds, is_power
+from .samples import Fields, MonotonicSeconds, is_power, measured_generation
 from .smart_meter import SmartMeterMonitor
 from .telemetry import Row
 
@@ -29,7 +29,7 @@ LOG = logging.getLogger(__name__)
 
 @dataclass(frozen=True)
 class PVObservation:
-    """Associate validity and the original monotonic start with this PV sample."""
+    """An absent row means offline. An empty row marks a rejected PV frame."""
 
     start: MonotonicSeconds
     values: Fields | None
@@ -68,7 +68,7 @@ class PollCoordinator:
         probe: power_readiness.PowerProbe | None,
         monitor: pv_diagnostics.Monitor | None,
         schedule: Callable[[int], None],
-        on_pv: Callable[[object], None],
+        on_pv: Callable[[PVObservation | None], None],
         on_meter: Callable[[PVObservation, Row | None, bool], None],
         on_probe: Callable[[Row | None], None],
         on_expire: Callable[[Invalidation], None],
@@ -201,7 +201,12 @@ class PollCoordinator:
                 self._reset_readers()
                 self.on_expire(Invalidation(Expiry.CYCLE))
             latency = round((time.monotonic() - start) * 1000, 1)
-            state = self.publisher.publish(sample, latency)
+            valid = measured_generation(sample) is not None
+            state = (
+                self.publisher.publish(sample, latency)
+                if valid
+                else self.publisher.publish_invalid(sample)
+            )
         except Exception as error:
             # Neither a failed read nor a failed D-Bus flush qualifies the sample.
             self._fail(
@@ -237,12 +242,12 @@ class PollCoordinator:
                 state.mode,
                 state.delay_ms,
             )
-        self.on_pv(sample.get("/Ac/MaxPower") if sample else None)
         observation = PVObservation(
             MonotonicSeconds(start),
-            MappingProxyType(sample.copy()),
-            getattr(self.connector, "power_sample_valid", True),
+            MappingProxyType(sample.copy() if valid else {}),
+            valid and getattr(self.connector, "power_sample_valid", True),
         )
+        self.on_pv(observation)
         self._diagnostics(observation, state.delay_ms)
 
     def _diagnostics(self, pv: PVObservation, delay_ms: int) -> None:
@@ -280,7 +285,7 @@ class PollCoordinator:
             self._after_meter(pv, due)
 
     def _after_meter(self, pv: PVObservation, due: float | None) -> None:
-        if self.probe is not None:
+        if self.probe is not None and pv.values:
             self.reads.submit(
                 "probe",
                 partial(self.probe.poll, pv.probe_rating()),

@@ -109,6 +109,7 @@ def test_reentered_timeout_cannot_queue_a_second_poll_before_probe_finishes(
     settings.values.update(smart_meter=1, power_probe=1)
     connector = FakeConnectorForService()
     connector.getData = lambda: {
+        "/Ac/Power": 1800,
         "/Diagnostics/DeviceStatus": 512,
         "/Ac/MaxPower": 30000,
     }

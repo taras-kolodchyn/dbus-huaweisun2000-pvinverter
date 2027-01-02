@@ -16,6 +16,7 @@ HERE = Path(__file__).resolve().parent
 sys.path[:0] = [str(HERE), str(HERE.parents[1] / "src")]
 from check_pymodbus import (  # noqa: E402
     RegisterServer,
+    REGISTERS,
     Sun2000,
     ModbusDataCollector2000Delux,
 )
@@ -218,6 +219,19 @@ def lab(server, path):
         yield site, service, read, writer
 
 
+def invalid_generation(server, read):
+    """Real FC03 and GLib. Publication recovers without reconnecting."""
+    for high, low in ((0x7FFF, 0xFFFF), (0x8000, 0)):
+        server.registers = {**REGISTERS, 32080: high, 32081: low}
+        wait_until(lambda: read("/Ac/Power") is None)
+        assert read("/Diagnostics/InvalidSampleCount") >= 1
+        assert read("/Connected") == 1
+        assert read("/Diagnostics/FailureCount") == 0
+        assert read("/Diagnostics/Shadow/Total/Limit") is None
+        server.registers = REGISTERS
+        wait_until(lambda: read("/Ac/Power") == 5800)
+
+
 def combined_outage(server, service, read):
     original = service._cycle.publisher.publish_offline
     attempts = []
@@ -268,6 +282,8 @@ def exercise(path, with_controller):
     ):
         with ExitStack() as stack:
             proc = attach_controller(stack, site) if with_controller else None
+            if not proc:
+                invalid_generation(server, read)
             combined_outage(server, service, read)
             if proc:
                 assert proc.poll() is None and not site.calls

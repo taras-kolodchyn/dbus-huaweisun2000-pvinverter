@@ -6,6 +6,7 @@ import time
 from collections.abc import Callable, Mapping
 from typing import TYPE_CHECKING
 
+from .gx_batch import Address, Receive, TreeRead, Widths, split_requests
 from .gx_events import (
     BUS as _BUS,
     BUS_PATH as _BUS_PATH,
@@ -59,9 +60,15 @@ class VictronReader:
     """One poll at a time, no introspection, writes, or persistent device cache."""
 
     def __init__(
-        self, bus: BusConnection, clock: Callable[[], float] = time.monotonic
+        self,
+        bus: BusConnection,
+        clock: Callable[[], float] = time.monotonic,
+        *,
+        grouped: bool = True,
     ) -> None:
         self.bus = bus
+        self._grouped = grouped
+        self._widths: Widths = {}
         self.clock = clock
         self.started: float | None = None
         self.snapshot: GXSnapshot | None = None
@@ -130,6 +137,11 @@ class VictronReader:
                 return
             # Never let D-Bus silently route a measurement to a replacement.
             targets = plan.targets(owners)
+            self._widths = {
+                addr: width
+                for addr, width in self._widths.items()
+                if addr[0] in owners.values()
+            }
             binding = Binding.pin(owners, targets, services)
             self._events.binding = binding
             controls = {k: v for k, v in targets.items() if k in CONTROL_FIELDS}
@@ -137,7 +149,9 @@ class VictronReader:
 
             def verify(data: Row) -> None:
                 def checked(after: Row) -> None:
-                    valid = plan.stable(binding.owners, data, after)
+                    valid = plan.stable(
+                        binding.owners, data, after
+                    ) and not self._left_full(data)
                     finish(data if valid else None, binding)
 
                 self._request(batch, final, checked)
@@ -145,6 +159,14 @@ class VictronReader:
             self._request(batch, targets, verify)
 
         self._request(batch, queries, pinned)
+
+    def _left_full(self, data: Row) -> bool:
+        # A missed full -> charging signal must not release the previous hold.
+        return (
+            self.snapshot is not None
+            and self.snapshot.values["Soc"] == 100
+            and data["Soc"] != 100
+        )
 
     def _request(
         self, batch: int, paths: Requests, done: Callable[[Row], None]
@@ -158,6 +180,29 @@ class VictronReader:
             if len(data) == len(paths):
                 done(data)
 
+        leaves, trees = (
+            split_requests(paths, self._widths) if self._grouped else (paths, {})
+        )
+        for address, members in trees.items():
+            self._tree(batch, address, members, received)
+            if self.started is None:
+                return  # Synchronous dispatch failure already revoked the batch.
+        self._leaves(leaves, received)
+
+    def _tree(
+        self, batch: int, address: Address, members: Requests, received: Receive
+    ) -> None:
+        TreeRead(
+            address,
+            members,
+            current=lambda: batch == self._batch and self.started is not None,
+            received=received,
+            widths=self._widths,
+            fallback=lambda: self._leaves(members, received),
+            reject=self._revoke,
+        ).start(self.bus)
+
+    def _leaves(self, paths: Requests, received: Receive) -> None:
         for key, (service, path) in paths.items():
             signature = ""
             args: tuple[str, ...] = ()

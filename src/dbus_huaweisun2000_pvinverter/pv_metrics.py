@@ -39,7 +39,9 @@ def pv_summary(strings: Iterable[Measurement], dc_power: float | None) -> Metric
     }
 
 
-def energy_summary(forward_kwh: float, today_wh: float | None, phases: int) -> Metrics:
+def energy_summary(
+    forward_kwh: float | None, today_wh: float | None, phases: int
+) -> Metrics:
     """Keep all three daily paths unknown when the counter is unavailable."""
     result: Metrics = {}
     for label, total, precision in (
@@ -56,10 +58,10 @@ def energy_summary(forward_kwh: float, today_wh: float | None, phases: int) -> M
 
 
 def ac_summary(
-    values: Mapping[str, float],
+    values: Mapping[str, float | None],
     phases: int,
     frequency: float | None,
-    power_factor: float,
+    power_factor: float | None,
     correction: float,
 ) -> Metrics:
     """Calculate phase powers from the same snapshot, excluding absent voltages."""
@@ -74,9 +76,15 @@ def ac_summary(
     result: Metrics = {
         "/Ac/NumberOfPhases": phases,
         "/Ac/Voltage": voltage,
-        "/Ac/Current": round(sum(amps), 1),
+        "/Ac/Current": (
+            None if None in amps else round(sum(a for a in amps if a is not None), 1)
+        ),
     }
     for i, (v, a) in enumerate(zip(volts, amps), 1):
         result[f"/Ac/L{i}/Frequency"] = frequency
-        result[f"/Ac/L{i}/Power"] = power_factor * v * a * correction
+        result[f"/Ac/L{i}/Power"] = (
+            None
+            if power_factor is None or v is None or a is None
+            else power_factor * v * a * correction
+        )
     return result

@@ -37,6 +37,7 @@ class PollState:
     idle_count: int = 0
     last_success: float | None = None
     latencies: tuple[float, ...] = ()
+    invalid_samples: int = 0
 
     @property
     def mode(self) -> str:
@@ -74,6 +75,12 @@ class PollState:
             latencies=(*self.latencies[-9:], latency),
         )
 
+    def invalid_sample(self) -> PollState:
+        """A reply proves connectivity only. Preserve the last valid timestamps."""
+        return replace(
+            self, invalid_samples=self.invalid_samples + 1, consecutive=0, idle_count=0
+        )
+
     def failure(self, *, counted: bool = False) -> PollState:
         # A successful PV publication can reset the backoff before a later
         # stage of an already reported cycle times out.
@@ -93,6 +100,7 @@ class PollState:
             "/Diagnostics/PollingMode": self.mode,
             "/Diagnostics/SuccessCount": self.successes,
             "/Diagnostics/FailureCount": self.failures,
+            "/Diagnostics/InvalidSampleCount": self.invalid_samples,
             "/Diagnostics/ConsecutiveFailures": self.consecutive,
             "/Diagnostics/LastUpdateTimestamp": self.last_success,
             "/Diagnostics/LatencyAverage": (

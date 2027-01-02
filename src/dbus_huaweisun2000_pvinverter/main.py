@@ -129,7 +129,7 @@ class DbusSun2000Service:
             probe=diag.probe,
             monitor=monitor,
             schedule=self._schedule_next_update,
-            on_pv=lambda watts: diag.refresh_panel(watts=watts),
+            on_pv=diag.pv_result,
             on_meter=diag.meter_result,
             on_probe=diag.probe_result,
             on_expire=diag.expire,

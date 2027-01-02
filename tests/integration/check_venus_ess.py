@@ -401,6 +401,23 @@ def check_shadow(address):
         wait_for("Reason", "need-two-samples")
         GLib.idle_add(second_poll)
         wait_for("Limit", 11950)
+
+        # Real ItemsChanged from the selected system. No poll or CCL change.
+        def set_soc(value):
+            with services[0] as system:
+                system["/Dc/Battery/Soc"] = value
+            return False
+
+        for soc, budget, expected in ((100, 0, 8950), (99.9, 13000, 11950)):
+            GLib.idle_add(set_soc, soc)
+            wait_for("Limit", None)
+            wait_for("ChargeBudget", None)
+            GLib.idle_add(read_new_bms)
+            wait_for("ChargeBudget", budget)
+            GLib.idle_add(second_poll)
+            wait_for("Reason", "need-two-samples")
+            GLib.idle_add(second_poll)
+            wait_for("Limit", expected)
         connections[-1].release_name("com.victronenergy.battery.replacement")
         wait_for("Limit", None)
         wait_for("ChargeBudget", None)
@@ -409,7 +426,7 @@ def check_shadow(address):
         wait_for("State", "inverter-lost")
         assert unwrap_dbus_value(gx_limit.GetValue()) is None
         assert unwrap_dbus_value(limit.GetValue()) is None
-        assert reads == [(37100, 39)] * 8
+        assert reads == [(37100, 39)] * 12
     finally:
         loop.quit()
         worker.join(timeout=2)

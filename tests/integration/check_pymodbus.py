@@ -168,6 +168,7 @@ class RealPymodbusTest(unittest.TestCase):
                 collector.enable_diagnostics(alarms=True)
                 self.assertEqual(collector.getData()["/Ac/Power"], 5800)
                 self.assertEqual(collector.getData()["/Diagnostics/DeviceStatus"], 512)
+                self.check_power_samples(collector, server)
                 self.check_replacement(driver, server)
             finally:
                 if driver is not None:
@@ -175,6 +176,18 @@ class RealPymodbusTest(unittest.TestCase):
                 server.shutdown()
                 worker.join(timeout=5)
             self.assertEqual(set(server.functions), {3}, server.functions)
+
+    def check_power_samples(self, collector, server):
+        for high, low, expected in (
+            (0x7FFF, 0xFFFF, None),
+            (0x8000, 0, None),
+            (0xFFFF, 0xFFFF, -1),
+            (0, 0, 0),
+            (0, 5800, 5800),
+        ):
+            server.registers = {**REGISTERS, 32080: high, 32081: low}
+            self.assertEqual(collector.getData()["/Ac/Power"], expected)
+            self.assertEqual(collector.power_sample_valid, expected is not None)
 
     def check_replacement(self, driver, server):
         def identity(serial):

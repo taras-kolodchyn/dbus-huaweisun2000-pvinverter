@@ -474,3 +474,56 @@ def test_connector_metadata_never_creates_public_dbus_paths():
     assert paths["/Ac/Power"] == 11
     assert "/Extra" not in paths and "status_message" not in paths
     assert "/Ac/L2/Voltage" not in paths
+
+
+def test_invalid_frame_revokes_before_meter_and_does_not_poll_probe(tmp_path):
+    from driver_lab.monitoring import monitor
+    from driver_lab.clock import VirtualWorker
+
+    worker = VirtualWorker()
+    with worker.install():
+        service, device, reads, timer = monitor(tmp_path, worker)
+        paths = service._dbusservice.paths
+        timer.func()
+        worker.drain()
+        assert paths["/Diagnostics/Shadow/Total/Limit"] == 14000
+        assert paths["/Diagnostics/PowerReadiness/R40125/Value"] == 100
+        reads.clear()
+        device.getData = lambda: {"/Ac/Power": 2**31 - 1, "/Ac/MaxPower": 30000}
+        timer.func()
+        late = worker.respond()
+        assert worker.work and not reads
+        assert paths["/Diagnostics/Shadow/State"] == "invalid-power"
+        assert paths["/Diagnostics/Shadow/Total/Limit"] is None
+        assert paths["/Diagnostics/PowerReadiness/R40125/Value"] is None
+        late()
+        worker.drain()
+        assert paths["/Diagnostics/InvalidSampleCount"] == 1
+        assert paths["/Diagnostics/SuccessCount"] == 1
+        assert paths["/Diagnostics/FailureCount"] == 0
+        assert not reads and timer.ms > 0
+
+
+def test_probe_publication_failure_does_not_stall_invalid_sample(
+    tmp_path, monkeypatch, caplog
+):
+    from driver_lab.monitoring import monitor
+
+    service, device, reads, timer = monitor(tmp_path)
+    device.getData = lambda: {"/Ac/Power": None}
+
+    def broken(row):
+        raise OSError("D-Bus unavailable")
+
+    monkeypatch.setattr(service.diagnostics, "probe_result", broken)
+    before = timer.called
+    timer.func()
+    assert "Could not clear power readiness" in caplog.text
+    assert timer.called == before + 1
+    assert reads == [(37100, 39, 1, 0)]
+
+
+def test_idle_filter_rejects_unconvertible_types():
+    from dbus_huaweisun2000_pvinverter.polling import idle_sample
+
+    assert not idle_sample({"/Ac/Power": [], "/Dc/Power": "invalid"})

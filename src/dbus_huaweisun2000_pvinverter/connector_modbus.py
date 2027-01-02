@@ -122,7 +122,8 @@ class ModbusDataCollector2000Delux:
                 self.power_correction_factor,
                 self._alarm_reader,
             ).read(self._diagnostics)
-            self._connection.verify(sample.rating, sample.measured)
+            # An invalid instantaneous reading must not revoke a verified identity.
+            self._connection.verify(sample.rating or 0.0, sample.rating is not None)
         except (ConnectionError, TimeoutError) as error:
             LOG.warning("Rejecting PV sample: %s", error)
             self._connection.forget()
@@ -131,7 +132,7 @@ class ModbusDataCollector2000Delux:
         if self.on_verified_rating is not None:
             self.on_verified_rating()
             self.on_verified_rating = None
-        self.diagnostic_sample = sample.diagnostic
+        self.diagnostic_sample = sample.diagnostic if sample.measured else None
         self.power_sample_valid = sample.measured
         return dict(sample.values)
 

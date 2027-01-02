@@ -92,10 +92,10 @@ EVENTS = (
 )
 
 
-def transition(event, grouped, when, seed):
+def transition(event, grouped, when, seed, *, bulk=True):
     bus = SignallingBus()
     now = 100
-    reader = gx.VictronReader(bus, lambda: now)
+    reader = gx.VictronReader(bus, lambda: now, grouped=bulk)
     model = VictronShadow()
     results = []
 
@@ -170,11 +170,12 @@ def test_transient_topology_changes_cannot_leave_a_held_limit():
 @given(
     event=st.sampled_from(EVENTS + (0, 1, 2, 4, 6, 7)),
     grouped=st.booleans(),
-    when=st.integers(min_value=1, max_value=60),
+    when=st.integers(min_value=1, max_value=73),
     seed=st.integers(min_value=0, max_value=2**32 - 1),
 )
 def test_short_outage_invalidates_inflight_replies(event, grouped, when, seed):
-    transition(event, grouped, when, seed)
+    transition(event, grouped, when, seed, bulk=False)
+    transition(event, grouped, min(when, 53), seed)
 
 
 def test_ignore_unselected_sources_and_revoke_on_new_mppt():
@@ -196,3 +197,112 @@ def test_ignore_unselected_sources_and_revoke_on_new_mppt():
         if options["signal_name"] == "NameOwnerChanged":
             callback(gx.PREFIX + "solarcharger.extra", "", ":1.90")
     assert len(results) == 2 and results[-1] is None
+
+
+def test_full_or_invalid_soc_immediately_revokes_only_the_selected_system():
+    for grouped in (True, False):
+        for value in (100, 101, -1, True, float("nan"), [], None):
+            transition((":1.0", "/Dc/Battery/Soc", value), grouped, 0, 0)
+
+
+def test_soc_boundary_rejects_stale_replies_and_requires_fresh_pairs():
+    for grouped in (True, False):
+        for when in (1, 11, 45):
+            transition((":1.0", "/Dc/Battery/Soc", 100), grouped, when, 404)
+
+
+def test_soc_flapping_never_reuses_a_held_limit():
+    soc = ":1.0", "/Dc/Battery/Soc"
+    for island in (True, False):
+        bus = SignallingBus()
+        if island:
+            bus.values[":1.0", "/Ac/ActiveIn/Source"] = 240
+            bus.values[":1.4", "/Ac/ActiveIn/ActiveInput"] = 240
+        reader = gx.VictronReader(bus, lambda: now)
+        model = VictronShadow()
+        rows = []
+
+        def publish():
+            rows.append(model.evaluate(now, reader.snapshot, 1 if island else 2))
+
+        def poll():
+            observe(model, now)
+            reader.poll(publish)
+            bus.respond()
+
+        bus.values[soc] = 99.9
+        for now in (100, 106):
+            poll()
+        assert rows[-1]["ChargeBudget"] == 13000
+        bus.signal(":1.99", soc[1], 100, True)
+        for value in (0, 50.5, 99.99):
+            bus.signal(*soc, value, False)
+        assert len(rows) == 2
+        bus.values[soc] = 100
+        bus.signal(*soc, 100, True)
+        assert rows[-1]["ChargeBudget"] is rows[-1]["Limit"] is None
+        now = 112
+        poll()
+        assert rows[-1]["Limit"] is None and rows[-1]["ChargeBudget"] == 0
+        bus.signal(*soc, 100, True)
+        now = 118
+        poll()
+        assert rows[-1]["Limit"] == (3000 if island else 8950)
+        bus.values[soc] = 99.9
+        bus.signal(*soc, 99.9, False)
+        assert rows[-1]["Limit"] is None
+        for now in (124, 130):
+            poll()
+            assert rows[-1]["Limit"] is None
+            bus.signal(*soc, 100, False)
+            bus.signal(*soc, 99.9, True)
+        for now in (136, 142):
+            poll()
+        assert rows[-2]["Limit"] is None
+        assert rows[-1]["Limit"] == (16000 if island else 11950)
+
+
+def test_full_battery_load_drop_and_charge_cut_in_either_order():
+    soc = ":1.0", "/Dc/Battery/Soc"
+    ccl = ":1.2", "/Info/MaxChargeCurrent"
+    for first, second in ((soc, ccl), (ccl, soc)):
+        bus = SignallingBus()
+        bus.values[":1.0", "/Ac/ActiveIn/Source"] = 240
+        bus.values[":1.4", "/Ac/ActiveIn/ActiveInput"] = 240
+        reader = gx.VictronReader(bus, lambda: now)
+        model = VictronShadow()
+        rows = []
+
+        def publish():
+            rows.append(model.evaluate(now, reader.snapshot, 1))
+
+        def poll():
+            observe(model, now)
+            reader.poll(publish)
+            bus.respond()
+
+        for now in (100, 106):
+            poll()
+        assert rows[-1]["Limit"] == 16000
+        for phase in (1, 2, 3):
+            bus.values[":1.4", f"/Ac/Out/L{phase}/P"] = -4000
+        for key in (first, second):
+            bus.values[key] = 100 if key == soc else 0
+            bus.signal(*key, bus.values[key], True)
+            assert rows[-1]["Limit"] is rows[-1]["ChargeBudget"] is None
+        for now in (112, 118):
+            poll()
+        assert rows[-2]["Limit"] is None
+        assert rows[-1]["Limit"] == rows[-1]["ChargeBudget"] == 0
+        bus.values[":1.0", "/Ac/ActiveIn/Source"] = 2
+        bus.values[":1.4", "/Ac/ActiveIn/ActiveInput"] = 0
+        now = 124
+        poll()
+        assert rows[-1]["Mode"] == "generator" and rows[-1]["Limit"] == 0
+
+
+def test_dbus_boolean_is_not_a_fractional_soc_update():
+    # dbus-python's Boolean derives from int, independently of Python bool.
+    boolean = type("Boolean", (int,), {"__module__": "dbus"})
+    for bit in (0, 1):
+        transition((":1.0", "/Dc/Battery/Soc", boolean(bit)), True, 0, 0)

@@ -6,6 +6,7 @@ import logging
 import time
 from collections.abc import Callable
 
+from .samples import scaled_measurement
 from .telemetry import Row, RangeReader
 from .sun2000_modbus import datatypes
 from .sun2000_modbus.registers import MeterEquipmentRegister as Meter
@@ -58,12 +59,10 @@ def _decode_field(payload: bytes, field: Meter) -> float | None:
 
     assert reg.gain is not None
     # All measurements are signed. In particular, 0xffffffff is a valid -1 W.
-    limit = 1 << (reg.quantity * 16 - 1)
-    if raw in (-limit, limit - 1):
-        return None
     if field is Meter.PowerFactor and abs(raw) > reg.gain:
         return None
-    return raw if reg.gain == 1 else raw / reg.gain
+    value = raw if reg.gain == 1 else raw / reg.gain
+    return scaled_measurement(value, reg.quantity * 16, reg.gain, signed=True)
 
 
 def decode_meter(payload: bytes) -> Row:

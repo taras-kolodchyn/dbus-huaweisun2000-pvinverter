@@ -12,13 +12,13 @@ from driver_lab.measurements import (
 )
 
 
-def test_missing_rating_keeps_legacy_display_default_but_disables_shadow_estimates():
+def test_missing_rating_stays_unknown_but_disables_shadow_estimates():
     values = build_values()
     values[registers.InverterEquipmentRegister.MaximumActivePower] = None
     collector = cm.ModbusDataCollector2000Delux(
         inverter_factory=lambda **_: FakeSun2000(values=values),
     )
-    assert collector.getData()["/Ac/MaxPower"] == 20000
+    assert collector.getData()["/Ac/MaxPower"] is None
     assert getattr(collector, "power_sample_valid", None) is False
     values[registers.InverterEquipmentRegister.MaximumActivePower] = 20000
     assert collector.getData()["/Ac/MaxPower"] == 20000

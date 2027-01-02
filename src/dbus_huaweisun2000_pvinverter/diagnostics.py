@@ -250,12 +250,29 @@ class Diagnostics:
         if pv_lost and self.probe is not None:
             self.probe_result(power_readiness.empty("unavailable"))
 
+    def pv_result(self, observation: PVObservation | None) -> None:
+        values = observation.values if observation else None
+        self.refresh_panel(watts=values.get("/Ac/MaxPower") if values else None)
+        if observation is None or values:
+            return
+        # An invalid PV reply cannot retain estimates while the meter is pending.
+        if self.shadow is not None:
+            self.shadow.observe(observation, None)
+        if self.probe is not None:
+            self.probe.reset()
+            try:
+                self.probe_result(power_readiness.empty("unavailable"))
+            except Exception:
+                LOG.exception("Could not clear power readiness diagnostics")
+                self.refresh_panel(probe=power_readiness.empty("error"))
+
     def meter_result(
         self, observation: PVObservation, snapshot: Sample | None, publish: bool
     ) -> None:
         if publish and snapshot is not None:
             self._publish_smart_meter(snapshot)
-        if self.shadow is not None:
+        # A rejected PV frame has already revoked Shadow before the meter read.
+        if self.shadow is not None and observation.values:
             self.shadow.observe(observation, snapshot)
 
     def probe_result(self, row: Sample | None) -> None:
