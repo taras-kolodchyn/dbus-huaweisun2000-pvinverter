@@ -1,278 +1,87 @@
-# dbus-huaweisun2000-pvinverter
+# Huawei SUN2000 for Victron GX
 
-[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![Release](https://img.shields.io/github/v/release/taras-kolodchyn/dbus-huaweisun2000-pvinverter)](https://github.com/taras-kolodchyn/dbus-huaweisun2000-pvinverter/releases)
-![Platform](https://img.shields.io/badge/platform-Venus%20OS%20(Cerbo%20GX)-informational)
-[![Python Version](https://img.shields.io/badge/python-3.12-blue.svg)](https://www.python.org/downloads/release/python-3120/)
 [![Build Status](https://github.com/taras-kolodchyn/dbus-huaweisun2000-pvinverter/actions/workflows/python-ci.yml/badge.svg?branch=main)](https://github.com/taras-kolodchyn/dbus-huaweisun2000-pvinverter/actions/workflows/python-ci.yml)
-![Last Commit](https://img.shields.io/github/last-commit/taras-kolodchyn/dbus-huaweisun2000-pvinverter)
-![Commit Activity](https://img.shields.io/github/commit-activity/m/taras-kolodchyn/dbus-huaweisun2000-pvinverter)
-![Code Style: Black](https://img.shields.io/badge/code%20style-black-000000.svg)
-![GitHub all releases](https://img.shields.io/github/downloads/taras-kolodchyn/dbus-huaweisun2000-pvinverter/total)
-![GitHub issues](https://img.shields.io/github/issues/taras-kolodchyn/dbus-huaweisun2000-pvinverter)
-![GitHub pull requests](https://img.shields.io/github/issues-pr/taras-kolodchyn/dbus-huaweisun2000-pvinverter)
+![Python](https://img.shields.io/badge/python-3.12-blue.svg)
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
-> **A D-Bus driver for seamless integration of Huawei SUN2000 inverters into Victron Cerbo GX / Venus OS**
+Monitor your Huawei SUN2000 on a Cerbo GX and in the VRM Portal.
+`dbus-huaweisun2000-pvinverter` reads the inverter over Modbus TCP and publishes
+a native PV inverter service on Venus OS. The driver sends no power commands.
 
----
+**[Illustrated setup guide](https://github.com/taras-kolodchyn/dbus-huaweisun2000-pvinverter/wiki)** · [Download release ZIP](https://github.com/taras-kolodchyn/dbus-huaweisun2000-pvinverter/releases/latest/download/dbus-huaweisun2000-pvinverter.zip) · [Troubleshooting](https://github.com/taras-kolodchyn/dbus-huaweisun2000-pvinverter/wiki/Troubleshooting)
 
-## Overview
+![Huawei SUN2000 on GX showing 807 W, cumulative energy and three phase readings](img/new-ui/main-ui-2.png)
 
-`dbus-huaweisun2000-pvinverter` brings live data from Huawei SUN2000 PV inverters directly into your Victron Venus OS (Cerbo GX) and VRM Portal without additional hardware.
-
-The driver reads inverter data over Modbus TCP, publishes it on D-Bus as a `pvinverter`, and makes it available to Venus OS and VRM.
-
----
-
-## Features
-
-- Live monitoring of key Huawei inverter metrics in Venus OS and VRM
-- Modbus TCP integration over WiFi or LAN
-- Clean D-Bus service for native Victron consumers
-- Install, restart, configure, and uninstall scripts
-- Auto reconnect, range batching, and adaptive polling
-- Containerized smoke and integration tests
-
----
+*GX → Overview → Solar yield → Huawei SUN2000.* Check live AC power, accumulated
+energy and phase readings. The driver reconnects automatically after a lost connection.
 
 ## Requirements
 
-- Victron Cerbo GX or another Venus OS device
-- Venus OS (**v3.71+**), tested through **v3.87**
-- Huawei SUN2000 inverter with Modbus TCP access
-- Python 3.12 runtime on the target Venus OS image
-- TCP port `502` reachable from the GX device to the inverter
-
-> Venus OS firmware below v3.71 is not supported. Older releases ship an earlier Python runtime and will not run this version of the driver.
-
----
-
-## Tested Compatibility
-
-| Device | Version | Status |
-| --- | --- | --- |
-| Cerbo GX | Venus OS `v3.71` through `v3.87` | Supported |
-| SUN2000-30KTL-M3 | Latest firmware | Supported |
-
-- Venus OS versions before `v3.71` are not supported by the current Python 3.12 baseline.
-- Other recent Huawei SUN2000 inverters should work if they support Modbus TCP.
-- See [Issues](https://github.com/taras-kolodchyn/dbus-huaweisun2000-pvinverter/issues) for compatibility reports.
-
----
-
-## Installation
-
-### Download and deploy
-
-Recommended for stable installs:
-
-```bash
-cd /data
-wget https://github.com/taras-kolodchyn/dbus-huaweisun2000-pvinverter/releases/latest/download/dbus-huaweisun2000-pvinverter.zip -O dbus-huaweisun2000-pvinverter.zip
-rm -rf dbus-huaweisun2000-pvinverter
-unzip dbus-huaweisun2000-pvinverter.zip -d dbus-huaweisun2000-pvinverter
-cd dbus-huaweisun2000-pvinverter
-chmod +x install.sh
-sh install.sh
-```
-
-Or copy/clone the repository manually:
-
-```bash
-scp -r dbus-huaweisun2000-pvinverter root@venus:/data/
-```
-
-Or download `main` directly on the device:
-
-```bash
-cd /data
-wget https://github.com/taras-kolodchyn/dbus-huaweisun2000-pvinverter/archive/refs/heads/main.zip -O dbus-huaweisun2000-pvinverter-main.zip
-unzip dbus-huaweisun2000-pvinverter-main.zip
-rm -rf dbus-huaweisun2000-pvinverter
-mv dbus-huaweisun2000-pvinverter-main dbus-huaweisun2000-pvinverter
-chmod +x dbus-huaweisun2000-pvinverter/install.sh
-sh dbus-huaweisun2000-pvinverter/install.sh
-```
-
----
-
-## Usage
-
-- The service autostarts after installation.
-- Fresh installs stay idle until you replace the default host `255.255.255.255` with a real inverter IP.
-- Check service status with `svstat /service/dbus-huaweisun2000-pvinverter`.
-- Run a manual debug session with:
-
-```bash
-PYTHONPATH=/data/dbus-huaweisun2000-pvinverter/src python -m dbus_huaweisun2000_pvinverter
-```
-
-- Watch logs with:
-
-```bash
-tail -f /var/log/dbus-huaweisun2000/current | tai64nlocal
-```
-
----
-
-## Configuration
+- Cerbo GX or another compatible device running Venus OS (**v3.71+**) with Python 3.12.
+  Tested on Cerbo GX through v3.87. Venus OS below v3.71 is not supported.
+- Huawei SUN2000 with Modbus TCP reachable from the GX. Tested with SUN2000-30KTL-M3.
+- Shell access to the GX and Bash for the v1.2.1 installer.
 
 This project now targets **GUI-v2 only**.
 
-Configure the driver directly on Venus OS:
+## Quick start
 
-```bash
-sh /data/dbus-huaweisun2000-pvinverter/configure.sh --host 192.168.211.50 --port 502 --unit 3
-sh /data/dbus-huaweisun2000-pvinverter/configure.sh --position 2 --custom-name "Huawei SUN2000"
-sh /data/dbus-huaweisun2000-pvinverter/configure.sh --vrm-instance 20
-sh /data/dbus-huaweisun2000-pvinverter/configure.sh --show
+For a **new installation** on the GX, [check compatibility](https://github.com/taras-kolodchyn/dbus-huaweisun2000-pvinverter/wiki/Before-you-start)
+and note your Modbus host, port and unit ID. If the driver is already installed,
+follow [Update and remove](https://github.com/taras-kolodchyn/dbus-huaweisun2000-pvinverter/wiki/Update-and-remove) to preserve the previous version.
+
+### 1. Install the release
+
+The command stops if the installation directory exists. See the
+[installation guide](https://github.com/taras-kolodchyn/dbus-huaweisun2000-pvinverter/wiki/Install-on-Venus-OS) for the v1.2.1 checksum and manual download.
+
+```sh
+cd /data &&
+mkdir dbus-huaweisun2000-pvinverter &&
+cd dbus-huaweisun2000-pvinverter &&
+wget https://github.com/taras-kolodchyn/dbus-huaweisun2000-pvinverter/releases/latest/download/dbus-huaweisun2000-pvinverter.zip -O driver.zip &&
+unzip -q driver.zip &&
+bash install.sh
 ```
 
-- The script writes settings under `com.victronenergy.settings`, so changes survive restarts.
-- If you prefer manual editing, use Remote Console with `dbus-spy` and update `/Settings/HuaweiSUN2000/*`.
-- Runtime log level can be overridden with `DBUS_HUAWEISUN2000_LOGLEVEL`.
-- Dev-mode Modbus overrides are available via `DBUS_HUAWEISUN2000_MODBUS_HOST`, `DBUS_HUAWEISUN2000_MODBUS_PORT`, and `DBUS_HUAWEISUN2000_MODBUS_UNIT`.
-- Runtime defaults are host `255.255.255.255`, port `502`, and unit `0`.
-- If your inverter model naming is unusual, set `DBUS_HUAWEISUN2000_PHASE_TYPE` to `single-phase` or `three-phase` to override auto detection.
+### 2. Configure the connection
 
----
+Replace the example address, port and unit ID before running these commands.
+The defaults are host `255.255.255.255`, port `502`, and unit `0`.
+The service waits for a real address before polling.
 
-## Updating
-
-```bash
-sh /data/dbus-huaweisun2000-pvinverter/restart.sh
+```sh
+cd /data/dbus-huaweisun2000-pvinverter
+sh configure.sh --host 192.0.2.10 --port 502 --unit 3
+sh configure.sh --show
+sh restart.sh
 ```
 
----
+[Match the PV position, phase type, device name and VRM instance](https://github.com/taras-kolodchyn/dbus-huaweisun2000-pvinverter/wiki/Configure-the-inverter).
 
-## Uninstall
+### 3. Verify the readings
 
-```bash
-sh /data/dbus-huaweisun2000-pvinverter/uninstall.sh
-rm -r /data/dbus-huaweisun2000-pvinverter/
+Wait for the first poll, then check the service and AC power in watts.
+
+```sh
+svstat /service/dbus-huaweisun2000-pvinverter
+dbus -y com.victronenergy.pvinverter.sun2000 /Ac/Power GetValue
 ```
 
----
+Open [Solar yield on GX](https://github.com/taras-kolodchyn/dbus-huaweisun2000-pvinverter/wiki/Verify-on-GX), then check the
+[VRM device list](https://github.com/taras-kolodchyn/dbus-huaweisun2000-pvinverter/wiki/Verify-in-VRM). If readings are missing, inspect the log.
 
-## Screenshots
-
-### New UI
-
-![New UI Main Overview](img/new-ui/main-ui-1.png)
-![New UI Details](img/new-ui/main-ui-2.png)
-![New UI Settings](img/new-ui/main-ui-3.png)
-
-### VRM Portal
-
-![VRM Portal Main Page](img/vrm/vrm-01.png)
-![VRM Portal Devices Page](img/vrm/vrm-02.png)
-
----
-
-## Troubleshooting
-
-- No data in VRM: verify Modbus host, port `502`, unit ID, and network reachability from the GX device.
-- Service restarts: run the module manually and inspect `tail -f /var/log/dbus-huaweisun2000/current | tai64nlocal`.
-- Browser Remote Console and VRM can still differ from local GX `gui-v2` behavior because the browser UI is rendered from the upstream compiled web app.
-- See [Issues](https://github.com/taras-kolodchyn/dbus-huaweisun2000-pvinverter/issues) and [Discussions](https://github.com/taras-kolodchyn/dbus-huaweisun2000-pvinverter/discussions) for known hardware-specific cases.
-
----
-
-## Development
-
-### Project layout
-
-- `src/dbus_huaweisun2000_pvinverter/` - packaged Python source
-- `tests/` - self-contained unit tests with lightweight stubs
-- `service/` - run scripts used by the Venus OS init system
-- `img/` - screenshots bundled with releases
-
-### Local workflow
-
-1. Install tooling and dependencies:
-
-   ```bash
-   python3.12 -m pip install --upgrade pip
-   python3.12 -m pip install '.[dev]'
-   ```
-
-2. Run quality checks locally:
-
-   ```bash
-   black --check .
-   flake8 .
-   python3.12 tests/integration/check_pymodbus.py
-   pytest --maxfail=1 --disable-warnings -q
-   bash docker/test_install_uninstall.sh
-   ```
-
-3. Reproduce the GitHub Actions pipeline with [act](https://github.com/nektos/act):
-
-   ```bash
-   act -j ci
-   # On Apple silicon you may need:
-   act -j ci --container-architecture linux/amd64
-   ```
-
-4. See [CONTRIBUTING.md](CONTRIBUTING.md) for additional guidelines.
-
-### Docker playground
-
-Launch the simulator stack with:
-
-```bash
-docker compose -f docker-compose.dev.yml up --build
+```sh
+tail -n 20 /var/log/dbus-huaweisun2000/current | tai64nlocal
 ```
 
-Run the heavier install/runtime/uninstall integration check with:
+## Documentation and support
 
-```bash
-docker compose -f docker-compose.dev.yml -f docker-compose.install-test.yml up --build --abort-on-container-exit --exit-code-from venus
-docker compose -f docker-compose.dev.yml -f docker-compose.install-test.yml down --volumes --remove-orphans
-```
+- **Owners** · [Wiki](https://github.com/taras-kolodchyn/dbus-huaweisun2000-pvinverter/wiki) · [Connection problems](https://github.com/taras-kolodchyn/dbus-huaweisun2000-pvinverter/wiki/Troubleshooting) · [Restart, update or uninstall](https://github.com/taras-kolodchyn/dbus-huaweisun2000-pvinverter/wiki/Update-and-remove)
+- **Developers** · [Technical guides](docs/) · [Contributing](CONTRIBUTING.md).
+  The playground pins the simulator to Modbus unit `1`.
+- **Community** · [Discussions](https://github.com/taras-kolodchyn/dbus-huaweisun2000-pvinverter/discussions) · [Report an issue](https://github.com/taras-kolodchyn/dbus-huaweisun2000-pvinverter/issues)
+- **Support** · [Buy Me a Coffee](https://buymeacoffee.com/taras.kolodchyn) · [PrivatBank](https://www.privat24.ua/send/h21hq)
 
-The playground pins the simulator to Modbus unit `1` explicitly, while the real driver default remains `0` until configured.
-
-The install integration test requires a successful Modbus poll and checks the
-published D-Bus power readings against the simulator (AC: 5800 W, DC: 6200 W).
-CI also runs a separate TCP compatibility test with the installed PyModbus library,
-outside the pytest process that uses unit-test stubs. It checks client creation,
-register reads, scaling, range reads, and Modbus exception handling against a
-small server implemented with Python's standard library. The Venus container
-upgrades dependencies to the newest versions allowed by `pyproject.toml` and runs
-the same compatibility test before starting the driver, so an older package
-preinstalled in the image cannot hide an incompatible dependency update.
-CI audits installed dependencies with `pip-audit`, always cleans up the Compose
-stack, and retains coverage, audit results, and failure logs for seven days.
-Actions are pinned to commit SHAs and test images to digests; Dependabot checks
-Actions, Python dependencies, and Compose images weekly.
-
----
-
-## License
-
-MIT License. See [LICENSE](LICENSE).
-
----
-
-## Support
-
-If this project helps you, you can support it by starring the repository, opening issues, joining discussions, or contributing code.
-
-[![Buy Me a Coffee](https://img.shields.io/badge/☕_Buy_Me_a_Coffee-FE8133?style=for-the-badge&logo=buy-me-a-coffee&logoColor=white)](https://buymeacoffee.com/taras.kolodchyn)
-[![Support via PrivatBank](https://img.shields.io/badge/🇺🇦_Support-via_PrivatBank-0057B7?style=for-the-badge&labelColor=FFD700&logo=paypal&logoColor=white)](https://www.privat24.ua/send/h21hq)
-
----
-
-## Contributing
-
-- Pull requests are welcome.
-- Please read [CONTRIBUTING.md](CONTRIBUTING.md).
-- Feedback, issues, and PRs are appreciated.
-
----
-
-## Community
-
-- [Discussions](https://github.com/taras-kolodchyn/dbus-huaweisun2000-pvinverter/discussions)
-- [Report an Issue](https://github.com/taras-kolodchyn/dbus-huaweisun2000-pvinverter/issues)
+[MIT license](LICENSE)
